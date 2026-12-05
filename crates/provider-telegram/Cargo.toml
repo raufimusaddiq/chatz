@@ -1,0 +1,7 @@
+[package]
+name = "provider-telegram"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
