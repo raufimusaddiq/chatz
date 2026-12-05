@@ -353,6 +353,98 @@ def Laws.cred_none_missing():
   {==}
 
 # ---------------------------------------------------------------------------
+# T-5: Search paging
+# ---------------------------------------------------------------------------
+
+def Laws.search_page_size_zero_is_one():
+  {==}
+
+def Laws.search_page_size_keeps_small():
+  {==}
+
+def Laws.search_page_size_caps():
+  {==}
+
+def Laws.search_offset_advances_by_rows(offset, returned):
+  {==}
+
+def Laws.search_offset_starts_at_zero():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-5: Notification gating
+# ---------------------------------------------------------------------------
+
+def Laws.notify_self_never(active, muted, live):
+  {==}
+
+def Laws.notify_active_room_never(muted, live):
+  {==}
+
+def Laws.notify_muted_never(live):
+  {==}
+
+def Laws.notify_backfill_never(active, muted):
+  match active:
+    case True{}:
+      {==}
+    case False{}:
+      match muted:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+def Laws.notify_live_other_room_when_unmuted():
+  {==}
+
+def Laws.notify_once_per_message(from_me, active, muted, live):
+  {==}
+
+def Laws.notify_new_live_toasts():
+  {==}
+
+def Laws.live_history_never(ts, watermark):
+  {==}
+
+def Laws.live_before_watermark_never():
+  {==}
+
+def Laws.live_at_watermark_ok():
+  {==}
+
+def Laws.live_after_watermark_ok():
+  {==}
+
+def Laws.burst_first_individual():
+  {==}
+
+def Laws.burst_cap_collapses():
+  {==}
+
+def Laws.burst_no_summary_at_cap():
+  {==}
+
+def Laws.burst_summary_over_cap():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-5: Tray unread totals
+# ---------------------------------------------------------------------------
+
+def Laws.tray_total_empty():
+  {==}
+
+def Laws.tray_total_single():
+  {==}
+
+def Laws.tray_total_sums():
+  {==}
+
+def Laws.tray_total_zero_counts():
+  {==}
+
+# ---------------------------------------------------------------------------
 # Phase 3: WhatsApp sidecar lifecycle and auth gate
 # ---------------------------------------------------------------------------
 def Laws.backoff_starts_small():

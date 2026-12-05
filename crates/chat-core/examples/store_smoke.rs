@@ -7,8 +7,10 @@
 use std::error::Error;
 
 use chat_core::{
-    AppAction, AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, Store, UnifiedMessage,
+    AppAction, AppState, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus, Platform,
+    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET, TOAST_PREVIEW_CHARS,
+    UnifiedMessage, burst_individual, burst_summary, is_live_message, notify_decision,
+    search_next_offset, search_page_size, should_notify, toast_preview, unread_total,
 };
 
 fn message(
@@ -74,13 +76,123 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("L2 failed: expected 1 paged row, got {}", page.len()).into());
     }
 
-    // FTS5 is actually enabled and searchable.
-    let hits = store.search("needle", 10)?;
-    if hits.is_empty() {
+    // FTS5 is actually enabled and searchable, one page at a time.
+    let page = store.search_page("needle", 0, 10)?;
+    if page.hits().is_empty() {
         return Err(String::from("FTS5 search returned no hits for 'needle'").into());
     }
-    if hits.first().map(UnifiedMessage::id) != Some(&id) {
+    if page.hits().first().map(UnifiedMessage::id) != Some(&id) {
         return Err(String::from("FTS5 search returned the wrong message").into());
+    }
+    if page.next_offset() != 1 {
+        return Err(format!("search next_offset is {}, expected 1", page.next_offset()).into());
+    }
+    let empty = store.search_page("needle", page.next_offset(), 10)?;
+    if !empty.hits().is_empty() {
+        return Err(format!(
+            "search page 2 returned {} unexpected rows",
+            empty.hits().len()
+        )
+        .into());
+    }
+    // Punctuation is not FTS syntax: it must not error, it returns no rows.
+    if !store.search_page("!!! - :", 0, 10)?.hits().is_empty() {
+        return Err(String::from("punctuation-only search returned rows").into());
+    }
+    // Paging bounds: zero clamps to one, huge clamps to the cap, offsets add.
+    if search_page_size(0) != 1 || search_page_size(SEARCH_PAGE_MAX + 100) != SEARCH_PAGE_MAX {
+        return Err(String::from("search page size is not clamped to 1..=MAX").into());
+    }
+    if search_next_offset(2, 3) != 5 || search_next_offset(0, 0) != 0 {
+        return Err(String::from("search next offset does not advance by rows").into());
+    }
+    // Notification gate: only a live, unmuted, non-self message in another room.
+    if !should_notify(false, false, false, true) {
+        return Err(String::from("notification gate dropped a valid live toast").into());
+    }
+    for (from_me, active, muted, live) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
+    ] {
+        if should_notify(from_me, active, muted, live) {
+            return Err(format!(
+                "notification gate allowed self={from_me} active={active} muted={muted} live={live}"
+            )
+            .into());
+        }
+    }
+    // Live vs backfill: an old timestamp, a history flag or pre-watermark is silent.
+    let watermark = 1_700_000_000_000_i64;
+    if is_live_message(watermark - 1, watermark, false)
+        || is_live_message(watermark, watermark, true)
+        || !is_live_message(watermark, watermark, false)
+        || !is_live_message(watermark + 1, watermark, false)
+    {
+        return Err(String::from("live/backfill watermark logic is wrong").into());
+    }
+    // Burst cap: at most INDIVIDUAL_TOASTS individual plus one summary.
+    let eligible = INDIVIDUAL_TOASTS + 5;
+    let individual = (0..eligible).filter(|index| burst_individual(*index)).count();
+    if individual != INDIVIDUAL_TOASTS
+        || !burst_summary(eligible)
+        || burst_summary(INDIVIDUAL_TOASTS)
+        || individual + 1 > TOAST_BUDGET
+    {
+        return Err(format!(
+            "burst cap wrong: {individual} individual toasts for {eligible} messages"
+        )
+        .into());
+    }
+    // Idempotency: a first live delivery toasts once; the same id redelivered
+    // is not new, so notify_decision refuses it.
+    let mut once = AppState::default();
+    let live_once = message(
+        platform,
+        &room,
+        &MessageId::new("notify-once"),
+        watermark + 1,
+        "notify once",
+    );
+    let first_delivery = once.reduce(ProviderEvent::MessageReceived {
+        message: live_once.clone(),
+    });
+    let second_delivery = once.reduce(ProviderEvent::MessageReceived {
+        message: live_once,
+    });
+    if !first_delivery || second_delivery {
+        return Err(format!(
+            "idempotency failed: first={first_delivery} second={second_delivery}"
+        )
+        .into());
+    }
+    if !notify_decision(false, false, false, true, first_delivery)
+        || notify_decision(false, false, false, true, second_delivery)
+    {
+        return Err(String::from("notify_decision did not gate on first delivery").into());
+    }
+    // Preview: capped at TOAST_PREVIEW_CHARS, char-safe with an ellipsis.
+    let long = "é".repeat(TOAST_PREVIEW_CHARS + 40);
+    let preview = toast_preview(&long);
+    if preview.chars().count() != TOAST_PREVIEW_CHARS
+        || !preview.ends_with('…')
+        || preview.len() <= preview.chars().count()
+    {
+        return Err(format!(
+            "preview cap wrong: {} chars, {} bytes",
+            preview.chars().count(),
+            preview.len()
+        )
+        .into());
+    }
+    let markup = toast_preview("a <b> & c > d");
+    if markup.contains('<') || markup.contains('>') || markup.contains('&') {
+        return Err(String::from("preview kept notification markup").into());
+    }
+    // Tray totals sum every room's counter.
+    if unread_total([2, 3, 0]) != 5 || unread_total(std::iter::empty()) != 0 {
+        return Err(String::from("tray unread total does not sum room counters").into());
     }
 
     // Windowed pagination before the newest key returns nothing older here.
@@ -170,6 +282,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if state.unread_count(other, &room) == 0 {
         return Err(String::from("L5 failed: opening a room cleared another platform's").into());
+    }
+    // The tray total equals the sum of every room's counter on both platforms.
+    if state.total_unread() != state.unread_count(other, &room) {
+        return Err(format!(
+            "tray total is {}, expected {}",
+            state.total_unread(),
+            state.unread_count(other, &room)
+        )
+        .into());
     }
 
     println!("store_smoke: OK");

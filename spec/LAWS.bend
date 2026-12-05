@@ -861,3 +861,223 @@ law cred_baked_half_is_error:
 
 law cred_none_missing:
   {resolve_source(PairAbsent{}, PairAbsent{}, PairAbsent{}) == CredNone{} : CredResolution}
+
+# ---------------------------------------------------------------------------
+# T-5: Search paging
+# ---------------------------------------------------------------------------
+# The UI asks SQLite for one page at a time. A requested page size is clamped
+# to 1..=50 and the next offset advances by exactly the rows returned, so a
+# caller can never ask for zero rows or walk backwards. Rust counterparts:
+# chat_core::store::{search_page_size, search_next_offset}, called from
+# Store::search_page.
+
+def search_size_high(r: Cmp, +requested: Nat) -> Nat:
+  match r:
+    case GT{}:
+      50n
+    case _:
+      requested
+
+def search_size_low(r: Cmp, +requested: Nat) -> Nat:
+  match r:
+    case LT{}:
+      1n
+    case EQ{}:
+      1n
+    case GT{}:
+      search_size_high(Nat.cmp(requested, 50n), requested)
+
+def search_page_size(+requested: Nat) -> Nat:
+  search_size_low(Nat.cmp(requested, 1n), requested)
+
+law search_page_size_zero_is_one:
+  {search_page_size(0n) == 1n : Nat}
+
+law search_page_size_keeps_small:
+  {search_page_size(25n) == 25n : Nat}
+
+law search_page_size_caps:
+  {search_page_size(500n) == 50n : Nat}
+
+def search_next_offset(offset: Nat, returned: Nat) -> Nat:
+  (offset + returned : Nat)
+
+law search_offset_advances_by_rows:
+  for offset: Nat
+  for returned: Nat
+  {search_next_offset(offset, returned) == (offset + returned : Nat) : Nat}
+
+law search_offset_starts_at_zero:
+  {search_next_offset(0n, 0n) == 0n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-5: Notification gating
+# ---------------------------------------------------------------------------
+# A native toast is shown for an incoming message only when it is not ours,
+# not in the room the user is looking at, notifications are not muted, and the
+# message is LIVE. A live message is at or after the platform's connect /
+# app-start watermark and is not a known history/backfill event; replaying a
+# room after login, sync or restart must never toast. Rust counterparts:
+# chat_core::notify::{should_notify, is_live_message}, called from app_ui::poll.
+
+def should_notify(from_me: Bool, active: Bool, muted: Bool, live: Bool) -> Bool:
+  match from_me:
+    case True{}:
+      False{}
+    case False{}:
+      match active:
+        case True{}:
+          False{}
+        case False{}:
+          match muted:
+            case True{}:
+              False{}
+            case False{}:
+              match live:
+                case True{}:
+                  True{}
+                case False{}:
+                  False{}
+
+law notify_self_never:
+  for active: Bool
+  for muted: Bool
+  for live: Bool
+  {should_notify(True{}, active, muted, live) == False{} : Bool}
+
+law notify_active_room_never:
+  for muted: Bool
+  for live: Bool
+  {should_notify(False{}, True{}, muted, live) == False{} : Bool}
+
+law notify_muted_never:
+  for live: Bool
+  {should_notify(False{}, False{}, True{}, live) == False{} : Bool}
+
+law notify_backfill_never:
+  for active: Bool
+  for muted: Bool
+  {should_notify(False{}, active, muted, False{}) == False{} : Bool}
+
+law notify_live_other_room_when_unmuted:
+  {should_notify(False{}, False{}, False{}, True{}) == True{} : Bool}
+
+# Idempotency: a redelivered/upserted (platform, room, id) is not a first
+# delivery, so it must never toast again, even when every other gate passes.
+# `is_new` is the reducer's first-delivery signal for that message id.
+# Rust counterpart: chat_core::notify::notify_decision, called from app_ui::poll.
+
+def notify_if_new(is_new: Bool, decided: Bool) -> Bool:
+  match is_new:
+    case True{}:
+      decided
+    case False{}:
+      False{}
+
+def notify_decision(
+  from_me: Bool, active: Bool, muted: Bool, live: Bool, is_new: Bool
+) -> Bool:
+  notify_if_new(is_new, should_notify(from_me, active, muted, live))
+
+law notify_once_per_message:
+  for from_me: Bool
+  for active: Bool
+  for muted: Bool
+  for live: Bool
+  {notify_decision(from_me, active, muted, live, False{}) == False{} : Bool}
+
+law notify_new_live_toasts:
+  {notify_decision(False{}, False{}, False{}, True{}, True{}) == True{} : Bool}
+
+# A message is live when its timestamp is at/after the platform's watermark
+# (connected-at or app start) and the caller did not mark it as history.
+def live_ts(history: Bool, r: Cmp) -> Bool:
+  match history:
+    case True{}:
+      False{}
+    case False{}:
+      match r:
+        case LT{}:
+          False{}
+        case _:
+          True{}
+
+def is_live_message(ts: Nat, watermark: Nat, history: Bool) -> Bool:
+  live_ts(history, Nat.cmp(ts, watermark))
+
+law live_history_never:
+  for ts: Nat
+  for watermark: Nat
+  {is_live_message(ts, watermark, True{}) == False{} : Bool}
+
+law live_before_watermark_never:
+  {is_live_message(5n, 10n, False{}) == False{} : Bool}
+
+law live_at_watermark_ok:
+  {is_live_message(10n, 10n, False{}) == True{} : Bool}
+
+law live_after_watermark_ok:
+  {is_live_message(11n, 10n, False{}) == True{} : Bool}
+
+# Burst cap: at most 3 individual toasts per poll. A 4th or later eligible
+# message is collapsed into one "N new messages" summary, so a poll shows at
+# most 4 toasts. Rust counterparts: chat_core::notify::{burst_individual,
+# burst_summary}, called from app_ui::show_notifications.
+
+def burst_individual_choose(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case _:
+      False{}
+
+def burst_individual(index: Nat) -> Bool:
+  burst_individual_choose(Nat.cmp(index, 3n))
+
+def burst_summary_choose(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      True{}
+    case _:
+      False{}
+
+def burst_summary(eligible: Nat) -> Bool:
+  burst_summary_choose(Nat.cmp(eligible, 3n))
+
+law burst_first_individual:
+  {burst_individual(0n) == True{} : Bool}
+
+law burst_cap_collapses:
+  {burst_individual(3n) == False{} : Bool}
+
+law burst_no_summary_at_cap:
+  {burst_summary(3n) == False{} : Bool}
+
+law burst_summary_over_cap:
+  {burst_summary(4n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-5: Tray unread totals
+# ---------------------------------------------------------------------------
+# The tray tooltip and taskbar badge show one number: the sum of every room's
+# unread counter. Rust counterpart: chat_core::unread_total, called from
+# AppState::total_unread.
+
+def unread_total(counts: +List<Nat>) -> Nat:
+  match counts:
+    case Nil{}:
+      0n
+    case Con{+head, +tail}:
+      (head + unread_total(tail) : Nat)
+
+law tray_total_empty:
+  {unread_total(Nil{}) == 0n : Nat}
+
+law tray_total_single:
+  {unread_total(Con{5n, Nil{}}) == 5n : Nat}
+
+law tray_total_sums:
+  {unread_total(Con{2n, Con{3n, Nil{}}}) == 5n : Nat}
+
+law tray_total_zero_counts:
+  {unread_total(Con{0n, Con{0n, Nil{}}}) == 0n : Nat}
