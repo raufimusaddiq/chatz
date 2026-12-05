@@ -55,6 +55,15 @@ jobs:
           BEND_NO_TELEMETRY: "1"
         run: curl -fsSL https://bend-lang.com/install.sh | sh
 
+      # `bend <file> --verdict` rechecks the file with the proven BendTT kernel,
+      # which it builds with Lean 4.34.0 the first time. Bend's installer does
+      # not ship Lean, so install the toolchain elan resolves for it.
+      - name: Lean (for the BendTT kernel)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
       - name: Gate (proofs, scans, clippy, vet, build, smokes)
         run: cargo xtask check
 
@@ -80,18 +89,18 @@ jobs:
           go-version-file: sidecar-go/go.mod
           cache-dependency-path: sidecar-go/go.sum
 
+      # windows-latest ships MSYS2 with its UCRT64 toolchain at C:\msys64.
+      # Use that binutils instead of a network pacman install (mirrors flake);
+      # fail loudly if the image ever stops shipping it. `xtask` also prepends
+      # this directory for every child on Windows.
       - name: MSYS2 UCRT64 binutils
-        id: msys2
-        uses: msys2/setup-msys2@d44ca8e88d8b43d56cf5670f91747359d5537f97 # v2.26.0
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-binutils
-
-      - name: Put UCRT64 binutils on PATH
         shell: pwsh
         run: |
-          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" |
-            Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $bin = "C:\msys64\ucrt64\bin"
+          if (-not (Test-Path "$bin\as.exe")) {
+            throw "MSYS2 UCRT64 binutils not found at $bin (expected on windows-latest)"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       # No WSL on hosted Windows runners, so Bend cannot run here; the Linux
       # job proves the laws. `--no-proofs` still scans, lints, vets, builds and
