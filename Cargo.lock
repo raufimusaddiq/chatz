@@ -3736,6 +3736,7 @@ dependencies = [
  "directories",
  "nix 0.31.4",
  "serde_json",
+ "session-crypto",
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
@@ -3756,17 +3757,14 @@ dependencies = [
 name = "provider-telegram"
 version = "0.1.0"
 dependencies = [
- "chacha20poly1305",
  "chat-core",
- "getrandom 0.2.17",
  "grammers-client",
  "grammers-session",
- "keyring",
  "serde",
  "serde_json",
+ "session-crypto",
  "thiserror 2.0.21",
  "tokio",
- "windows-dpapi",
 ]
 
 [[package]]
@@ -4643,6 +4641,17 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "session-crypto"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "getrandom 0.2.17",
+ "keyring",
+ "thiserror 2.0.21",
+ "windows-dpapi",
 ]
 
 [[package]]

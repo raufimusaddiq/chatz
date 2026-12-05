@@ -14,7 +14,7 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 | 1 | UI skeleton (rune), mock data | done |
 | 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9]) | in progress |
 | 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
-| 4 | Search, notifications, tray, Slack | planned |
+| 4 | Search, notifications, tray, Slack; Instagram DM via the same Go sidecar (T-14) | done |
 
 ## Requirements
 
@@ -54,6 +54,34 @@ and its Telegram panel says the build has no app credentials. See
 [provider-telegram](crates/provider-telegram/README.md). GitHub Actions secrets
 can set the same two variables later.
 
+## Instagram DM / Messenger
+
+Instagram DMs run through the same Go sidecar binary as WhatsApp
+(`sidecar-go`), using [`messagix`](https://go.mau.fi/mautrix-meta). The `start`
+command's `platform` field selects the backend, and the app spawns **one sidecar
+process per platform**, so an Instagram crash never touches WhatsApp or
+Telegram (law `ig_crash_leaves_whatsapp` / L5).
+
+Sign-in is a pasted browser session cookie set (`sessionid`, `csrftoken`,
+`ds_user_id`). The cookie string is:
+- stored **encrypted at rest** with the same scheme as the Telegram session
+  (DPAPI on Windows, OS keychain + XChaCha20-Poly1305 on Linux/macOS), in
+  `%LOCALAPPDATA%\ChatMux\instagram.cookies`;
+- redacted from `Debug` output and never logged by the Rust or Go side;
+- never committed; `*.cookies` is gitignored.
+
+There is no real login in the gate: `instagram_smoke` starts the sidecar with
+`CHATMUX_TEST_NO_NETWORK=1` and fake/no cookies, then proves
+`WaitingForCookies` -> `Error`, the L4 send block, encryption at rest, crash
+isolation and terminal Stop.
+
+> **ToS risk.** `messagix` is an unofficial Meta client. Using it with your own
+> account is not endorsed by Meta and can violate the Instagram/Messenger Terms
+> of Service. Accounts have been flagged, rate-limited or banned for automated
+> or third-party clients, and the protocol can break without notice. Use a
+> dedicated account and accept that risk; this is the same reason personal
+> Discord user-token clients are out of scope in the BLUEPRINT.
+
 ## Check
 
 ```bash
@@ -74,5 +102,5 @@ crates/
   provider-telegram/  Telegram + encrypted session (examples/*_smoke.rs)
   provider-sidecar/   runs the Go sidecar (examples/sidecar_smoke.rs)
   xtask/              cargo xtask check (cross-platform gate)
-sidecar-go/  WhatsApp bridge (Go)
+sidecar-go/  WhatsApp + Instagram bridge (Go)
 ```

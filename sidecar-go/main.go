@@ -1,9 +1,12 @@
 package main
 
 // wa-sidecar is the thin Go process that speaks the NDJSON protocol in
-// BLUEPRINT section 8B. It reads one SidecarCommand per stdin line and writes
-// one ProviderEvent per stdout line. Every log line goes to stderr so stdout
-// stays a pure JSON channel.
+// BLUEPRINT section 8B. It serves WhatsApp (whatsmeow) and Instagram DM /
+// Messenger (messagix); the Start command's platform field selects the backend,
+// and the Rust supervisor runs one process per platform. It reads one
+// SidecarCommand per stdin line and writes one ProviderEvent per stdout line.
+// Every log line goes to stderr so stdout stays a pure JSON channel. Session
+// cookie values are never logged.
 //
 // Process lifecycle (BLUEPRINT 8C): this program exits as soon as stdin reaches
 // EOF. That is the safety net on every OS for the case where the Rust parent
@@ -19,12 +22,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	igcookies "go.mau.fi/mautrix-meta/pkg/messagix/cookies"
+	igsocket "go.mau.fi/mautrix-meta/pkg/messagix/socket"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	igtypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -37,7 +48,10 @@ import (
 // maxLineBytes mirrors MAX_IPC_LINE_BYTES on the Rust side (BLUEPRINT 7D).
 const maxLineBytes = 1 * 1024 * 1024
 
-const platformWhatsApp = "whats_app"
+const (
+	platformWhatsApp  = "whats_app"
+	platformInstagram = "instagram"
+)
 
 // AuthState::Connected is gated on one of these detail markers, so a bare
 // socket reconnect cannot grant a ConnectedToken before pairing or restore.
@@ -54,6 +68,7 @@ type sidecarCommand struct {
 	Cmd       string  `json:"cmd"`
 	Platform  string  `json:"platform,omitempty"`
 	DataDir   string  `json:"data_dir,omitempty"`
+	Cookies   string  `json:"cookies,omitempty"`
 	ReqID     string  `json:"req_id,omitempty"`
 	RoomID    string  `json:"room_id,omitempty"`
 	Text      string  `json:"text,omitempty"`
@@ -74,6 +89,7 @@ type providerEvent struct {
 	MessageID string   `json:"message_id,omitempty"`
 	Status    string   `json:"status,omitempty"`
 	IsTyping  *bool    `json:"is_typing,omitempty"`
+	Rows      uint32   `json:"rows,omitempty"`
 }
 
 type room struct {
@@ -114,6 +130,15 @@ func (l stderrLogger) Sub(module string) waLog.Logger {
 
 var logger = stderrLogger{module: "wa-sidecar"}
 
+// messagix takes a zerolog logger. It writes to stderr only, so the app can
+// never log cookie values or message bodies to the NDJSON stdout channel.
+var igLogger = zerolog.New(os.Stderr).
+	Level(zerolog.WarnLevel).
+	With().
+	Str("module", "ig-sidecar").
+	Timestamp().
+	Logger()
+
 // ---------------------------------------------------------------------------
 // stdout writer: one writer goroutine at a time, flushed per event
 // ---------------------------------------------------------------------------
@@ -145,9 +170,13 @@ func emit(event providerEvent) {
 }
 
 func emitAuth(state string, detail *string) {
+	emitAuthFor(platformWhatsApp, state, detail)
+}
+
+func emitAuthFor(platform, state string, detail *string) {
 	emit(providerEvent{
 		Type:     "auth_changed",
-		Platform: platformWhatsApp,
+		Platform: platform,
 		State:    state,
 		Detail:   detail,
 	})
@@ -163,18 +192,34 @@ type sidecarServer struct {
 	container *sqlstore.Container
 	cancel    context.CancelFunc
 	started   bool
+
+	// Instagram backend: a separate client and process from WhatsApp (L5).
+	ig         *messagix.Client
+	igCancel   context.CancelFunc
+	igStarted  bool
+	igUserID   int64
+	igSequence atomic.Uint64
+	platform   string
 }
 
 func (s *sidecarServer) start(cmd sidecarCommand) {
-	if cmd.Platform != "" && cmd.Platform != platformWhatsApp {
+	switch cmd.Platform {
+	case "", platformWhatsApp:
+		s.startWhatsApp(cmd)
+	case platformInstagram:
+		s.startInstagram(cmd)
+	default:
 		logger.Warnf("ignoring start for unsupported platform %q", cmd.Platform)
-		return
 	}
+}
+
+func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
 		return
 	}
+	s.platform = platformWhatsApp
 	dataDir := cmd.DataDir
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "chatmux-wa")
@@ -241,6 +286,227 @@ func (s *sidecarServer) start(cmd sidecarCommand) {
 		logger.Errorf("connect: %v", err)
 		emitAuth("error", stringPtr("WhatsApp connect failed: "+err.Error()))
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Instagram backend (messagix), same process and NDJSON contract as WhatsApp
+// ---------------------------------------------------------------------------
+
+// parseCookieHeader accepts a pasted Cookie header (or newline-separated
+// name=value pairs). Values are never logged.
+func parseCookieHeader(raw string) map[igcookies.MetaCookieName]string {
+	values := map[igcookies.MetaCookieName]string{}
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '\r'
+	})
+	for _, field := range fields {
+		name, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		value = strings.TrimSpace(value)
+		if name == "" || value == "" {
+			continue
+		}
+		values[igcookies.MetaCookieName(name)] = value
+	}
+	return values
+}
+
+func (s *sidecarServer) startInstagram(cmd sidecarCommand) {
+	s.mu.Lock()
+	if s.igStarted {
+		// A live client owns the slot. A process that only emitted
+		// WaitingForCookies/Error has no client yet, so a later Start with
+		// pasted cookies may take over instead of being ignored.
+		if s.ig != nil {
+			s.mu.Unlock()
+			return
+		}
+		s.igStarted = false
+	}
+	dataDir := cmd.DataDir
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "chatmux-ig")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		s.mu.Unlock()
+		logger.Errorf("create Instagram data dir: %v", err)
+		emitAuthFor(platformInstagram, "error", stringPtr("cannot create Instagram data dir"))
+		return
+	}
+	jar := &igcookies.Cookies{Platform: igtypes.Instagram}
+	jar.UpdateValues(parseCookieHeader(cmd.Cookies))
+	s.platform = platformInstagram
+	if len(jar.GetMissingCookieNames()) > 0 {
+		s.igStarted = true
+		s.mu.Unlock()
+		emitAuthFor(
+			platformInstagram,
+			"waiting_for_cookies",
+			stringPtr("paste the sessionid, csrftoken and ds_user_id cookies"),
+		)
+		return
+	}
+	// Test-only switch used by instagram_smoke: prove the cookie-present path
+	// without dialing Meta. The app never sets this.
+	if os.Getenv("CHATMUX_TEST_NO_NETWORK") == "1" {
+		s.igStarted = true
+		s.mu.Unlock()
+		emitAuthFor(platformInstagram, "error", stringPtr("Instagram network is disabled in tests"))
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	client := messagix.NewClient(jar, igLogger, &messagix.Config{})
+	client.SetEventHandler(func(_ context.Context, evt any) {
+		s.handleInstagramEvent(evt)
+	})
+	s.ig = client
+	s.igCancel = cancel
+	s.igUserID = jar.GetUserID()
+	s.igStarted = true
+	s.mu.Unlock()
+
+	go func() {
+		if err := client.Connect(ctx); err != nil {
+			logger.Errorf("Instagram connect: %v", err)
+			emitAuthFor(platformInstagram, "error", stringPtr("Instagram connect failed"))
+			return
+		}
+		// L4: only a confirmed session may issue the ConnectedToken; a socket
+		// that came up without valid cookies stays Error.
+		if !client.IsAuthenticated() {
+			emitAuthFor(platformInstagram, "error", stringPtr("Instagram cookies were rejected"))
+			return
+		}
+		emitAuthFor(platformInstagram, "connected", stringPtr("cookie_login"))
+		<-ctx.Done()
+	}()
+}
+
+func (s *sidecarServer) handleInstagramEvent(raw any) {
+	tbl, ok := raw.(*table.LSTable)
+	if !ok || tbl == nil {
+		return
+	}
+	for _, thread := range tbl.LSDeleteThenInsertThread {
+		if thread == nil {
+			continue
+		}
+		name := thread.ThreadName
+		if name == "" {
+			name = strconv.FormatInt(thread.ThreadKey, 10)
+		}
+		emit(providerEvent{
+			Type: "room_upserted",
+			Room: &room{
+				ID:       strconv.FormatInt(thread.ThreadKey, 10),
+				Platform: platformInstagram,
+				Name:     name,
+			},
+		})
+	}
+	for _, msg := range tbl.LSInsertMessage {
+		if msg == nil {
+			continue
+		}
+		s.emitInstagramMessage(msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+	}
+	for _, msg := range tbl.LSDeleteThenInsertMessage {
+		if msg == nil {
+			continue
+		}
+		s.emitInstagramMessage(msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+	}
+}
+
+func (s *sidecarServer) emitInstagramMessage(
+	threadKey, timestampMS int64,
+	messageID string,
+	senderID int64,
+	text string,
+) {
+	if messageID == "" {
+		return
+	}
+	s.mu.Lock()
+	fromMe := s.igUserID != 0 && senderID == s.igUserID
+	s.mu.Unlock()
+	roomID := strconv.FormatInt(threadKey, 10)
+	emit(providerEvent{
+		Type: "room_upserted",
+		Room: &room{ID: roomID, Platform: platformInstagram, Name: roomID},
+	})
+	content := any("unsupported")
+	if text != "" {
+		content = map[string]any{"text": text}
+	}
+	status := "read"
+	if fromMe {
+		status = "sent"
+	}
+	emit(providerEvent{
+		Type: "message_received",
+		Message: &message{
+			Platform:  platformInstagram,
+			RoomID:    roomID,
+			ID:        messageID,
+			Timestamp: timestampMS,
+			IsFromMe:  fromMe,
+			Content:   content,
+			Status:    status,
+		},
+	})
+}
+
+func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
+	s.mu.Lock()
+	client := s.ig
+	s.mu.Unlock()
+	if client == nil {
+		logger.Warnf("Instagram send_text before start")
+		return
+	}
+	threadID, err := strconv.ParseInt(cmd.RoomID, 10, 64)
+	if err != nil {
+		logger.Warnf("Instagram send_text bad room %q", cmd.RoomID)
+		return
+	}
+	sequence := s.igSequence.Add(1)
+	otid := time.Now().UnixMilli()*1000 + int64(sequence%1000)
+	_, err = client.ExecuteTasks(context.Background(), &igsocket.SendMessageTask{
+		ThreadId:         threadID,
+		Otid:             otid,
+		Source:           table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX,
+		SendType:         table.TEXT,
+		SyncGroup:        1,
+		Text:             cmd.Text,
+	})
+	if err != nil {
+		logger.Errorf("Instagram send_text: %v", err)
+		emitAuthFor(platformInstagram, "error", stringPtr("Instagram send failed"))
+		return
+	}
+	emit(providerEvent{
+		Type: "message_received",
+		Message: &message{
+			Platform:  platformInstagram,
+			RoomID:    cmd.RoomID,
+			ID:        fmt.Sprintf("ig-%d", otid),
+			Timestamp: time.Now().UnixMilli(),
+			IsFromMe:  true,
+			Content:   map[string]any{"text": cmd.Text},
+			Status:    "sent",
+		},
+	})
+}
+
+func (s *sidecarServer) activePlatform() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.platform
 }
 
 func (s *sidecarServer) handleQRChannel(ch <-chan whatsmeow.QRChannelItem) {
@@ -434,11 +700,24 @@ func (s *sidecarServer) shutdown() {
 	client := s.client
 	container := s.container
 	cancel := s.cancel
+	ig := s.ig
+	igCancel := s.igCancel
 	s.client = nil
 	s.container = nil
 	s.cancel = nil
+	s.ig = nil
+	s.igCancel = nil
+	s.igUserID = 0
 	s.started = false
+	s.igStarted = false
+	s.platform = ""
 	s.mu.Unlock()
+	if igCancel != nil {
+		igCancel()
+	}
+	if ig != nil {
+		ig.Disconnect()
+	}
 	if client != nil {
 		client.Disconnect()
 	}
@@ -504,13 +783,28 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 	case "start":
 		server.start(cmd)
 	case "send_text":
-		server.sendText(cmd)
+		if server.activePlatform() == platformInstagram {
+			server.sendInstagramText(cmd)
+		} else {
+			server.sendText(cmd)
+		}
 	case "mark_read":
 		server.markRead(cmd)
 	case "fetch_history":
-		// whatsmeow does not expose a server-side history fetch primitive;
-		// history arrives through events.HistorySync after pairing.
-		logger.Infof("fetch_history: served from embedded history sync events")
+		if server.activePlatform() == platformInstagram {
+			// messagix has no synchronous history primitive; the page is
+			// already in the local store. Always settle the request (T-13).
+			emit(providerEvent{
+				Type:     "history_fetch_done",
+				Platform: platformInstagram,
+				RoomID:   cmd.RoomID,
+				Rows:     0,
+			})
+		} else {
+			// whatsmeow does not expose a server-side history fetch primitive;
+			// history arrives through events.HistorySync after pairing.
+			logger.Infof("fetch_history: served from embedded history sync events")
+		}
 	case "stop":
 		server.shutdown()
 		return false

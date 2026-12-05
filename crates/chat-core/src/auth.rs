@@ -46,7 +46,10 @@ pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
             AuthInput::Phone(_) => AuthState::WaitingForPhone,
             AuthInput::Code(_) | AuthInput::Password(_) => current,
         },
-        AuthState::Disconnected | AuthState::WaitingForQr | AuthState::Connected => current,
+        AuthState::Disconnected
+        | AuthState::WaitingForQr
+        | AuthState::WaitingForCookies
+        | AuthState::Connected => current,
     }
 }
 

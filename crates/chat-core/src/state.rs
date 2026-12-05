@@ -610,6 +610,7 @@ impl AppState {
     ///
     /// LAW: isolation_crashed_disconnects
     /// LAW: isolation_other_untouched
+    /// LAW: ig_crash_leaves_whatsapp
     fn crash_platform(&mut self, platform: Platform) {
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }

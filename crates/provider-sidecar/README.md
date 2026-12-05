@@ -1,6 +1,9 @@
 # provider-sidecar
 
-WhatsApp provider over the Go `wa-sidecar` process (BLUEPRINT sections 7D, 8B, 8C).
+Supervisor for the Go `wa-sidecar` process, which serves **WhatsApp** and
+**Instagram DM / Messenger** (BLUEPRINT sections 7D, 8B, 8C). One process per
+platform, selected by the `start` command's `platform` field: a crash on one
+never touches the other (L5).
 
 ## Distribution
 
@@ -22,19 +25,28 @@ The WhatsApp session database lives under the OS data directory from the
 `directories` crate (`data_local_dir()/ChatMux/whatsapp.db`), never in the
 repository.
 
+Instagram cookies are written to `data_local_dir()/ChatMux/instagram.cookies`,
+encrypted with the shared `session-crypto` crate (the T-8 scheme: DPAPI on
+Windows, OS keychain + XChaCha20-Poly1305 elsewhere). The plaintext is only in
+memory, `CookieJar`'s `Debug` is redacted, and the file is gitignored.
+
 ## Lifecycle
 
-* Lazy spawn: the caller starts the provider only when WhatsApp is activated.
+* Lazy spawn: the caller starts a provider only when its platform is activated.
+* One process per platform: `spawn` (WhatsApp) and `spawn_instagram` each get
+  their own supervisor, child and Job Object, so crashes are isolated (L5).
 * Windows: `CREATE_NO_WINDOW | CREATE_SUSPENDED`, assign to a private RAII Job
   Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resume the primary
   thread (`src/win32_job.rs`). A job failure drops the suspended child, which
   kills and reaps it.
 * Linux: `PR_SET_PDEATHSIG(SIGKILL)` + its own process group (`src/linux_job.rs`).
 * All OSes: the Go process exits on stdin EOF.
-* Crash: emit `SidecarCrashed { platform: WhatsApp }`, then restart with the
+* Crash: emit `SidecarCrashed { platform }`, then restart with the
   capped exponential backoff from `spec/LAWS.bend`.
-* Restart: replay the remembered `Start { platform, data_dir }` before wiring
-  the new stdin, so the respawned child reaches `WaitingForQr` (fresh session)
-  or `Connected` with `restored_session` (stored session).
-* Stop is terminal: `Stopped` never respawns; selecting WhatsApp again creates
-  a fresh supervisor (`should_attach`).
+* Restart: replay the remembered `Start { platform, data_dir, cookies }` before
+  wiring the new stdin, so the respawned child resumes. WhatsApp reaches
+  `WaitingForQr` (fresh session) or `Connected` with `restored_session` (stored
+  session); Instagram reaches `WaitingForCookies`, `Error` or `Connected` with
+  `cookie_login`.
+* Stop is terminal: `Stopped` never respawns; selecting the platform again
+  creates a fresh supervisor (`should_attach`).

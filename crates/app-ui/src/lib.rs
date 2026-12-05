@@ -18,12 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId,
-    SEARCH_PAGE_MAX, Store,
-    UnifiedMessage, WindowState, burst_individual, burst_summary, exhausted_after_fetch,
-    fetch_clears_guard, history_fetch_allowed, is_live_message, notify_decision,
-    notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
+    SEARCH_PAGE_MAX, Store, UnifiedMessage, WindowState, burst_individual, burst_summary,
+    exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, is_live_message,
+    notify_decision, notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
 };
-use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
+use provider_sidecar::{
+    InstagramMark, InstagramProvider, SidecarConfig, WhatsAppMark, WhatsAppProvider,
+};
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -67,6 +68,7 @@ pub struct Ui {
     commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
     whatsapp: Option<WhatsAppProvider>,
+    instagram: Option<InstagramProvider>,
     slack: Option<SlackProvider>,
     /// Latest QR payload from the WhatsApp sidecar (AuthChanged detail).
     wa_qr: Option<String>,
@@ -240,6 +242,7 @@ fn headless_init() -> Ui {
         commands,
         telegram: None,
         whatsapp: None,
+        instagram: None,
         slack: None,
         wa_qr: None,
         store: None,
@@ -322,9 +325,11 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                     && selected.1.as_str() == message.room_id().as_str()
             });
             active
-                && s.app.room(message.platform(), message.room_id()).is_some_and(
-                    |state| own_message_while_shifted(state.window_state(), message.is_from_me()),
-                )
+                && s.app
+                    .room(message.platform(), message.room_id())
+                    .is_some_and(|state| {
+                        own_message_while_shifted(state.window_state(), message.is_from_me())
+                    })
         } else {
             false
         };
@@ -334,8 +339,7 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             && !history_row
         {
             let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
-                *platform == message.platform()
-                    && room_id.as_str() == message.room_id().as_str()
+                *platform == message.platform() && room_id.as_str() == message.room_id().as_str()
             });
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
             let live = is_live_message(message.timestamp(), watermark, false);
@@ -500,10 +504,7 @@ fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
         .find(|room| {
             room.platform == message.platform() && room.id.as_str() == message.room_id().as_str()
         })
-        .map_or_else(
-            || message.room_id().to_string(),
-            |room| room.name.clone(),
-        );
+        .map_or_else(|| message.room_id().to_string(), |room| room.name.clone());
     let body = match message.content() {
         MessageContent::Text(text) => text.clone(),
         MessageContent::Image { .. } => String::from("[image]"),
@@ -563,6 +564,7 @@ fn init() -> Ui {
         commands: command_tx,
         telegram,
         whatsapp: None,
+        instagram: None,
         slack,
         wa_qr: None,
         store,
@@ -663,9 +665,11 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
     let before = cursor.as_ref().map(|(timestamp, id)| (*timestamp, id));
     let page = match s.store.as_ref() {
         Some(_) if !s.history_exhausted.contains(&key) => {
-            match s.store.as_ref().map(|store| {
-                store.page_before(platform, &room_id, before, HISTORY_PAGE)
-            }) {
+            match s
+                .store
+                .as_ref()
+                .map(|store| store.page_before(platform, &room_id, before, HISTORY_PAGE))
+            {
                 Some(Ok(messages)) => Some(messages),
                 Some(Err(error)) => {
                     s.store_error = Some(format!("history page failed: {error}"));
@@ -769,16 +773,14 @@ fn load_newer_page(s: &mut Ui, platform: Platform, room_id: RoomId) {
         return;
     };
     let page = match s.store.as_ref() {
-        Some(store) => {
-            store.page_after(platform, &room_id, (newest.0, &newest.1), HISTORY_PAGE)
-        }
+        Some(store) => store.page_after(platform, &room_id, (newest.0, &newest.1), HISTORY_PAGE),
         None => return,
     };
     match page {
         Ok(messages) => {
-            let candidate = messages
-                .last()
-                .map_or(newest, |message| (message.timestamp(), message.id().clone()));
+            let candidate = messages.last().map_or(newest, |message| {
+                (message.timestamp(), message.id().clone())
+            });
             let at_latest = s.store.as_ref().is_some_and(|store| {
                 store
                     .has_newer(platform, &room_id, (candidate.0, &candidate.1))
@@ -845,9 +847,11 @@ fn request_provider_history(
                 .fetch_history(room_id.clone(), before, HISTORY_PAGE)
                 .is_ok()
         }),
-        // ponytail: Instagram is seeded by the mock only; a real provider adds
-        // its own fetch_history here.
-        Platform::Instagram => false,
+        Platform::Instagram => s.instagram.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
     }
 }
 
@@ -898,6 +902,9 @@ fn ensure_message_loaded(
 fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::WhatsApp {
         ensure_whatsapp(s);
+    }
+    if platform == Platform::Instagram {
+        ensure_instagram(s);
     }
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
@@ -1083,8 +1090,7 @@ fn spawn_telegram(
 /// `poll` notification gate and live watermark apply unchanged.
 fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
     let config = SlackConfig::load().ok()?;
-    let (command_tx, command_rx) =
-        mpsc::channel::<SlackCommand>(provider_slack::CHANNEL_CAPACITY);
+    let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(provider_slack::CHANNEL_CAPACITY);
     let provider = SlackProvider::new(command_tx);
     let wake: provider_slack::Wake = Arc::new(|| {
         if let Some(waker) = WAKER.get() {
@@ -1295,7 +1301,7 @@ static SEED_ROOMS: &[SeedRoom] = &[
 
 fn auth_for(platform: Platform) -> AuthState {
     match platform {
-        Platform::Instagram => AuthState::WaitingForQr,
+        Platform::Instagram => AuthState::WaitingForCookies,
         _ => AuthState::Connected,
     }
 }
@@ -1446,6 +1452,9 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                         s.selected = None;
                         if platform == Platform::WhatsApp {
                             ensure_whatsapp(s);
+                        }
+                        if platform == Platform::Instagram {
+                            ensure_instagram(s);
                         }
                     }
                 })
@@ -1647,10 +1656,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
         .app
         .rooms()
         .find(|room| room.platform == hit.platform() && room.id.as_str() == hit.room_id().as_str())
-        .map_or_else(
-            || hit.room_id().to_string(),
-            |room| room.name.clone(),
-        );
+        .map_or_else(|| hit.room_id().to_string(), |room| room.name.clone());
     let platform = hit.platform();
     let room_id = hit.room_id().clone();
     let message_id = hit.id().clone();
@@ -1791,10 +1797,57 @@ fn ensure_whatsapp(s: &mut Ui) {
     }
 }
 
+fn ensure_instagram(s: &mut Ui) {
+    let existing = s.instagram.as_ref().map(InstagramProvider::phase);
+    // Same supervisor rule as WhatsApp: a Stopped/missing one is replaced, a
+    // Running/Backoff one is kept.
+    if !provider_sidecar::should_attach(existing) {
+        return;
+    }
+    s.instagram = None;
+    let config = match SidecarConfig::resolve() {
+        Ok(config) => config,
+        Err(error) => {
+            report_sidecar_error(
+                s,
+                Platform::Instagram,
+                &format!("instagram sidecar: {error}"),
+            );
+            return;
+        }
+    };
+    let wake: provider_sidecar::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    match provider_sidecar::spawn_instagram(config, s.events_tx.clone(), wake) {
+        Ok(provider) => {
+            if let Err(error) = provider.start_from_store() {
+                report_sidecar_error(
+                    s,
+                    Platform::Instagram,
+                    &format!("instagram sidecar start: {error}"),
+                );
+            }
+            s.instagram = Some(provider);
+        }
+        Err(error) => report_sidecar_error(
+            s,
+            Platform::Instagram,
+            &format!("instagram sidecar: {error}"),
+        ),
+    }
+}
+
 fn report_whatsapp_error(s: &Ui, text: &str) {
+    report_sidecar_error(s, Platform::WhatsApp, text);
+}
+
+fn report_sidecar_error(s: &Ui, platform: Platform, text: &str) {
     eprintln!("chatmux: {text}");
     let _ = s.events_tx.try_send(ProviderEvent::AuthChanged {
-        platform: Platform::WhatsApp,
+        platform,
         state: AuthState::Error,
         detail: Some(text.to_owned()),
     });
@@ -1876,6 +1929,97 @@ fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
                             .wrap(),
                     )
                     .child(content),
+            ),
+        )
+}
+
+fn instagram_auth_area(s: &Ui, t: Theme) -> El {
+    let state = s.app.auth_state(Platform::Instagram);
+    let (title, hint) = match state {
+        AuthState::WaitingForCookies => (
+            "Sign in to Instagram",
+            "Paste the session cookies (sessionid, csrftoken, ds_user_id) from a signed-in browser. They are stored encrypted on this device.",
+        ),
+        AuthState::Error => (
+            "Instagram sign-in error",
+            s.auth_error
+                .as_deref()
+                .unwrap_or("Instagram could not sign in with those cookies."),
+        ),
+        AuthState::Disconnected => (
+            "Instagram disconnected",
+            "The sidecar reconnects with backoff. Paste fresh cookies to sign in again.",
+        ),
+        _ => ("Instagram", "Waiting for the sidecar."),
+    };
+    col()
+        .key("chat")
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(t.bg.alpha(0.25))
+        .child(
+            row()
+                .key("auth-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(text("Instagram").font(type_::TITLE).color(t.text)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col().w_full().grow(1.0).center().child(
+                col()
+                    .key("ig-auth-panel")
+                    .w(440.0)
+                    .padding(16.0)
+                    .gap(space::S3)
+                    .radius(radius::LG)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+                    .child(
+                        text(hint.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        el().key("ig-auth-input-shell")
+                            .w_full()
+                            .h(38.0)
+                            .px(space::S3)
+                            .center_y()
+                            .radius(radius::MD)
+                            .fill(t.bg)
+                            .border(1.0, t.card_border)
+                            .child(
+                                text_input(&s.auth_input, type_::BODY)
+                                    .key("ig-auth-input")
+                                    .w_full()
+                                    .single_line()
+                                    .label("sessionid=...; csrftoken=...; ds_user_id=...")
+                                    .color(t.text)
+                                    .on_edit(|s: &mut Ui| &mut s.auth_input)
+                                    .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("ig-auth-submit")
+                            .role("button")
+                            .label("Sign in")
+                            .h(38.0)
+                            .center()
+                            .radius(radius::MD)
+                            .fill(tok::accent(0, true))
+                            .hover(t.hover)
+                            .on_press(submit_auth)
+                            .child(text("Sign in").font(type_::LABEL).color(rune::Color::WHITE)),
+                    ),
             ),
         )
 }
@@ -2018,6 +2162,7 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
         AuthState::WaitingForQr | AuthState::Connected => {
             ("Telegram", "Not waiting for auth input.")
         }
+        AuthState::WaitingForCookies => ("Instagram", "Paste session cookies."),
     }
 }
 
@@ -2026,7 +2171,7 @@ fn auth_field_label(state: AuthState) -> &'static str {
         AuthState::WaitingForPhone | AuthState::Error | AuthState::Disconnected => "Phone",
         AuthState::WaitingForCode => "Login code",
         AuthState::WaitingForPassword => "Password",
-        AuthState::WaitingForQr | AuthState::Connected => "Input",
+        AuthState::WaitingForQr | AuthState::WaitingForCookies | AuthState::Connected => "Input",
     }
 }
 
@@ -2035,6 +2180,11 @@ fn chat_area(s: &Ui, t: Theme) -> El {
         && s.app.auth_state(Platform::WhatsApp) != AuthState::Connected
     {
         return whatsapp_auth_area(s, t);
+    }
+    if s.active == Platform::Instagram
+        && s.app.auth_state(Platform::Instagram) != AuthState::Connected
+    {
+        return instagram_auth_area(s, t);
     }
     if s.active == Platform::Telegram
         && s.app.auth_state(Platform::Telegram) != AuthState::Connected
@@ -2093,11 +2243,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     let message_count = messages.len();
     let row_keys = messages.clone();
     let rows = messages;
-    let mut body = col()
-        .key("chat-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0);
+    let mut body = col().key("chat-body").w_full().grow(1.0).min_h(0.0);
     if loading_history {
         body = body.child(
             row()
@@ -2112,70 +2258,63 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                 ),
         );
     }
-    body = body
-        .child(
-            col()
-                .key("messages-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(if empty {
-                    empty_hint("No messages yet", t)
-                } else {
-                    col()
-                        .key("messages")
-                        .w_full()
-                        .px(20.0)
-                        .py(16.0)
-                        .gap(space::S3)
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            rows.len(),
-                            72.0,
-                            move |_s: &Ui, i| {
-                                row_keys.get(i).map_or(Cow::Borrowed("msg"), |message| {
-                                    Cow::Owned(format!("msg-{}", message.id()))
-                                })
-                            },
-                            move |s: &Ui, i| {
-                                let Some(message) = rows.get(i) else {
-                                    return el();
-                                };
-                                let highlighted = s
-                                    .highlight
-                                    .as_ref()
-                                    .is_some_and(|id| id == message.id());
-                                message_row(message, highlighted, t)
-                            },
-                        )
-                        // The first visible row is the oldest: reaching it asks
-                        // `poll` to page SQLite, off the render path.
-                        .on_visible_rows(move |s: &mut Ui, range| {
-                            let Some(selected) = s.selected.clone() else {
-                                return false;
+    body = body.child(
+        col()
+            .key("messages-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(if empty {
+                empty_hint("No messages yet", t)
+            } else {
+                col()
+                    .key("messages")
+                    .w_full()
+                    .px(20.0)
+                    .py(16.0)
+                    .gap(space::S3)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        rows.len(),
+                        72.0,
+                        move |_s: &Ui, i| {
+                            row_keys.get(i).map_or(Cow::Borrowed("msg"), |message| {
+                                Cow::Owned(format!("msg-{}", message.id()))
+                            })
+                        },
+                        move |s: &Ui, i| {
+                            let Some(message) = rows.get(i) else {
+                                return el();
                             };
-                            if range.start == 0
-                                && !s.history_older_in_flight.contains(&selected)
-                            {
-                                s.history_wanted = Some(selected.clone());
-                                return true;
-                            }
-                            if range.end >= message_count
-                                && !s.history_newer_in_flight.contains(&selected)
-                                && s.app
-                                    .room(selected.0, &selected.1)
-                                    .is_some_and(|state| {
-                                        state.window_state() == WindowState::Shifted
-                                    })
-                            {
-                                s.history_next_wanted = Some(selected);
-                                return true;
-                            }
-                            false
-                        })
-                }),
-        );
+                            let highlighted =
+                                s.highlight.as_ref().is_some_and(|id| id == message.id());
+                            message_row(message, highlighted, t)
+                        },
+                    )
+                    // The first visible row is the oldest: reaching it asks
+                    // `poll` to page SQLite, off the render path.
+                    .on_visible_rows(move |s: &mut Ui, range| {
+                        let Some(selected) = s.selected.clone() else {
+                            return false;
+                        };
+                        if range.start == 0 && !s.history_older_in_flight.contains(&selected) {
+                            s.history_wanted = Some(selected.clone());
+                            return true;
+                        }
+                        if range.end >= message_count
+                            && !s.history_newer_in_flight.contains(&selected)
+                            && s.app
+                                .room(selected.0, &selected.1)
+                                .is_some_and(|state| state.window_state() == WindowState::Shifted)
+                        {
+                            s.history_next_wanted = Some(selected);
+                            return true;
+                        }
+                        false
+                    })
+            }),
+    );
     if pending_new > 0 {
         body = body.child(
             row()
@@ -2198,53 +2337,52 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                 ),
         );
     }
-    body = body
-        .child(
-            row()
-                .key("composer-bar")
-                .w_full()
-                .px(16.0)
-                .py(space::S3)
-                .gap(space::S2)
-                .center_y()
-                .fill(t.card.alpha(0.5))
-                .child(
-                    el().key("composer-shell")
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h(36.0)
-                        .px(space::S3)
-                        .center_y()
-                        .radius(radius::MD)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .child(
-                            text_input(&s.composer, type_::BODY)
-                                .key("composer")
-                                .w_full()
-                                .single_line()
-                                .label("Message")
-                                .color(t.text)
-                                .on_edit(|s: &mut Ui| &mut s.composer)
-                                .on_submit(|s: &mut Ui, _tx| send_from_composer(s)),
-                        ),
-                )
-                .child(
-                    row()
-                        .key("send")
-                        .role("button")
-                        .label("Send")
-                        .h(36.0)
-                        .px(16.0)
-                        .center()
-                        .radius(radius::MD)
-                        .fill(tok::accent(0, true))
-                        .hover(t.hover)
-                        .on_press(send_from_composer)
-                        .child(text("Send").font(type_::LABEL).color(rune::Color::WHITE)),
-                ),
-        );
+    body = body.child(
+        row()
+            .key("composer-bar")
+            .w_full()
+            .px(16.0)
+            .py(space::S3)
+            .gap(space::S2)
+            .center_y()
+            .fill(t.card.alpha(0.5))
+            .child(
+                el().key("composer-shell")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .h(36.0)
+                    .px(space::S3)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text_input(&s.composer, type_::BODY)
+                            .key("composer")
+                            .w_full()
+                            .single_line()
+                            .label("Message")
+                            .color(t.text)
+                            .on_edit(|s: &mut Ui| &mut s.composer)
+                            .on_submit(|s: &mut Ui, _tx| send_from_composer(s)),
+                    ),
+            )
+            .child(
+                row()
+                    .key("send")
+                    .role("button")
+                    .label("Send")
+                    .h(36.0)
+                    .px(16.0)
+                    .center()
+                    .radius(radius::MD)
+                    .fill(tok::accent(0, true))
+                    .hover(t.hover)
+                    .on_press(send_from_composer)
+                    .child(text("Send").font(type_::LABEL).color(rune::Color::WHITE)),
+            ),
+    );
 
     col()
         .key("chat")
@@ -2341,6 +2479,15 @@ fn send_from_composer(s: &mut Ui) {
             return;
         };
         whatsapp.send_text(&token, &room_id, &body).is_ok()
+    } else if platform == Platform::Instagram {
+        let Some(instagram) = s.instagram.as_ref() else {
+            return;
+        };
+        // L4: Instagram sends through the same capability token.
+        let Some(token) = s.app.connected::<InstagramMark>(Platform::Instagram) else {
+            return;
+        };
+        instagram.send_text(&token, &room_id, &body).is_ok()
     } else if platform == Platform::Slack
         && let Some(slack) = s.slack.as_ref()
     {
@@ -2367,18 +2514,35 @@ fn send_from_composer(s: &mut Ui) {
 }
 
 fn submit_auth(s: &mut Ui) {
-    if s.telegram.is_none() {
-        return;
-    }
     let body = s.auth_input.text.trim().to_owned();
     if body.is_empty() {
+        return;
+    }
+    // Instagram's cookie login goes straight to its own sidecar process; the
+    // connected token still comes only from the confirmed provider event.
+    if s.active == Platform::Instagram {
+        if s.instagram.is_none() {
+            ensure_instagram(s);
+        }
+        if let Some(instagram) = s.instagram.as_ref()
+            && instagram.login(&body).is_ok()
+        {
+            s.auth_input.text.clear();
+            s.auth_input.set_caret(0);
+        }
+        return;
+    }
+    if s.telegram.is_none() {
         return;
     }
     let input = match s.app.auth_state(Platform::Telegram) {
         AuthState::WaitingForPhone | AuthState::Error => AuthInput::Phone(body),
         AuthState::WaitingForCode => AuthInput::Code(body),
         AuthState::WaitingForPassword => AuthInput::Password(body),
-        AuthState::Disconnected | AuthState::WaitingForQr | AuthState::Connected => return,
+        AuthState::Disconnected
+        | AuthState::WaitingForQr
+        | AuthState::WaitingForCookies
+        | AuthState::Connected => return,
     };
     // One mutation path: next_auth lives in chat-core and mirrors the Bend law.
     s.app.reduce(AppAction::AuthInput {
@@ -2411,7 +2575,8 @@ fn auth_color(state: AuthState, t: Theme) -> rune::Color {
         AuthState::WaitingForQr
         | AuthState::WaitingForPhone
         | AuthState::WaitingForCode
-        | AuthState::WaitingForPassword => tok::accent(3, true),
+        | AuthState::WaitingForPassword
+        | AuthState::WaitingForCookies => tok::accent(3, true),
         AuthState::Error => tok::accent(2, true),
         AuthState::Disconnected => t.control_off,
     }

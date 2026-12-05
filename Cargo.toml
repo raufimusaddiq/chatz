@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/chat-core",
+    "crates/session-crypto",
     "crates/provider-telegram",
     "crates/provider-sidecar",
     "crates/provider-slack",

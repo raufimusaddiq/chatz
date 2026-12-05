@@ -38,6 +38,7 @@ type AuthState is Data:
   WaitingForPhone{}
   WaitingForCode{}
   WaitingForPassword{}
+  WaitingForCookies{}
   Connected{}
   Error{}
 
@@ -512,6 +513,18 @@ law isolation_other_untouched:
   for s: Slots
   {slots_second(crash_first(s)) == slots_second(s) : AuthState}
 
+def crash_second(s: Slots) -> Slots:
+  match s:
+    case MkSlots{a, _}:
+      MkSlots{a, Disconnected{}}
+
+# T-14: an Instagram crash disconnects Instagram and leaves WhatsApp (first
+# slot) exactly as it was. Rust counterpart: AppState::crash_platform, called
+# from AppState::reduce_event for ProviderEvent::SidecarCrashed.
+law ig_crash_leaves_whatsapp:
+  for s: Slots
+  {slots_first(crash_second(s)) == slots_first(s) : AuthState}
+
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -697,6 +710,60 @@ law wa_crash_blocks_send:
 
 law wa_connected_not_from_qr:
   {auth_is_connected(wa_auth_transition(Connected{}, QrWait{})) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-14: Instagram cookie login and lifecycle
+# ---------------------------------------------------------------------------
+# The Instagram backend in the same Go sidecar logs in with pasted session
+# cookies, never a QR code. No cookies means WaitingForCookies (never
+# Connected); a successful cookie login is the only path to Connected; a
+# rejected cookie set is Error and blocks sending; a crash is Disconnected.
+# Rust counterpart: provider_sidecar::instagram_auth_transition, called from
+# the supervisor when an Instagram AuthChanged event arrives and on a crash.
+
+type IgAuthSignal is Data:
+  IgNoCookies{}
+  IgCookiesOk{}
+  IgRejected{}
+  IgOffline{}
+
+def ig_auth_transition(prev: AuthState, signal: IgAuthSignal) -> AuthState:
+  match signal:
+    case IgNoCookies{}:
+      WaitingForCookies{}
+    case IgCookiesOk{}:
+      Connected{}
+    case IgRejected{}:
+      Error{}
+    case IgOffline{}:
+      Disconnected{}
+
+law ig_no_cookies_waits:
+  {ig_auth_transition(Disconnected{}, IgNoCookies{}) == WaitingForCookies{} : AuthState}
+
+law ig_no_cookies_never_connect:
+  {auth_is_connected(ig_auth_transition(WaitingForQr{}, IgNoCookies{})) == False{} : Bool}
+
+law ig_cookies_connect:
+  {ig_auth_transition(WaitingForCookies{}, IgCookiesOk{}) == Connected{} : AuthState}
+
+law ig_rejected_blocks_send:
+  {can_send(ig_auth_transition(WaitingForCookies{}, IgRejected{})) == False{} : Bool}
+
+law ig_crash_disconnects:
+  {ig_auth_transition(Connected{}, IgOffline{}) == Disconnected{} : AuthState}
+
+law ig_crash_blocks_send:
+  {can_send(ig_auth_transition(Connected{}, IgOffline{})) == False{} : Bool}
+
+# The Instagram instance runs the same supervisor as WhatsApp, so restart and
+# stop obey the same phase machine. The Rust mirror is phase_transition, also
+# tagged for the WhatsApp laws above; these pin the Instagram instance.
+law ig_restart_returns_running:
+  {phase_transition(BackoffP{}, RestartSig{}) == RunningP{} : SidecarPhase}
+
+law ig_stop_is_terminal:
+  {phase_transition(RunningP{}, StopSig{}) == StoppedP{} : SidecarPhase}
 
 # ---------------------------------------------------------------------------
 # Bounded NDJSON reader
