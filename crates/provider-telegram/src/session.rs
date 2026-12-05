@@ -539,7 +539,7 @@ fn decode_key(hex: &str) -> Result<[u8; 32], SessionFileError> {
         )));
     }
     let mut key = Vec::with_capacity(32);
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.chunks(2) {
         let (high, low) = match pair {
             [high, low] => (*high, *low),
             _ => {
