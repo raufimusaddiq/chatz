@@ -513,6 +513,219 @@ law isolation_other_untouched:
   {slots_second(crash_first(s)) == slots_second(s) : AuthState}
 
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Phase 3: WhatsApp sidecar lifecycle and auth gate
+# ---------------------------------------------------------------------------
+# The supervisor is a small state machine: a crash enters Backoff, a restart
+# returns to Running, and Stop is terminal (Stopped never respawns). A healthy
+# run resets the retry delay. Auth changes only through signals the Go sidecar
+# actually emits; Connected is reachable only from PairOk or RestoredOk.
+
+type Backoff is Data:
+  B250{}
+  B500{}
+  B1000{}
+  B2000{}
+  B4000{}
+  B8000{}
+
+def initial_backoff() -> Backoff:
+  B250{}
+
+def bump_backoff(b: Backoff) -> Backoff:
+  match b:
+    case B250{}:
+      B500{}
+    case B500{}:
+      B1000{}
+    case B1000{}:
+      B2000{}
+    case B2000{}:
+      B4000{}
+    case B4000{}:
+      B8000{}
+    case B8000{}:
+      B8000{}
+
+law backoff_starts_small:
+  {initial_backoff() == B250{} : Backoff}
+
+law backoff_250_grows:
+  {bump_backoff(B250{}) == B500{} : Backoff}
+
+law backoff_500_grows:
+  {bump_backoff(B500{}) == B1000{} : Backoff}
+
+law backoff_1000_grows:
+  {bump_backoff(B1000{}) == B2000{} : Backoff}
+
+law backoff_2000_grows:
+  {bump_backoff(B2000{}) == B4000{} : Backoff}
+
+law backoff_4000_grows:
+  {bump_backoff(B4000{}) == B8000{} : Backoff}
+
+law backoff_is_capped:
+  {bump_backoff(B8000{}) == B8000{} : Backoff}
+
+def backoff_after_run(b: Backoff, healthy: Bool) -> Backoff:
+  match healthy:
+    case True{}:
+      initial_backoff()
+    case False{}:
+      b
+
+law healthy_run_resets_backoff:
+  {backoff_after_run(B8000{}, True{}) == B250{} : Backoff}
+
+law short_run_keeps_backoff:
+  {backoff_after_run(B2000{}, False{}) == B2000{} : Backoff}
+
+# Restart/stop lifecycle.
+type SidecarPhase is Data:
+  RunningP{}
+  BackoffP{}
+  StoppedP{}
+
+type SidecarSignal is Data:
+  CrashSig{}
+  RestartSig{}
+  StopSig{}
+
+def phase_transition(p: SidecarPhase, s: SidecarSignal) -> SidecarPhase:
+  match p:
+    case StoppedP{}:
+      StoppedP{}
+    case _:
+      match s:
+        case CrashSig{}:
+          BackoffP{}
+        case RestartSig{}:
+          RunningP{}
+        case StopSig{}:
+          StoppedP{}
+
+def phase_allows_spawn(p: SidecarPhase) -> Bool:
+  match p:
+    case StoppedP{}:
+      False{}
+    case _:
+      True{}
+
+def should_attach(p: SidecarPhase) -> Bool:
+  match p:
+    case StoppedP{}:
+      True{}
+    case _:
+      False{}
+
+law crash_from_running_enters_backoff:
+  {phase_transition(RunningP{}, CrashSig{}) == BackoffP{} : SidecarPhase}
+
+law crash_after_stop_stays_stopped:
+  {phase_transition(StoppedP{}, CrashSig{}) == StoppedP{} : SidecarPhase}
+
+law restart_returns_running:
+  {phase_transition(BackoffP{}, RestartSig{}) == RunningP{} : SidecarPhase}
+
+law stop_from_running_is_terminal:
+  {phase_transition(RunningP{}, StopSig{}) == StoppedP{} : SidecarPhase}
+
+law stop_from_backoff_is_terminal:
+  {phase_transition(BackoffP{}, StopSig{}) == StoppedP{} : SidecarPhase}
+
+law stopped_cannot_spawn:
+  {phase_allows_spawn(StoppedP{}) == False{} : Bool}
+
+law backoff_may_spawn:
+  {phase_allows_spawn(BackoffP{}) == True{} : Bool}
+
+law attach_after_stop:
+  {should_attach(StoppedP{}) == True{} : Bool}
+
+law no_attach_while_running:
+  {should_attach(RunningP{}) == False{} : Bool}
+
+law no_attach_while_backoff:
+  {should_attach(BackoffP{}) == False{} : Bool}
+
+# Auth gate: only these signals cause any transition.
+type WaAuthSignal is Data:
+  QrWait{}
+  PairOk{}
+  RestoredOk{}
+  WaError{}
+  WaOffline{}
+
+def wa_auth_transition(prev: AuthState, signal: WaAuthSignal) -> AuthState:
+  match signal:
+    case QrWait{}:
+      WaitingForQr{}
+    case PairOk{}:
+      Connected{}
+    case RestoredOk{}:
+      Connected{}
+    case WaError{}:
+      Error{}
+    case WaOffline{}:
+      Disconnected{}
+
+law wa_pair_connects:
+  {wa_auth_transition(WaitingForQr{}, PairOk{}) == Connected{} : AuthState}
+
+law wa_restored_connects_from_disconnected:
+  {wa_auth_transition(Disconnected{}, RestoredOk{}) == Connected{} : AuthState}
+
+law wa_restored_connects_from_waiting:
+  {wa_auth_transition(WaitingForQr{}, RestoredOk{}) == Connected{} : AuthState}
+
+law wa_qr_waits_after_restart:
+  {wa_auth_transition(Connected{}, QrWait{}) == WaitingForQr{} : AuthState}
+
+law wa_qr_never_connects:
+  {auth_is_connected(wa_auth_transition(WaitingForQr{}, QrWait{})) == False{} : Bool}
+
+law wa_error_blocks_send:
+  {can_send(wa_auth_transition(WaitingForQr{}, WaError{})) == False{} : Bool}
+
+law wa_crash_disconnects:
+  {wa_auth_transition(Connected{}, WaOffline{}) == Disconnected{} : AuthState}
+
+law wa_crash_blocks_send:
+  {can_send(wa_auth_transition(Connected{}, WaOffline{})) == False{} : Bool}
+
+law wa_connected_not_from_qr:
+  {auth_is_connected(wa_auth_transition(Connected{}, QrWait{})) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# Bounded NDJSON reader
+# ---------------------------------------------------------------------------
+# A line is accepted only when its byte length is <= MAX_IPC_LINE_BYTES
+# (1 MiB). The Rust counterpart is ipc::line_fits, called by IpcReader before
+# it extends the line buffer.
+
+def ipc_limit_decision(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case LT{}:
+      True{}
+    case GT{}:
+      False{}
+
+def ipc_line_fits(len: Nat) -> Bool:
+  ipc_limit_decision(Nat.cmp(len, 1048576n))
+
+law ipc_line_at_limit_fits:
+  {ipc_line_fits(1048576n) == True{} : Bool}
+
+law ipc_line_under_limit_fits:
+  {ipc_line_fits(1048575n) == True{} : Bool}
+
+law ipc_line_over_limit_dropped:
+  {ipc_line_fits(1048577n) == False{} : Bool}
+
 # T-8: Session file safety
 # ---------------------------------------------------------------------------
 # The Telegram session holds the MTProto auth key, so the file is encrypted at

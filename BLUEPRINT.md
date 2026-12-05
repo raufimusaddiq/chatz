@@ -23,7 +23,7 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 | **Local Storage & Search** | **SQLite** (`rusqlite` / `sqlx` + **FTS5**) | Single local source of truth for instant startup, `PRIMARY KEY` constraints (L2), memory paging (anti-OOM), and cross-platform global search. |
 | **Native Rust Provider (MVP)** | **`grammers`** (Pure Rust) | Pure Rust + Tokio MTProto implementation for Telegram without heavy C++ dependencies. |
 | **Native Rust Provider (Expansion)** | **`slack-morphism`** (Pure Rust) | Native Rust Slack client for work/community messaging in Phase 4. |
-| **Sidecar Language** | **Go** (1.23+) | Exclusively wraps chat protocols whose stable libraries only exist in Go, with minimal RAM overhead (~15–25 MB) and full OS address-space isolation from Rust. |
+| **Sidecar Language** | **Go** (1.26+) | Exclusively wraps chat protocols whose stable libraries only exist in Go, with minimal RAM overhead (~15–25 MB) and full OS address-space isolation from Rust. |
 | **Go Sidecar Provider (MVP)** | **`whatsmeow`** (`go.mau.fi/whatsmeow`) | The most mature and actively maintained WhatsApp multi-device library (QR code login). |
 | **Go Sidecar Provider (Expansion)** | **`messagix`** (`mautrix/meta`) | Go module for Instagram DM & FB Messenger in Phase 4, sharing the same sidecar binary. |
 | **Rust ↔ Go IPC** | **NDJSON** over `stdin` / `stdout` | Ultra-thin newline-delimited JSON protocol with strict line-size limits (bounded buffer); avoids CGO/FFI `.dll` memory-corruption risks. |
@@ -263,7 +263,7 @@ Every feature addition or state change must pass these 4 steps:
 **All platforms**
 * **Rust Toolchain:** Stable, edition 2024.
 * **Bend 2 CLI:** `bend` on `PATH` or at `~/.bend/bin/bend`.
-* **Go Toolchain (1.23+):** Required for `go vet` and to build the sidecar.
+* **Go Toolchain (1.26+):** Required for `go vet` and to build the sidecar.
 * **Pin `anomalyco/rune` Commit:** Pin the `rune` dependency in `Cargo.toml` to a specific `rev` commit to avoid daily breaking changes.
 
 **Windows only**
