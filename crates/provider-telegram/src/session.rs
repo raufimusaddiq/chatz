@@ -152,6 +152,22 @@ pub(crate) fn next_session_file(
     }
 }
 
+/// `session_load_fails_keeps_file`: a failed load/decrypt must leave the stored
+/// state exactly as observed. Returns that state only when it equals `observed`;
+/// otherwise a state-machine error, so a failure can never silently rewrite it.
+fn failed_load_state(
+    observed: SessionFileState,
+) -> Result<SessionFileState, SessionFileError> {
+    let failed = next_session_file(observed, SessionFileEvent::LoadFails);
+    if failed == observed {
+        Ok(failed)
+    } else {
+        Err(SessionFileError::Format(String::from(
+            "session state machine: a failed load changed the stored state",
+        )))
+    }
+}
+
 /// File-backed session. grammers' SQLite storage pulls a second bundled libsql
 /// SQLite into the binary, which collides at link time with chat-core's
 /// rusqlite. A JSON snapshot of the same `SessionData` avoids that and still
@@ -160,29 +176,22 @@ pub(crate) fn next_session_file(
 pub(crate) struct FileSession {
     path: PathBuf,
     data: Mutex<SessionSnapshot>,
-    /// Mirrors the on-disk transition through `next_session_file`.
-    state: Mutex<SessionFileState>,
 }
 
 impl FileSession {
     pub(crate) fn open(path: PathBuf) -> Result<Self, SessionFileError> {
-        let (data, state) = match load_session(&path)? {
-            Some(raw) => (
-                serde_json::from_slice(&raw)
-                    .map_err(|error| SessionFileError::Json(error.to_string()))?,
-                // A successful load leaves an encrypted file.
-                SessionFileState::Encrypted,
-            ),
+        let data = match load_session(&path)? {
+            Some(raw) => serde_json::from_slice(&raw)
+                .map_err(|error| SessionFileError::Json(error.to_string()))?,
             // No file yet: a fresh login. `load_session` above already fails
             // loudly on any read error, so None cannot hide a permission or
             // lock problem that would let the next persist overwrite a real
             // session.
-            None => (SessionSnapshot::default(), SessionFileState::Missing),
+            None => SessionSnapshot::default(),
         };
         Ok(Self {
             path,
             data: Mutex::new(data),
-            state: Mutex::new(state),
         })
     }
 
@@ -192,12 +201,16 @@ impl FileSession {
     fn persist(&self, data: &SessionSnapshot) -> Result<(), SessionFileError> {
         let raw =
             serde_json::to_vec(data).map_err(|error| SessionFileError::Json(error.to_string()))?;
-        let mut state = self.state.lock().map_err(|_| SessionFileError::Poisoned)?;
         // `session_save_encrypts`: Save yields Encrypted for every prior state.
-        let next = next_session_file(*state, SessionFileEvent::Save);
-        save_session(&self.path, &raw)?;
-        *state = next;
-        Ok(())
+        // A FileSession only persists after open, whose successful state is
+        // Encrypted; the result of the transition decides whether to write.
+        let next = next_session_file(SessionFileState::Encrypted, SessionFileEvent::Save);
+        match next {
+            SessionFileState::Encrypted => save_session(&self.path, &raw),
+            _ => Err(SessionFileError::Format(String::from(
+                "session state machine: a save did not yield an encrypted file",
+            ))),
+        }
     }
 }
 
@@ -333,35 +346,50 @@ pub fn load_session(path: &Path) -> Result<Option<Vec<u8>>, SessionFileError> {
         SessionFileState::Corrupt
     };
 
+    let next = next_session_file(observed, SessionFileEvent::Load);
+
     match observed {
         SessionFileState::Missing => Err(SessionFileError::Format(String::from(
             "session state machine: a present file cannot load as missing",
         ))),
-        SessionFileState::Encrypted => {
-            // `next_session_file(Encrypted, Load)` is Encrypted.
-            let _after = next_session_file(observed, SessionFileEvent::Load);
-            let payload = bytes.strip_prefix(MAGIC).ok_or_else(|| {
-                SessionFileError::Format(String::from("encrypted session is truncated"))
-            })?;
-            decrypt(payload).map(Some).inspect_err(|_| {
-                // `session_load_fails_keeps_file`: the error path writes nothing.
-                let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
-            })
-        }
-        SessionFileState::Plain => {
-            // `session_plain_migrates`: Load turns Plain into Encrypted.
-            let _after = next_session_file(observed, SessionFileEvent::Load);
-            save_session(path, &bytes).inspect_err(|_| {
-                // `session_load_fails_keeps_file`: a failed migration leaves
-                // the original file in place (atomic write never replaced it).
-                let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
-            })?;
-            Ok(Some(bytes))
-        }
+        SessionFileState::Encrypted => match next {
+            SessionFileState::Encrypted => {
+                let payload = bytes.strip_prefix(MAGIC).ok_or_else(|| {
+                    SessionFileError::Format(String::from("encrypted session is truncated"))
+                })?;
+                match decrypt(payload) {
+                    Ok(plain) => Ok(Some(plain)),
+                    Err(error) => {
+                        // `session_load_fails_keeps_file`: observe the same
+                        // state and write nothing.
+                        failed_load_state(observed)?;
+                        Err(error)
+                    }
+                }
+            }
+            _ => Err(SessionFileError::Format(String::from(
+                "session state machine: an encrypted load did not stay encrypted",
+            ))),
+        },
+        SessionFileState::Plain => match next {
+            // `session_plain_migrates`: migrate only because the Load
+            // transition says the result is Encrypted.
+            SessionFileState::Encrypted => match save_session(path, &bytes) {
+                Ok(()) => Ok(Some(bytes)),
+                Err(error) => {
+                    // A failed migration leaves the original file in place.
+                    failed_load_state(observed)?;
+                    Err(error)
+                }
+            },
+            _ => Err(SessionFileError::Format(String::from(
+                "session state machine: a plaintext load did not migrate to encrypted",
+            ))),
+        },
         SessionFileState::Corrupt => {
             // `session_load_fails_keeps_file`: never overwrite a corrupt or
             // foreign file.
-            let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
+            failed_load_state(observed)?;
             Err(SessionFileError::Format(String::from(
                 "session file is neither encrypted by this app nor legacy JSON; refusing to overwrite it",
             )))
