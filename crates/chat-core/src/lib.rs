@@ -1,0 +1,20 @@
+#![forbid(unsafe_code)]
+
+//! Enforced core of the unified chat app. Laws L1-L6 are structural: private
+//! fields, typestate capabilities, deterministic `BTreeMap` ordering and a pure
+//! single-owner reducer. No unit tests; see `spec/LAWS.bend`.
+
+pub mod event;
+pub mod model;
+pub mod provider;
+pub mod state;
+pub mod store;
+
+pub use event::{AuthInput, AuthState, ProviderEvent, SidecarCommand};
+pub use model::{
+    MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
+    transition_status,
+};
+pub use provider::{ChatProvider, ConnectedToken, CoreError};
+pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState};
+pub use store::Store;

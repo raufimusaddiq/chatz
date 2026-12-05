@@ -1,0 +1,89 @@
+//! IPC contract. `ProviderEvent` flows Go/Rust providers -> core; `SidecarCommand`
+//! flows core -> the Go sidecar. Both are NDJSON-friendly serde enums matching
+//! the JSON shapes in BLUEPRINT section 8B.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
+
+/// Authentication lifecycle, one value per platform slot (L5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    #[default]
+    Disconnected,
+    WaitingForQr,
+    WaitingForPhone,
+    WaitingForCode,
+    WaitingForPassword,
+    Connected,
+    Error,
+}
+
+/// User input that advances an auth flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthInput {
+    Phone(String),
+    Code(String),
+    Password(String),
+}
+
+/// Events emitted by any provider and applied by the single-owner reducer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderEvent {
+    AuthChanged {
+        platform: Platform,
+        state: AuthState,
+    },
+    RoomUpserted {
+        room: Room,
+    },
+    MessageReceived {
+        message: UnifiedMessage,
+    },
+    MessageStatusUpdated {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        status: MessageStatus,
+    },
+    Typing {
+        platform: Platform,
+        room_id: RoomId,
+        is_typing: bool,
+    },
+    /// L5 fault signal. Scoped to one platform; the reducer touches only that
+    /// platform's slot.
+    SidecarCrashed {
+        platform: Platform,
+    },
+}
+
+/// Commands written by core to the Go sidecar's stdin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum SidecarCommand {
+    Start {
+        platform: Platform,
+        data_dir: String,
+    },
+    SendText {
+        req_id: String,
+        room_id: RoomId,
+        text: String,
+        reply_to: Option<MessageId>,
+    },
+    MarkRead {
+        room_id: RoomId,
+        message_id: MessageId,
+    },
+    FetchHistory {
+        req_id: String,
+        room_id: RoomId,
+        before_id: Option<MessageId>,
+        limit: u32,
+    },
+    Stop,
+}

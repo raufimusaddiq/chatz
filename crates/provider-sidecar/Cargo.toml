@@ -1,0 +1,22 @@
+[package]
+name = "provider-sidecar"
+version.workspace = true
+edition.workspace = true
+
+# BLUEPRINT 7A: this crate is the one place allowed to contain `unsafe` (the
+# Win32 Job Object RAII wrapper in Phase 3), so it downgrades `unsafe_code` from
+# `forbid` to `deny` and can re-enable it locally with `#[allow(unsafe_code)]` +
+# SAFETY comments. Cargo cannot mix `workspace = true` with an override, so the
+# rest of the workspace lint set is repeated here verbatim.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"

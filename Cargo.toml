@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/chat-core",
+    "crates/provider-telegram",
+    "crates/provider-sidecar",
+    "crates/app-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Blueprint section 7C. Keep this block byte-for-byte identical to the spec so
+# the compile-time guardrails can be verified by inspection.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
