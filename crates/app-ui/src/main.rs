@@ -15,7 +15,9 @@ use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
     MessageStatus, Platform, ProviderEvent, Room, RoomId, Store, UnifiedMessage,
 };
+use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
+use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
     AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, TextEdit, TextStyle, Tx, Waker, col,
@@ -46,8 +48,12 @@ struct Ui {
     composer: TextEdit,
     auth_input: TextEdit,
     events: mpsc::Receiver<ProviderEvent>,
+    events_tx: mpsc::Sender<ProviderEvent>,
     commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
+    whatsapp: Option<WhatsAppProvider>,
+    /// Latest QR payload from the WhatsApp sidecar (AuthChanged detail).
+    wa_qr: Option<String>,
     store: Option<Store>,
     /// Last persistence failure, rendered as a visible notice.
     store_error: Option<String>,
@@ -98,6 +104,21 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         {
             s.auth_error = Some(text.clone());
         }
+        // The QR payload rides on AuthChanged.detail while waiting for a scan;
+        // any other WhatsApp auth state invalidates the on-screen code.
+        if let ProviderEvent::AuthChanged {
+            platform: Platform::WhatsApp,
+            state,
+            detail,
+            ..
+        } = &event
+        {
+            s.wa_qr = if *state == AuthState::WaitingForQr {
+                detail.clone()
+            } else {
+                None
+            };
+        }
         s.app.reduce(event);
         changed = true;
     }
@@ -108,7 +129,7 @@ fn init() -> Ui {
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
     spawn_mock(command_rx, event_tx.clone());
-    let (telegram, auth_error) = spawn_telegram(event_tx);
+    let (telegram, auth_error) = spawn_telegram(event_tx.clone());
     let app = seed_state();
     let (store, store_error) = match open_store() {
         Ok(store) => (Some(store), None),
@@ -123,8 +144,11 @@ fn init() -> Ui {
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
         events: event_rx,
+        events_tx: event_tx,
         commands: command_tx,
         telegram,
+        whatsapp: None,
+        wa_qr: None,
         store,
         store_error,
         auth_error,
@@ -141,6 +165,9 @@ fn init() -> Ui {
 /// Opens a room. Every mutation goes through the reducer; the provider is only
 /// notified over the bounded command channel.
 fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    if platform == Platform::WhatsApp {
+        ensure_whatsapp(s);
+    }
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
     s.app.reduce(AppAction::RoomOpened {
@@ -620,6 +647,9 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                     None => {
                         s.active = platform;
                         s.selected = None;
+                        if platform == Platform::WhatsApp {
+                            ensure_whatsapp(s);
+                        }
                     }
                 })
                 .child(el().size(8.0, 8.0).radius(4.0).fill(auth_color(state, t)))
@@ -767,6 +797,152 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
         })
 }
 
+fn ensure_whatsapp(s: &mut Ui) {
+    if s.whatsapp.is_some() {
+        return;
+    }
+    let config = match SidecarConfig::resolve() {
+        Ok(config) => config,
+        Err(error) => {
+            report_whatsapp_error(s, &format!("whatsapp sidecar: {error}"));
+            return;
+        }
+    };
+    let data_dir = config.data_dir.clone();
+    let wake: provider_sidecar::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    match provider_sidecar::spawn(config, s.events_tx.clone(), wake) {
+        Ok(provider) => {
+            // Mirrors `wa_start`: a fresh sidecar starts on the QR step.
+            s.app.reduce(ProviderEvent::AuthChanged {
+                platform: Platform::WhatsApp,
+                state: provider_sidecar::whatsapp_auth_on_start(),
+                detail: None,
+            });
+            if let Err(error) = provider.start(&data_dir) {
+                report_whatsapp_error(s, &format!("whatsapp sidecar start: {error}"));
+            }
+            s.whatsapp = Some(provider);
+        }
+        Err(error) => report_whatsapp_error(s, &format!("whatsapp sidecar: {error}")),
+    }
+}
+
+fn report_whatsapp_error(s: &Ui, text: &str) {
+    eprintln!("chatmux: {text}");
+    let _ = s.events_tx.try_send(ProviderEvent::AuthChanged {
+        platform: Platform::WhatsApp,
+        state: AuthState::Error,
+        detail: Some(text.to_owned()),
+    });
+}
+
+fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
+    let state = s.app.auth_state(Platform::WhatsApp);
+    let (title, hint) = match state {
+        AuthState::WaitingForQr => (
+            "Link WhatsApp",
+            "Scan this code with WhatsApp on your phone: Linked devices, then Link a device.",
+        ),
+        AuthState::Error => (
+            "WhatsApp sign-in error",
+            s.auth_error
+                .as_deref()
+                .unwrap_or("The WhatsApp sidecar could not start."),
+        ),
+        AuthState::Disconnected => (
+            "WhatsApp disconnected",
+            "The sidecar reconnects with backoff. Select WhatsApp again to retry now.",
+        ),
+        AuthState::Connected => ("WhatsApp", "Connected."),
+        _ => ("WhatsApp", "Waiting for the sidecar."),
+    };
+    let mut content = col().key("wa-auth-content").gap(space::S3).center();
+    if let Some(qr) = s.wa_qr.as_ref() {
+        match QrCode::encode_text(qr, QrCodeEcc::Medium) {
+            Ok(code) => content = content.child(qr_grid(&code)),
+            Err(_) => {
+                content = content.child(
+                    text("QR payload could not be encoded")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
+            }
+        }
+    } else if state == AuthState::WaitingForQr {
+        content = content.child(
+            text("Fetching QR code...")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    col()
+        .key("chat")
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(t.bg.alpha(0.25))
+        .child(
+            row()
+                .key("auth-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(text("WhatsApp").font(type_::TITLE).color(t.text)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col().w_full().grow(1.0).center().child(
+                col()
+                    .key("wa-auth-panel")
+                    .w(440.0)
+                    .padding(16.0)
+                    .gap(space::S3)
+                    .radius(radius::LG)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .center()
+                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+                    .child(
+                        text(hint.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(content),
+            ),
+        )
+}
+
+fn qr_grid(code: &QrCode) -> El {
+    let size = code.size();
+    let mut grid = col()
+        .key("wa-qr")
+        .gap(0.0)
+        .padding(10.0)
+        .radius(radius::MD)
+        .fill(rune::Color::WHITE);
+    for y in 0..size {
+        let mut line = row().gap(0.0);
+        for x in 0..size {
+            let dark = code.get_module(x, y);
+            line = line.child(el().size(4.0, 4.0).fill(if dark {
+                rune::Color::BLACK
+            } else {
+                rune::Color::WHITE
+            }));
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
 fn telegram_auth_area(s: &Ui, t: Theme) -> El {
     let state = s.app.auth_state(Platform::Telegram);
     let (title, hint) = auth_copy(state);
@@ -890,6 +1066,11 @@ fn auth_field_label(state: AuthState) -> &'static str {
 }
 
 fn chat_area(s: &Ui, t: Theme) -> El {
+    if s.active == Platform::WhatsApp
+        && s.app.auth_state(Platform::WhatsApp) != AuthState::Connected
+    {
+        return whatsapp_auth_area(s, t);
+    }
     if s.active == Platform::Telegram
         && s.app.auth_state(Platform::Telegram) != AuthState::Connected
     {
@@ -1083,6 +1264,15 @@ fn send_from_composer(s: &mut Ui) {
             return;
         };
         telegram.send_text(&token, &room_id, &body).is_ok()
+    } else if platform == Platform::WhatsApp {
+        let Some(whatsapp) = s.whatsapp.as_ref() else {
+            return;
+        };
+        // L4: the same ConnectedToken gate covers the sidecar provider.
+        let Some(token) = s.app.connected::<WhatsAppMark>(Platform::WhatsApp) else {
+            return;
+        };
+        whatsapp.send_text(&token, &room_id, &body).is_ok()
     } else {
         let command = UiCommand::SendText {
             platform,

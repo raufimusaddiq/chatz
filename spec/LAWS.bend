@@ -511,3 +511,115 @@ law isolation_crashed_disconnects:
 law isolation_other_untouched:
   for s: Slots
   {slots_second(crash_first(s)) == slots_second(s) : AuthState}
+
+# ---------------------------------------------------------------------------
+# Phase 3: WhatsApp sidecar lifecycle (L5 extension)
+# ---------------------------------------------------------------------------
+# The Go sidecar is supervised by provider-sidecar. A crash only moves the
+# WhatsApp auth slot to Disconnected (L5) and the supervisor retries with a
+# capped exponential backoff. The Rust counterpart is
+# provider_sidecar::Backoff plus the supervisor loop in provider-sidecar/src/lib.rs.
+
+type Backoff is Data:
+  B250{}
+  B500{}
+  B1000{}
+  B2000{}
+  B4000{}
+  B8000{}
+
+def initial_backoff() -> Backoff:
+  B250{}
+
+def bump_backoff(b: Backoff) -> Backoff:
+  match b:
+    case B250{}:
+      B500{}
+    case B500{}:
+      B1000{}
+    case B1000{}:
+      B2000{}
+    case B2000{}:
+      B4000{}
+    case B4000{}:
+      B8000{}
+    case B8000{}:
+      B8000{}
+
+law backoff_starts_small:
+  {initial_backoff() == B250{} : Backoff}
+
+law backoff_250_grows:
+  {bump_backoff(B250{}) == B500{} : Backoff}
+
+law backoff_500_grows:
+  {bump_backoff(B500{}) == B1000{} : Backoff}
+
+law backoff_1000_grows:
+  {bump_backoff(B1000{}) == B2000{} : Backoff}
+
+law backoff_2000_grows:
+  {bump_backoff(B2000{}) == B4000{} : Backoff}
+
+law backoff_4000_grows:
+  {bump_backoff(B4000{}) == B8000{} : Backoff}
+
+law backoff_is_capped:
+  {bump_backoff(B8000{}) == B8000{} : Backoff}
+
+# WhatsApp auth only reaches Connected through the provider's PairSuccess
+# event; the start transition waits for a QR and a crash disconnects.
+def wa_start() -> AuthState:
+  WaitingForQr{}
+
+def wa_pair_success() -> AuthState:
+  Connected{}
+
+def wa_sidecar_crash() -> AuthState:
+  Disconnected{}
+
+law whatsapp_start_waits_for_qr:
+  {wa_start() == WaitingForQr{} : AuthState}
+
+law whatsapp_qr_blocks_send:
+  {can_send(wa_start()) == False{} : Bool}
+
+law whatsapp_pair_connects:
+  {wa_pair_success() == Connected{} : AuthState}
+
+law whatsapp_pair_may_send:
+  {can_send(wa_pair_success()) == True{} : Bool}
+
+law whatsapp_crash_disconnects:
+  {wa_sidecar_crash() == Disconnected{} : AuthState}
+
+law whatsapp_crash_blocks_send:
+  {can_send(wa_sidecar_crash()) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# Bounded NDJSON reader
+# ---------------------------------------------------------------------------
+# A line is accepted only when its byte length is <= MAX_IPC_LINE_BYTES
+# (1 MiB). The Rust counterpart is ipc::line_fits, called by IpcReader before
+# it extends the line buffer.
+
+def ipc_limit_decision(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case LT{}:
+      True{}
+    case GT{}:
+      False{}
+
+def ipc_line_fits(len: Nat) -> Bool:
+  ipc_limit_decision(Nat.cmp(len, 1048576n))
+
+law ipc_line_at_limit_fits:
+  {ipc_line_fits(1048576n) == True{} : Bool}
+
+law ipc_line_under_limit_fits:
+  {ipc_line_fits(1048575n) == True{} : Bool}
+
+law ipc_line_over_limit_dropped:
+  {ipc_line_fits(1048577n) == False{} : Bool}

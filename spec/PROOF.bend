@@ -273,3 +273,57 @@ def Laws.isolation_other_untouched(s):
   match s:
     case Laws.MkSlots{a, +b}:
       {==}
+
+# ---------------------------------------------------------------------------
+# Phase 3: WhatsApp sidecar lifecycle
+# ---------------------------------------------------------------------------
+def Laws.backoff_starts_small():
+  {==}
+
+def Laws.backoff_250_grows():
+  {==}
+
+def Laws.backoff_500_grows():
+  {==}
+
+def Laws.backoff_1000_grows():
+  {==}
+
+def Laws.backoff_2000_grows():
+  {==}
+
+def Laws.backoff_4000_grows():
+  {==}
+
+def Laws.backoff_is_capped():
+  {==}
+
+def Laws.whatsapp_start_waits_for_qr():
+  {==}
+
+def Laws.whatsapp_qr_blocks_send():
+  {==}
+
+def Laws.whatsapp_pair_connects():
+  {==}
+
+def Laws.whatsapp_pair_may_send():
+  {==}
+
+def Laws.whatsapp_crash_disconnects():
+  {==}
+
+def Laws.whatsapp_crash_blocks_send():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Bounded NDJSON reader
+# ---------------------------------------------------------------------------
+def Laws.ipc_line_at_limit_fits():
+  {==}
+
+def Laws.ipc_line_under_limit_fits():
+  {==}
+
+def Laws.ipc_line_over_limit_dropped():
+  {==}

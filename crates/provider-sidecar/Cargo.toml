@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 # BLUEPRINT 7A: this crate is the one place allowed to contain `unsafe` (the
-# Win32 Job Object RAII wrapper in Phase 3), so it downgrades `unsafe_code` from
-# `forbid` to `deny` and can re-enable it locally with `#[allow(unsafe_code)]` +
-# SAFETY comments. Cargo cannot mix `workspace = true` with an override, so the
-# rest of the workspace lint set is repeated here verbatim.
+# Win32 Job Object RAII wrapper and the Linux PDEATHSIG pre_exec hook), so it
+# downgrades `unsafe_code` from `forbid` to `deny` and re-enables it locally
+# with `#[allow(unsafe_code)]` + SAFETY comments. Cargo cannot mix
+# `workspace = true` with an override, so the rest of the workspace lint set is
+# repeated here verbatim.
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
@@ -20,3 +21,16 @@ indexing_slicing = "deny"
 todo = "deny"
 unimplemented = "deny"
 mem_forget = "deny"
+
+[dependencies]
+chat-core = { path = "../chat-core" }
+directories = "6"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", features = ["signal"] }
