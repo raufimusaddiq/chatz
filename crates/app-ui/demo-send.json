@@ -1,0 +1,7 @@
+[
+  {"t": 0.2, "type": "tap", "key": "composer"},
+  {"t": 0.35, "type": "type", "text": "Headless send test", "every": 0.02},
+  {"t": 0.8, "type": "key", "name": "Enter"},
+  {"t": 1.0, "type": "mark", "name": "sent"},
+  {"t": 2.2, "type": "mark", "name": "read"}
+]
