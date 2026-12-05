@@ -1,7 +1,7 @@
 # Phase 0 verification gate. Runs the BLUEPRINT section 9 steps in order,
 # plus a runtime SQL smoke check, and exits non-zero on the first failure.
-# Bend 2 runs inside WSL (it does not run natively on Windows); missing
-# optional tools are skipped with a warning so the rest of the gate can run.
+# Bend 2 runs inside WSL (it does not run natively on Windows). Every tool is
+# required: a missing tool fails the gate, nothing is skipped.
 
 # Rune's Windows GNU build needs MSYS2 binutils (dlltool) on PATH. The MSVC
 # toolchain does not, so this is a no-op there; it never overrides an existing entry.
@@ -23,35 +23,26 @@ function Stop-Gate([string] $step, [int] $code) {
     exit $code
 }
 
-# 1. Prove the laws first (step 1 of the workflow). Bend lives in WSL.
-if (Get-Command wsl -ErrorAction SilentlyContinue) {
-    & wsl -e bash -c 'test -x ~/.bend/bin/bend'
-    if ($LASTEXITCODE -eq 0) {
-        & wsl -e bash -c "cd '$wslRoot' && ~/.bend/bin/bend spec/PROOF.bend"
-        if ($LASTEXITCODE -ne 0) { Stop-Gate 'bend spec/PROOF.bend' $LASTEXITCODE }
-    } else {
-        Write-Warning 'SKIPPED: bend not installed'
-    }
-} else {
-    Write-Warning 'SKIPPED: bend not installed (WSL unavailable)'
-}
+# 1. Prove the laws first. Bend lives in WSL, and it is required.
+if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { Stop-Gate 'wsl not found (Bend needs WSL)' 1 }
+& wsl -e bash -c 'test -x ~/.bend/bin/bend'
+if ($LASTEXITCODE -ne 0) { Stop-Gate 'bend not installed in WSL (~/.bend/bin/bend)' 1 }
+& wsl -e bash -c "cd '$wslRoot' && ~/.bend/bin/bend spec/PROOF.bend"
+if ($LASTEXITCODE -ne 0) { Stop-Gate 'bend spec/PROOF.bend' $LASTEXITCODE }
 
 # 2. Strict static analysis, zero-panic lints included.
 & cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
 if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo clippy' $LASTEXITCODE }
 
-# 3. Go sidecar vet.
-if (Get-Command go -ErrorAction SilentlyContinue) {
-    Push-Location sidecar-go
-    & go vet ./...
-    $goCode = $LASTEXITCODE
-    Pop-Location
-    if ($goCode -ne 0) { Stop-Gate 'go vet ./...' $goCode }
-} else {
-    Write-Warning 'SKIPPED: go not installed'
-}
+# 3. Go sidecar vet. Go is required.
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) { Stop-Gate 'go not installed' 1 }
+Push-Location sidecar-go
+& go vet ./...
+$goCode = $LASTEXITCODE
+Pop-Location
+if ($goCode -ne 0) { Stop-Gate 'go vet ./...' $goCode }
 
-# 4. Release the workspace build.
+# 4. Build the workspace.
 & cargo build --workspace
 if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo build --workspace' $LASTEXITCODE }
 
