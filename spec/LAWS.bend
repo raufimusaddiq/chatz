@@ -360,6 +360,81 @@ law upsert_idempotent_absent:
   {upsert_msg(m, upsert_at(m, msgs, unread, False{})) == upsert_at(m, msgs, unread, False{}) : Room}
 
 # ---------------------------------------------------------------------------
+# Auth flow: AuthInput-driven transitions through the single reducer
+# ---------------------------------------------------------------------------
+# Telegram login: phone -> code -> (optional 2FA) password -> connected.
+# Only an input that matches the current waiting state advances it; anything
+# else leaves the state untouched (a mis-typed screen cannot skip a factor).
+# Rust counterpart: chat_core::auth::next_auth, called from AppState::reduce
+# for AppAction::AuthInput.
+
+type AuthInput is Data:
+  Phone{}
+  Code{}
+  Password{}
+
+def next_auth(curr: AuthState, input: AuthInput) -> AuthState:
+  match curr:
+    case WaitingForPhone{}:
+      match input:
+        case Phone{}:
+          WaitingForCode{}
+        case _:
+          curr
+    case WaitingForCode{}:
+      match input:
+        case Code{}:
+          WaitingForPassword{}
+        case _:
+          curr
+    case WaitingForPassword{}:
+      match input:
+        case Password{}:
+          Connected{}
+        case _:
+          curr
+    case Error{}:
+      match input:
+        case Phone{}:
+          WaitingForPhone{}
+        case _:
+          curr
+    case _:
+      curr
+
+law auth_phone_requests_code:
+  {next_auth(WaitingForPhone{}, Phone{}) == WaitingForCode{} : AuthState}
+
+law auth_code_requests_password:
+  {next_auth(WaitingForCode{}, Code{}) == WaitingForPassword{} : AuthState}
+
+law auth_password_connects:
+  {next_auth(WaitingForPassword{}, Password{}) == Connected{} : AuthState}
+
+law auth_phone_ignores_code:
+  {next_auth(WaitingForPhone{}, Code{}) == WaitingForPhone{} : AuthState}
+
+law auth_code_ignores_phone:
+  {next_auth(WaitingForCode{}, Phone{}) == WaitingForCode{} : AuthState}
+
+law auth_password_ignores_code:
+  {next_auth(WaitingForPassword{}, Code{}) == WaitingForPassword{} : AuthState}
+
+law auth_error_retries_phone:
+  {next_auth(Error{}, Phone{}) == WaitingForPhone{} : AuthState}
+
+law auth_error_ignores_code:
+  {next_auth(Error{}, Code{}) == Error{} : AuthState}
+
+law auth_connected_terminal:
+  for input: AuthInput
+  {next_auth(Connected{}, input) == Connected{} : AuthState}
+
+law auth_disconnected_ignores:
+  for input: AuthInput
+  {next_auth(Disconnected{}, input) == Disconnected{} : AuthState}
+
+# ---------------------------------------------------------------------------
 # L4: Auth gate safety
 # ---------------------------------------------------------------------------
 

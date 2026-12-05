@@ -140,6 +140,51 @@ def Laws.order_arrival_tiebreak():
   {==}
 
 # ---------------------------------------------------------------------------
+# Auth flow
+# ---------------------------------------------------------------------------
+def Laws.auth_phone_requests_code():
+  {==}
+
+def Laws.auth_code_requests_password():
+  {==}
+
+def Laws.auth_password_connects():
+  {==}
+
+def Laws.auth_phone_ignores_code():
+  {==}
+
+def Laws.auth_code_ignores_phone():
+  {==}
+
+def Laws.auth_password_ignores_code():
+  {==}
+
+def Laws.auth_error_retries_phone():
+  {==}
+
+def Laws.auth_error_ignores_code():
+  {==}
+
+def Laws.auth_connected_terminal(input):
+  match input:
+    case Laws.Phone{}:
+      {==}
+    case Laws.Code{}:
+      {==}
+    case Laws.Password{}:
+      {==}
+
+def Laws.auth_disconnected_ignores(input):
+  match input:
+    case Laws.Phone{}:
+      {==}
+    case Laws.Code{}:
+      {==}
+    case Laws.Password{}:
+      {==}
+
+# ---------------------------------------------------------------------------
 # L4
 # ---------------------------------------------------------------------------
 

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::auth::next_auth;
 use crate::event::{AppAction, AuthState, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
@@ -154,6 +155,11 @@ impl AppState {
             // L3/L5: opening a room clears only that platform's unread badge.
             AppAction::RoomOpened { platform, room_id } => {
                 self.mark_read(platform, &room_id);
+            }
+            // The only auth mutation path. Mirrors `next_auth` in spec/LAWS.bend.
+            AppAction::AuthInput { platform, input } => {
+                let slot = self.slot_mut(platform);
+                slot.auth = next_auth(slot.auth, &input);
             }
             AppAction::Provider(event) => self.reduce_event(event),
         }

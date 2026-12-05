@@ -73,6 +73,12 @@ pub enum AppAction {
         platform: Platform,
         room_id: RoomId,
     },
+    /// Auth UI submitted one factor. `AppState::reduce` runs
+    /// `auth::next_auth`, so the waiting-state machine has one mutation path.
+    AuthInput {
+        platform: Platform,
+        input: AuthInput,
+    },
 }
 
 impl From<ProviderEvent> for AppAction {

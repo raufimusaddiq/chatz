@@ -59,6 +59,8 @@ pub enum CoreError {
     Store(String),
     #[error("json error: {0}")]
     Json(String),
+    #[error("provider error: {0}")]
+    Provider(String),
 }
 
 /// Implemented by each platform provider. Sending is impossible without a

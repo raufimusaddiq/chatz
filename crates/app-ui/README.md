@@ -6,15 +6,29 @@ https://github.com/anomalyco/rune) pinned at
 
 Three columns: platform sidebar, virtualized room list (`El::virtual_rows`
 + `GrowthSpec`), and a chat area with a native `TextEdit` composer and
-`El::system_material`. A mock provider seeds rooms/messages for every
-platform, then turns each composer send into owned `ProviderEvent`s over a
-bounded `tokio::sync::mpsc::channel(256)`.
+`El::system_material`. Telegram is served by the real native provider (`provider-telegram`) when
+`TG_API_ID`/`TG_API_HASH` (or `%APPDATA%\ChatMux\telegram.json`) are set;
+otherwise the Telegram pane shows how to configure them. WhatsApp, Instagram
+and Slack still use the mock provider. Sends and provider events cross bounded
+`tokio::sync::mpsc::channel(256)` channels.
+
+### Telegram auth
+
+Selecting the Telegram platform while disconnected shows the auth panel: a
+native `TextEdit` for the phone number, then the login code, then the 2FA
+password. Each submit is reduced through `AppState::reduce(AppAction::AuthInput)`
+and forwarded to the provider. A persisted session reconnects on restart.
 
 ## Run
 
 ```powershell
+$env:TG_API_ID='123456'
+$env:TG_API_HASH='...'
 cargo run -p app-ui
 ```
+
+Without credentials the app still starts and the Telegram pane explains the
+missing config. The session and SQLite cache live under `%APPDATA%\ChatMux`.
 
 Expected: a 1280x800 dark window with the Telegram sidebar selected, two
 rooms, seeded messages, and a working composer. Type in the field and press

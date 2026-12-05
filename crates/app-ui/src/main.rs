@@ -7,13 +7,15 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppAction, AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform,
-    ProviderEvent, Room, RoomId, UnifiedMessage,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
+    MessageStatus, Platform, ProviderEvent, Room, RoomId, Store, UnifiedMessage,
 };
+use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
     AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, TextEdit, TextStyle, Tx, Waker, col,
@@ -42,8 +44,11 @@ enum UiCommand {
 struct Ui {
     app: AppState,
     composer: TextEdit,
+    auth_input: TextEdit,
     events: mpsc::Receiver<ProviderEvent>,
     commands: mpsc::Sender<UiCommand>,
+    telegram: Option<TelegramProvider>,
+    store: Option<Store>,
     active: Platform,
     selected: Option<(Platform, RoomId)>,
 }
@@ -70,6 +75,13 @@ fn setup(_s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(event) = s.events.try_recv() {
+        // Real-time provider events are persisted before the reducer sees them,
+        // so SQLite and RAM apply the same idempotent upsert.
+        if let ProviderEvent::MessageReceived { message } = &event
+            && let Some(store) = s.store.as_ref()
+        {
+            let _ = store.upsert_message(message);
+        }
         s.app.reduce(event);
         changed = true;
     }
@@ -79,13 +91,26 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
 fn init() -> Ui {
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
-    spawn_mock(command_rx, event_tx);
+    spawn_mock(command_rx, event_tx.clone());
+    let telegram = spawn_telegram(event_tx);
+
+    let mut app = seed_state();
+    if telegram.is_none() {
+        // Missing api_id/api_hash. The auth screen explains how to set them.
+        app.reduce(ProviderEvent::AuthChanged {
+            platform: Platform::Telegram,
+            state: AuthState::Error,
+        });
+    }
 
     let mut ui = Ui {
-        app: seed_state(),
+        app,
         composer: TextEdit::new(""),
+        auth_input: TextEdit::new(""),
         events: event_rx,
         commands: command_tx,
+        telegram,
+        store: open_store(),
         active: Platform::Telegram,
         selected: None,
     };
@@ -105,6 +130,15 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
         platform,
         room_id: room_id.clone(),
     });
+    if platform == Platform::Telegram {
+        if let Some(telegram) = s.telegram.as_ref() {
+            // Read receipt plus the first page of older history: the events it
+            // emits flow back through poll and land in SQLite.
+            let _ = telegram.mark_read(room_id.clone());
+            let _ = telegram.fetch_history(room_id, None, 50);
+        }
+        return;
+    }
     // Best effort: a full channel only delays the provider's read receipt.
     // ponytail: 256 deep is plenty ahead; add a retry queue only if it drops.
     let _ = s
@@ -189,6 +223,44 @@ async fn emit(events: &mpsc::Sender<ProviderEvent>, event: ProviderEvent) -> boo
         waker();
     }
     true
+}
+
+fn spawn_telegram(events: mpsc::Sender<ProviderEvent>) -> Option<TelegramProvider> {
+    let config = TelegramConfig::load().ok()?;
+    let (command_tx, command_rx) =
+        mpsc::channel::<TelegramCommand>(provider_telegram::CHANNEL_CAPACITY);
+    let provider = TelegramProvider::new(command_tx);
+    let wake: provider_telegram::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    let _handle = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        runtime.block_on(async move {
+            let _ = provider_telegram::run(config, events, command_rx, wake).await;
+        });
+    });
+    Some(provider)
+}
+
+fn open_store() -> Option<Store> {
+    let dir = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?
+        .join("ChatMux");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Store::open_in_memory().ok();
+    }
+    Store::open(dir.join("chatmux.sqlite"))
+        .or_else(|_| Store::open_in_memory())
+        .ok()
 }
 
 fn now_ms() -> i64 {
@@ -352,7 +424,6 @@ fn auth_for(platform: Platform) -> AuthState {
 fn seed_events() -> Vec<ProviderEvent> {
     let mut events = Vec::new();
     for platform in [
-        Platform::Telegram,
         Platform::WhatsApp,
         Platform::Instagram,
         Platform::Slack,
@@ -365,6 +436,10 @@ fn seed_events() -> Vec<ProviderEvent> {
     let mut index: i64 = 0;
     let mut updates = Vec::new();
     for room in SEED_ROOMS {
+        // Telegram is served by the real provider, not the mock.
+        if room.platform == Platform::Telegram {
+            continue;
+        }
         events.push(ProviderEvent::RoomUpserted {
             room: Room {
                 id: RoomId::new(room.id),
@@ -621,7 +696,130 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
         })
 }
 
+fn telegram_auth_area(s: &Ui, t: Theme) -> El {
+    let state = s.app.auth_state(Platform::Telegram);
+    let (title, hint) = auth_copy(state);
+    let field = auth_field_label(state);
+    col()
+        .key("chat")
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(t.bg.alpha(0.25))
+        .child(
+            row()
+                .key("auth-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(text("Telegram").font(type_::TITLE).color(t.text)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col().w_full().grow(1.0).center().child(
+                col()
+                    .key("auth-panel")
+                    .w(440.0)
+                    .padding(16.0)
+                    .gap(space::S3)
+                    .radius(radius::LG)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+                    .child(
+                        text(hint.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        el()
+                            .key("auth-input-shell")
+                            .w_full()
+                            .h(38.0)
+                            .px(space::S3)
+                            .center_y()
+                            .radius(radius::MD)
+                            .fill(t.bg)
+                            .border(1.0, t.card_border)
+                            .child(
+                                text_input(&s.auth_input, type_::BODY)
+                                    .key("auth-input")
+                                    .w_full()
+                                    .single_line()
+                                    .label(field)
+                                    .color(t.text)
+                                    .on_edit(|s: &mut Ui| &mut s.auth_input)
+                                    .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("auth-submit")
+                            .role("button")
+                            .label("Continue")
+                            .h(38.0)
+                            .center()
+                            .radius(radius::MD)
+                            .fill(tok::accent(0, true))
+                            .hover(t.hover)
+                            .on_press(submit_auth)
+                            .child(
+                                text("Continue")
+                                    .font(type_::LABEL)
+                                    .color(rune::Color::WHITE),
+                            ),
+                    ),
+            ),
+        )
+}
+
+fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
+    match state {
+        AuthState::WaitingForPhone => (
+            "Sign in to Telegram",
+            "Enter the phone number in international format, e.g. +15551234567.",
+        ),
+        AuthState::WaitingForCode => (
+            "Enter the login code",
+            "Telegram sent a code to your other devices or by SMS.",
+        ),
+        AuthState::WaitingForPassword => (
+            "Two-factor password",
+            "This account has 2FA enabled. Enter the cloud password.",
+        ),
+        AuthState::Error => (
+            "Telegram sign-in error",
+            "Set TG_API_ID and TG_API_HASH (or %APPDATA%\\ChatMux\\telegram.json), then enter your phone number.",
+        ),
+        AuthState::Disconnected => (
+            "Telegram disconnected",
+            "Enter your phone number to reconnect.",
+        ),
+        AuthState::WaitingForQr | AuthState::Connected => (
+            "Telegram",
+            "Not waiting for auth input.",
+        ),
+    }
+}
+
+fn auth_field_label(state: AuthState) -> &'static str {
+    match state {
+        AuthState::WaitingForPhone | AuthState::Error | AuthState::Disconnected => "Phone",
+        AuthState::WaitingForCode => "Login code",
+        AuthState::WaitingForPassword => "Password",
+        AuthState::WaitingForQr | AuthState::Connected => "Input",
+    }
+}
+
 fn chat_area(s: &Ui, t: Theme) -> El {
+    if s.active == Platform::Telegram && s.app.auth_state(Platform::Telegram) != AuthState::Connected
+    {
+        return telegram_auth_area(s, t);
+    }
     let selected = s.selected.as_ref().and_then(|(platform, id)| {
         s.app
             .rooms()
@@ -797,7 +995,20 @@ fn send_from_composer(s: &mut Ui) {
     if body.is_empty() {
         return;
     }
-    if let Some((platform, room_id)) = s.selected.clone() {
+    let Some((platform, room_id)) = s.selected.clone() else {
+        return;
+    };
+    let sent = if platform == Platform::Telegram {
+        let Some(telegram) = s.telegram.as_ref() else {
+            return;
+        };
+        // L4: obtain the capability from AppState; sending is impossible
+        // unless Telegram is currently Connected.
+        let Some(token) = s.app.connected::<TelegramMark>(Platform::Telegram) else {
+            return;
+        };
+        telegram.send_text(&token, &room_id, &body).is_ok()
+    } else {
         let command = UiCommand::SendText {
             platform,
             room_id,
@@ -806,12 +1017,40 @@ fn send_from_composer(s: &mut Ui) {
         // Bounded channel full: drop the keystroke rather than block the UI thread.
         // ponytail: 256 deep is already plenty ahead; add a retry queue only if
         // users can outrun the provider.
-        if s.commands.try_send(command).is_err() {
-            return;
-        }
+        s.commands.try_send(command).is_ok()
+    };
+    if sent {
         s.composer.text.clear();
         s.composer.set_caret(0);
     }
+}
+
+fn submit_auth(s: &mut Ui) {
+    if s.telegram.is_none() {
+        return;
+    }
+    let body = s.auth_input.text.trim().to_owned();
+    if body.is_empty() {
+        return;
+    }
+    let input = match s.app.auth_state(Platform::Telegram) {
+        AuthState::WaitingForPhone | AuthState::Error => AuthInput::Phone(body),
+        AuthState::WaitingForCode => AuthInput::Code(body),
+        AuthState::WaitingForPassword => AuthInput::Password(body),
+        AuthState::Disconnected
+        | AuthState::WaitingForQr
+        | AuthState::Connected => return,
+    };
+    // One mutation path: next_auth lives in chat-core and mirrors the Bend law.
+    s.app.reduce(AppAction::AuthInput {
+        platform: Platform::Telegram,
+        input: input.clone(),
+    });
+    if let Some(telegram) = s.telegram.as_ref() {
+        let _ = telegram.send_auth_input(input);
+    }
+    s.auth_input.text.clear();
+    s.auth_input.set_caret(0);
 }
 
 // ---------------------------------------------------------------------------
