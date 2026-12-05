@@ -26,9 +26,11 @@ pub enum AuthState {
     Disconnected,
     WaitingForQr,
     WaitingForPhone,
+    WaitingForUsername,
     WaitingForCode,
     WaitingForPassword,
     WaitingForCookies,
+    Submitting,
     Connected,
     Error,
 }
@@ -79,6 +81,12 @@ pub enum ProviderEvent {
         room_id: RoomId,
         rows: u32,
     },
+    /// The password login produced a fresh cookie set. The supervisor persists
+    /// it encrypted via the T-8 scheme and never forwards it to the UI.
+    SessionCookies {
+        platform: Platform,
+        cookies: CookieJar,
+    },
     /// L5 fault signal. Scoped to one platform; the reducer touches only that
     /// platform's slot.
     SidecarCrashed {
@@ -95,6 +103,7 @@ impl ProviderEvent {
             | Self::MessageStatusUpdated { platform, .. }
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
+            | Self::SessionCookies { platform, .. }
             | Self::SidecarCrashed { platform } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
@@ -168,6 +177,37 @@ impl fmt::Debug for CookieJar {
     }
 }
 
+/// A one-shot secret (password or 2FA code). Serialized once into the bounded
+/// sidecar command queue, then zeroized on drop. Debug is always redacted, so a
+/// stray `{:?}` can never print it. The Go side uses it once and never stores
+/// it; only the resulting cookies are persisted (encrypted) by the supervisor.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
 /// Commands written by core to the Go sidecar's stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -179,6 +219,19 @@ pub enum SidecarCommand {
         /// stray log line can never print them; serialized as a plain string.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cookies: Option<CookieJar>,
+    },
+    /// Start a native username/password login. The password is used once by
+    /// the sidecar and never persisted; successful login emits
+    /// `SessionCookies` before `AuthChanged(Connected)`.
+    LoginStart {
+        platform: Platform,
+        username: String,
+        password: Secret,
+    },
+    /// Continue a 2FA challenge (TOTP/SMS/WhatsApp/email/backup code).
+    LoginCode {
+        platform: Platform,
+        code: Secret,
     },
     SendText {
         req_id: String,

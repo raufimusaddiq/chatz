@@ -14,7 +14,7 @@ pub mod store;
 
 pub use auth::next_auth;
 pub use event::{
-    AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, SidecarCommand,
+    AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, Secret, SidecarCommand,
 };
 pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,

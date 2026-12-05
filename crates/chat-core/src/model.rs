@@ -81,6 +81,7 @@ pub enum Platform {
     #[serde(rename = "whats_app")]
     WhatsApp,
     Instagram,
+    Messenger,
     Slack,
 }
 
@@ -90,6 +91,7 @@ impl Platform {
             Self::Telegram => "telegram",
             Self::WhatsApp => "whats_app",
             Self::Instagram => "instagram",
+            Self::Messenger => "messenger",
             Self::Slack => "slack",
         }
     }
@@ -99,6 +101,7 @@ impl Platform {
             "telegram" => Some(Self::Telegram),
             "whats_app" => Some(Self::WhatsApp),
             "instagram" => Some(Self::Instagram),
+            "messenger" => Some(Self::Messenger),
             "slack" => Some(Self::Slack),
             _ => None,
         }

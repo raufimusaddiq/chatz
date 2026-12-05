@@ -30,15 +30,18 @@ type Platform is Data:
   Telegram{}
   WhatsApp{}
   Instagram{}
+  Messenger{}
   Slack{}
 
 type AuthState is Data:
   Disconnected{}
   WaitingForQr{}
   WaitingForPhone{}
+  WaitingForUsername{}
   WaitingForCode{}
   WaitingForPassword{}
   WaitingForCookies{}
+  Submitting{}
   Connected{}
   Error{}
 
@@ -790,6 +793,12 @@ def event_platform_allowed(owner: Platform, event: Platform) -> Bool:
     case Instagram{}:
       match event:
         case Instagram{}:
+          True{}
+        case _:
+          False{}
+    case Messenger{}:
+      match event:
+        case Messenger{}:
           True{}
         case _:
           False{}
@@ -1714,3 +1723,371 @@ law sql_status_advance_matches:
   for curr: MsgStatus
   for next: MsgStatus
   {sql_status_advance(curr, next) == sql_status_guard(curr, next) : MsgStatus}
+
+# ---------------------------------------------------------------------------
+# T-18: Meta password login state machine, cookie fallback, Messenger slot
+# ---------------------------------------------------------------------------
+# Instagram (web) and Messenger (MessengerLite) share one provider-driven
+# login state machine. Idle -> Submitting -> Challenge(kind) -> Connected or
+# Failed(reason). The password is never auto-retried: only an explicit
+# MetaAsk/MetaSubmit (a fresh user action) leaves a failed state.
+# Rust counterpart: provider_sidecar::meta_login_transition, called from
+# Supervisor::next_auth for Platform::Instagram and Platform::Messenger.
+
+type MetaChallenge is Data:
+  MetaPassword{}
+  MetaTotp{}
+  MetaSms{}
+  MetaWhatsapp{}
+  MetaEmail{}
+  MetaApprove{}
+  MetaCookies{}
+
+type MetaFailure is Data:
+  MetaBadCredentials{}
+  MetaRateLimited{}
+  MetaUnsupported{}
+  MetaNetwork{}
+
+type MetaLoginState is Data:
+  MetaIdle{}
+  MetaSubmitting{}
+  MetaChallengeState{c: MetaChallenge}
+  MetaConnectedState{}
+  MetaFailedState{f: MetaFailure}
+
+type MetaLoginSignal is Data:
+  MetaPrompt{}
+  MetaAsk{}
+  MetaSubmit{}
+  MetaRestart{}
+  MetaChallengeSignal{c: MetaChallenge}
+  MetaOk{}
+  MetaBad{}
+  MetaRate{}
+  MetaUnsupportedSignal{}
+  MetaOffline{}
+
+def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> MetaLoginState:
+  match curr:
+    case MetaConnectedState{}:
+      match signal:
+        case MetaRestart{}:
+          MetaSubmitting{}
+        case _:
+          MetaConnectedState{}
+    case MetaIdle{}:
+      match signal:
+        case MetaPrompt{}:
+          MetaIdle{}
+        case MetaAsk{}:
+          MetaSubmitting{}
+        case MetaSubmit{}:
+          MetaSubmitting{}
+        case MetaRestart{}:
+          MetaSubmitting{}
+        case MetaOk{}:
+          MetaConnectedState{}
+        case MetaBad{}:
+          MetaFailedState{MetaBadCredentials{}}
+        case MetaRate{}:
+          MetaFailedState{MetaRateLimited{}}
+        case MetaUnsupportedSignal{}:
+          MetaFailedState{MetaUnsupported{}}
+        case MetaOffline{}:
+          MetaFailedState{MetaNetwork{}}
+        case _:
+          curr
+    case MetaSubmitting{}:
+      match signal:
+        case MetaPrompt{}:
+          MetaSubmitting{}
+        case MetaRestart{}:
+          MetaSubmitting{}
+        case MetaAsk{}:
+          MetaSubmitting{}
+        case MetaSubmit{}:
+          MetaSubmitting{}
+        case MetaChallengeSignal{c}:
+          MetaChallengeState{c}
+        case MetaOk{}:
+          MetaConnectedState{}
+        case MetaBad{}:
+          MetaFailedState{MetaBadCredentials{}}
+        case MetaRate{}:
+          MetaFailedState{MetaRateLimited{}}
+        case MetaUnsupportedSignal{}:
+          MetaFailedState{MetaUnsupported{}}
+        case MetaOffline{}:
+          MetaFailedState{MetaNetwork{}}
+    case MetaChallengeState{c}:
+      match signal:
+        case MetaPrompt{}:
+          MetaChallengeState{c}
+        case MetaRestart{}:
+          MetaSubmitting{}
+        case MetaAsk{}:
+          MetaSubmitting{}
+        case MetaSubmit{}:
+          MetaSubmitting{}
+        case MetaChallengeSignal{d}:
+          MetaChallengeState{d}
+        case MetaOk{}:
+          MetaConnectedState{}
+        case MetaBad{}:
+          MetaFailedState{MetaBadCredentials{}}
+        case MetaRate{}:
+          MetaFailedState{MetaRateLimited{}}
+        case MetaUnsupportedSignal{}:
+          MetaFailedState{MetaUnsupported{}}
+        case MetaOffline{}:
+          MetaFailedState{MetaNetwork{}}
+    case MetaFailedState{f}:
+      match signal:
+        case MetaPrompt{}:
+          MetaFailedState{f}
+        case MetaRestart{}:
+          MetaSubmitting{}
+        case MetaAsk{}:
+          MetaSubmitting{}
+        case MetaSubmit{}:
+          MetaSubmitting{}
+        case MetaOk{}:
+          MetaConnectedState{}
+        case MetaOffline{}:
+          MetaFailedState{MetaNetwork{}}
+        case _:
+          curr
+
+def meta_signal_is_ok(signal: MetaLoginSignal) -> Bool:
+  match signal:
+    case MetaOk{}:
+      True{}
+    case _:
+      False{}
+
+def meta_signal_is_attempt(signal: MetaLoginSignal) -> Bool:
+  match signal:
+    case MetaAsk{}:
+      True{}
+    case MetaSubmit{}:
+      True{}
+    case MetaRestart{}:
+      True{}
+    case _:
+      False{}
+
+def meta_is_failed(state: MetaLoginState) -> Bool:
+  match state:
+    case MetaFailedState{_}:
+      True{}
+    case _:
+      False{}
+
+def meta_is_connected(state: MetaLoginState) -> Bool:
+  match state:
+    case MetaConnectedState{}:
+      True{}
+    case _:
+      False{}
+
+def meta_not(value: Bool) -> Bool:
+  match value:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def meta_ui_state(state: MetaLoginState) -> AuthState:
+  match state:
+    case MetaIdle{}:
+      WaitingForUsername{}
+    case MetaSubmitting{}:
+      Submitting{}
+    case MetaChallengeState{c}:
+      match c:
+        case MetaPassword{}:
+          WaitingForPassword{}
+        case MetaCookies{}:
+          WaitingForCookies{}
+        case _:
+          WaitingForCode{}
+    case MetaConnectedState{}:
+      Connected{}
+    case MetaFailedState{_}:
+      Error{}
+
+def meta_offline_state() -> AuthState:
+  Disconnected{}
+
+law meta_prompt_waits:
+  {meta_login_transition(MetaIdle{}, MetaPrompt{}) == MetaIdle{} : MetaLoginState}
+
+law meta_ask_submits:
+  {meta_login_transition(MetaIdle{}, MetaAsk{}) == MetaSubmitting{} : MetaLoginState}
+
+law meta_ok_connects:
+  {meta_login_transition(MetaSubmitting{}, MetaOk{}) == MetaConnectedState{} : MetaLoginState}
+
+law meta_code_challenges:
+  {meta_login_transition(MetaSubmitting{}, MetaChallengeSignal{MetaTotp{}}) == MetaChallengeState{MetaTotp{}} : MetaLoginState}
+
+law meta_bad_fails:
+  {meta_login_transition(MetaSubmitting{}, MetaBad{}) == MetaFailedState{MetaBadCredentials{}} : MetaLoginState}
+
+law meta_rate_fails:
+  {meta_login_transition(MetaSubmitting{}, MetaRate{}) == MetaFailedState{MetaRateLimited{}} : MetaLoginState}
+
+law meta_unsupported_fails:
+  {meta_login_transition(MetaSubmitting{}, MetaUnsupportedSignal{}) == MetaFailedState{MetaUnsupported{}} : MetaLoginState}
+
+law meta_connected_ignores_events:
+  {meta_login_transition(MetaConnectedState{}, MetaBad{}) == MetaConnectedState{} : MetaLoginState}
+
+law meta_restart_starts_login:
+  {meta_login_transition(MetaConnectedState{}, MetaRestart{}) == MetaSubmitting{} : MetaLoginState}
+
+law meta_restart_from_idle_submits:
+  {meta_login_transition(MetaIdle{}, MetaRestart{}) == MetaSubmitting{} : MetaLoginState}
+
+law meta_ok_connects_from_idle:
+  {meta_login_transition(MetaIdle{}, MetaOk{}) == MetaConnectedState{} : MetaLoginState}
+
+law meta_cookie_rejection_fails:
+  {meta_login_transition(MetaIdle{}, MetaUnsupportedSignal{}) == MetaFailedState{MetaUnsupported{}} : MetaLoginState}
+
+law meta_failure_needs_attempt:
+  for signal: MetaLoginSignal
+  {meta_is_failed(meta_login_transition(MetaFailedState{MetaBadCredentials{}}, signal)) ==
+   meta_not(meta_signal_is_attempt(signal) || meta_signal_is_ok(signal)) : Bool}
+
+law meta_ui_never_connects_early:
+  for state: MetaLoginState
+  {auth_is_connected(meta_ui_state(state)) == meta_is_connected(state) : Bool}
+
+law meta_ui_failed_is_error:
+  {meta_ui_state(MetaFailedState{MetaUnsupported{}}) == Error{} : AuthState}
+
+law meta_ui_totp_asks_code:
+  {meta_ui_state(MetaChallengeState{MetaTotp{}}) == WaitingForCode{} : AuthState}
+
+law meta_ui_cookie_fallback:
+  {meta_ui_state(MetaChallengeState{MetaCookies{}}) == WaitingForCookies{} : AuthState}
+
+law meta_crash_disconnects:
+  {meta_offline_state() == Disconnected{} : AuthState}
+
+# A 429 sets a wall-clock cooldown. Until it expires the user may not submit
+# again; the password was never retried automatically. Rust counterpart:
+# provider_sidecar::meta_retry_allowed, called from app_ui::submit_auth.
+
+def meta_retry_choose(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def meta_retry_allowed(now: Nat, until: Nat) -> Bool:
+  meta_retry_choose(Nat.cmp(now, until))
+
+law meta_retry_before_blocked:
+  {meta_retry_allowed(10n, 20n) == False{} : Bool}
+
+law meta_retry_at_deadline_allowed:
+  {meta_retry_allowed(20n, 20n) == True{} : Bool}
+
+# Messenger is a third isolated platform slot. A Messenger crash must not
+# touch WhatsApp or Instagram. Rust counterpart: AppState::crash_platform,
+# called from AppState::reduce_event for ProviderEvent::SidecarCrashed.
+
+type ThreeSlots is Data:
+  MkThree{first: AuthState, second: AuthState, third: AuthState}
+
+def three_first(s: ThreeSlots) -> AuthState:
+  match s:
+    case MkThree{a, _, _}:
+      a
+
+def three_second(s: ThreeSlots) -> AuthState:
+  match s:
+    case MkThree{_, b, _}:
+      b
+
+def three_third(s: ThreeSlots) -> AuthState:
+  match s:
+    case MkThree{_, _, c}:
+      c
+
+def crash_third(s: ThreeSlots) -> ThreeSlots:
+  match s:
+    case MkThree{a, b, _}:
+      MkThree{a, b, Disconnected{}}
+
+law messenger_crash_disconnects:
+  for s: ThreeSlots
+  {three_third(crash_third(s)) == Disconnected{} : AuthState}
+
+law messenger_crash_leaves_instagram:
+  for s: ThreeSlots
+  {three_second(crash_third(s)) == three_second(s) : AuthState}
+
+law messenger_crash_leaves_whatsapp:
+  for s: ThreeSlots
+  {three_first(crash_third(s)) == three_first(s) : AuthState}
+
+# ---------------------------------------------------------------------------
+# T-18: guided cookie import validation
+# ---------------------------------------------------------------------------
+# A pasted cookie set is accepted only when every required cookie is present:
+# Instagram needs sessionid + csrftoken + ds_user_id; Messenger needs
+# xs + c_user + datr. Formats (Cookie header, cookies.txt, JSON, cURL) are
+# normalized before this check. Rust counterpart:
+# provider_sidecar::cookies::{ig_cookie_ok, messenger_cookie_ok}, called from
+# cookies::validate.
+
+def ig_cookie_ok(has_session: Bool, has_csrf: Bool, has_user: Bool) -> Bool:
+  match has_session:
+    case False{}:
+      False{}
+    case True{}:
+      match has_csrf:
+        case False{}:
+          False{}
+        case True{}:
+          has_user
+
+def messenger_cookie_ok(has_xs: Bool, has_user: Bool, has_datr: Bool) -> Bool:
+  match has_xs:
+    case False{}:
+      False{}
+    case True{}:
+      match has_user:
+        case False{}:
+          False{}
+        case True{}:
+          has_datr
+
+law ig_cookie_missing_session:
+  {ig_cookie_ok(False{}, True{}, True{}) == False{} : Bool}
+
+law ig_cookie_missing_csrf:
+  {ig_cookie_ok(True{}, False{}, True{}) == False{} : Bool}
+
+law ig_cookie_missing_user:
+  {ig_cookie_ok(True{}, True{}, False{}) == False{} : Bool}
+
+law ig_cookie_complete:
+  {ig_cookie_ok(True{}, True{}, True{}) == True{} : Bool}
+
+law messenger_cookie_missing_xs:
+  {messenger_cookie_ok(False{}, True{}, True{}) == False{} : Bool}
+
+law messenger_cookie_missing_user:
+  {messenger_cookie_ok(True{}, False{}, True{}) == False{} : Bool}
+
+law messenger_cookie_missing_datr:
+  {messenger_cookie_ok(True{}, True{}, False{}) == False{} : Bool}
+
+law messenger_cookie_complete:
+  {messenger_cookie_ok(True{}, True{}, True{}) == True{} : Bool}

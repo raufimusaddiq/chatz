@@ -1,12 +1,12 @@
 #![deny(unsafe_code)]
 
 //! ChatProvider implementations on top of the `wa-sidecar` Go process, which
-//! serves both WhatsApp and Instagram (BLUEPRINT 8C). The binary name predates
-//! the second platform; keeping it avoids churning the distribution paths.
+//! serves WhatsApp, Instagram and Messenger (BLUEPRINT 8C). The binary name
+//! predates the extra platforms; keeping it avoids churning distribution paths.
 //!
 //! Each platform gets its own supervisor thread and OS process ([spawn] for
-//! WhatsApp, [spawn_instagram] for Instagram), so a crash of one never touches
-//! the other (L5). The sidecar is spawned lazily (the caller only calls
+//! WhatsApp, [spawn_instagram], [spawn_messenger]), so a crash of one never
+//! touches the others (L5). The sidecar is spawned lazily (the caller only calls
 //! `spawn*` when the platform is activated), with `CREATE_NO_WINDOW` on Windows,
 //! a Job Object with `KILL_ON_JOB_CLOSE`, `PR_SET_PDEATHSIG` + its own process
 //! group on Linux, and the Go stdin-EOF watchdog on every OS.
@@ -16,8 +16,10 @@
 //! exponential backoff. chat-core's L5 reducer then moves only that platform's
 //! auth slot to `Disconnected`; the other providers and the UI are untouched.
 //!
-//! Instagram logs in with pasted session cookies (no QR). They are persisted by
-//! [`cookies`] with the shared `session-crypto` at-rest scheme before `Start`.
+//! Instagram and Messenger support a native username/password login with 2FA,
+//! plus a guided cookie import fallback (no QR). Confirmed cookies are persisted
+//! by [`cookies`] with the shared `session-crypto` at-rest scheme; passwords and
+//! codes are one-shot [`chat_core::Secret`]s and are never stored.
 //!
 //! Distribution: the Go binary is **not** embedded with `include_bytes!`. It is
 //! looked up in this order: `CHATMUX_SIDECAR`, next to the running executable,
@@ -25,6 +27,7 @@
 //! `target/debug/wa-sidecar(.exe)`. The data directory comes from the
 //! `directories` crate (`data_local_dir()/ChatMux`), never a hard-coded path.
 
+pub mod cookies;
 pub mod ipc;
 
 #[cfg(target_os = "linux")]
@@ -51,8 +54,6 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 use ipc::IpcReader;
 
-mod cookies;
-
 /// Bounded UI <- supervisor and UI -> supervisor channel depth (BLUEPRINT 7D).
 pub const CHANNEL_CAPACITY: usize = 256;
 
@@ -67,6 +68,10 @@ pub struct WhatsAppMark;
 #[derive(Debug, Clone, Copy)]
 pub struct InstagramMark;
 
+/// Marker for the Facebook Messenger platform capability token.
+#[derive(Debug, Clone, Copy)]
+pub struct MessengerMark;
+
 /// One supervised OS process per platform (L5). The mark picks the
 /// `ConnectedToken` capability and the wire platform name.
 pub trait PlatformMark: 'static + Clone + std::fmt::Debug {
@@ -79,6 +84,10 @@ impl PlatformMark for WhatsAppMark {
 
 impl PlatformMark for InstagramMark {
     const PLATFORM: Platform = Platform::Instagram;
+}
+
+impl PlatformMark for MessengerMark {
+    const PLATFORM: Platform = Platform::Messenger;
 }
 
 /// Mirrors `SidecarPhase` in `spec/LAWS.bend`.
@@ -208,6 +217,209 @@ pub fn instagram_auth_transition(_prev: AuthState, signal: InstagramAuthSignal) 
     }
 }
 
+/// Mirrors `MetaChallenge` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaChallenge {
+    Password,
+    Totp,
+    Sms,
+    Whatsapp,
+    Email,
+    Approve,
+    Cookies,
+}
+
+/// Mirrors `MetaFailure` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaFailure {
+    BadCredentials,
+    RateLimited,
+    Unsupported,
+    Network,
+}
+
+/// Mirrors `MetaLoginState` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaLoginState {
+    Idle,
+    Submitting,
+    Challenge(MetaChallenge),
+    Connected,
+    Failed(MetaFailure),
+}
+
+/// Mirrors `MetaLoginSignal` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaLoginSignal {
+    Prompt,
+    Ask,
+    Submit,
+    Restart,
+    Challenge(MetaChallenge),
+    Ok,
+    Bad,
+    Rate,
+    Unsupported,
+    Offline,
+}
+
+/// Mirrors `meta_login_transition` in `spec/LAWS.bend`. A failed login only
+/// leaves the failure on an explicit `Ask`/`Submit` (a fresh user action);
+/// `Ok` from Idle is ignored, so a stray event cannot connect.
+///
+/// LAW: meta_prompt_waits
+/// LAW: meta_ask_submits
+/// LAW: meta_ok_connects
+/// LAW: meta_code_challenges
+/// LAW: meta_bad_fails
+/// LAW: meta_rate_fails
+/// LAW: meta_unsupported_fails
+/// LAW: meta_connected_ignores_events
+/// LAW: meta_restart_starts_login
+/// LAW: meta_restart_from_idle_submits
+/// LAW: meta_ok_connects_from_idle
+/// LAW: meta_cookie_rejection_fails
+/// LAW: meta_failure_needs_attempt
+pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -> MetaLoginState {
+    match current {
+        MetaLoginState::Connected => match signal {
+            MetaLoginSignal::Restart => MetaLoginState::Submitting,
+            _ => MetaLoginState::Connected,
+        },
+        MetaLoginState::Idle => match signal {
+            MetaLoginSignal::Prompt => MetaLoginState::Idle,
+            MetaLoginSignal::Ask | MetaLoginSignal::Submit | MetaLoginSignal::Restart => {
+                MetaLoginState::Submitting
+            }
+            MetaLoginSignal::Ok => MetaLoginState::Connected,
+            MetaLoginSignal::Bad => MetaLoginState::Failed(MetaFailure::BadCredentials),
+            MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
+            MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
+            MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            _ => current,
+        },
+        MetaLoginState::Submitting => match signal {
+            MetaLoginSignal::Prompt => MetaLoginState::Submitting,
+            MetaLoginSignal::Restart => MetaLoginState::Submitting,
+            MetaLoginSignal::Ask | MetaLoginSignal::Submit => MetaLoginState::Submitting,
+            MetaLoginSignal::Challenge(challenge) => MetaLoginState::Challenge(challenge),
+            MetaLoginSignal::Ok => MetaLoginState::Connected,
+            MetaLoginSignal::Bad => MetaLoginState::Failed(MetaFailure::BadCredentials),
+            MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
+            MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
+            MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+        },
+        MetaLoginState::Challenge(challenge) => match signal {
+            MetaLoginSignal::Prompt => MetaLoginState::Challenge(challenge),
+            MetaLoginSignal::Restart => MetaLoginState::Submitting,
+            MetaLoginSignal::Ask | MetaLoginSignal::Submit => MetaLoginState::Submitting,
+            MetaLoginSignal::Challenge(next) => MetaLoginState::Challenge(next),
+            MetaLoginSignal::Ok => MetaLoginState::Connected,
+            MetaLoginSignal::Bad => MetaLoginState::Failed(MetaFailure::BadCredentials),
+            MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
+            MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
+            MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+        },
+        MetaLoginState::Failed(_) => match signal {
+            MetaLoginSignal::Ask | MetaLoginSignal::Submit | MetaLoginSignal::Restart => {
+                MetaLoginState::Submitting
+            }
+            MetaLoginSignal::Ok => MetaLoginState::Connected,
+            MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            _ => current,
+        },
+    }
+}
+
+/// Mirrors `meta_ui_state` in `spec/LAWS.bend`.
+///
+/// LAW: meta_ui_never_connects_early
+/// LAW: meta_ui_failed_is_error
+/// LAW: meta_ui_totp_asks_code
+/// LAW: meta_ui_cookie_fallback
+pub fn meta_ui_state(state: MetaLoginState) -> AuthState {
+    match state {
+        MetaLoginState::Idle => AuthState::WaitingForUsername,
+        MetaLoginState::Submitting => AuthState::Submitting,
+        MetaLoginState::Challenge(challenge) => match challenge {
+            MetaChallenge::Password => AuthState::WaitingForPassword,
+            MetaChallenge::Cookies => AuthState::WaitingForCookies,
+            MetaChallenge::Totp
+            | MetaChallenge::Sms
+            | MetaChallenge::Whatsapp
+            | MetaChallenge::Email
+            | MetaChallenge::Approve => AuthState::WaitingForCode,
+        },
+        MetaLoginState::Connected => AuthState::Connected,
+        MetaLoginState::Failed(_) => AuthState::Error,
+    }
+}
+
+/// A Meta sidecar crash is a Disconnected event (L5), not a login failure.
+/// Mirrors `meta_offline_state`.
+///
+/// LAW: meta_crash_disconnects
+pub fn meta_offline_state() -> AuthState {
+    AuthState::Disconnected
+}
+
+fn meta_challenge(detail: Option<&str>) -> MetaChallenge {
+    let name = detail
+        .and_then(|value| value.strip_prefix("challenge:"))
+        .unwrap_or("");
+    match name {
+        "totp" => MetaChallenge::Totp,
+        "sms" => MetaChallenge::Sms,
+        "whatsapp" => MetaChallenge::Whatsapp,
+        "email" => MetaChallenge::Email,
+        "approve" => MetaChallenge::Approve,
+        "cookies" => MetaChallenge::Cookies,
+        _ => MetaChallenge::Totp,
+    }
+}
+
+fn meta_failure_signal(detail: Option<&str>) -> MetaLoginSignal {
+    let name = detail.unwrap_or("");
+    if name.starts_with("rate_limited") {
+        MetaLoginSignal::Rate
+    } else if name == "bad_credentials" || name == "wrong_password" {
+        MetaLoginSignal::Bad
+    } else if name == "network" {
+        MetaLoginSignal::Offline
+    } else {
+        // Captcha, passkey, unsupported checkpoint, or an unknown rejection:
+        // the UI must offer the guided cookie fallback, never retry silently.
+        MetaLoginSignal::Unsupported
+    }
+}
+
+fn meta_login_signal(state: AuthState, detail: Option<&str>) -> Option<MetaLoginSignal> {
+    match state {
+        AuthState::WaitingForUsername => Some(MetaLoginSignal::Prompt),
+        AuthState::Submitting => Some(MetaLoginSignal::Restart),
+        AuthState::WaitingForPassword => Some(MetaLoginSignal::Challenge(MetaChallenge::Password)),
+        AuthState::WaitingForCode => Some(MetaLoginSignal::Challenge(meta_challenge(detail))),
+        AuthState::WaitingForCookies => Some(MetaLoginSignal::Challenge(MetaChallenge::Cookies)),
+        AuthState::Connected => match detail {
+            Some("password_login" | "cookie_login" | "restored_session") => {
+                Some(MetaLoginSignal::Ok)
+            }
+            _ => None,
+        },
+        AuthState::Error => Some(meta_failure_signal(detail)),
+        AuthState::Disconnected => Some(MetaLoginSignal::Offline),
+        AuthState::WaitingForQr | AuthState::WaitingForPhone => None,
+    }
+}
+
+/// Whether a rate-limited user may submit again. Mirrors `meta_retry_allowed`.
+///
+/// LAW: meta_retry_before_blocked
+/// LAW: meta_retry_at_deadline_allowed
+pub fn meta_retry_allowed(now_ms: i64, until_ms: i64) -> bool {
+    now_ms >= until_ms
+}
+
 /// A run at least this long counts as healthy and resets the backoff.
 pub const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
@@ -289,6 +501,9 @@ pub struct SidecarConfig {
     /// Extra environment variables for the child. Used by the smoke test to
     /// exercise the bounded reader; normally empty.
     pub env: Vec<(OsString, OsString)>,
+    /// Smoke-test hook: capture the child's stderr here so a test can prove a
+    /// password never appears in the logs. Production keeps `None` (inherit).
+    pub stderr_file: Option<PathBuf>,
 }
 
 impl SidecarConfig {
@@ -298,6 +513,7 @@ impl SidecarConfig {
             data_dir,
             platform: Platform::WhatsApp,
             env: Vec::new(),
+            stderr_file: None,
         }
     }
 
@@ -375,6 +591,8 @@ pub struct SidecarProvider<M: PlatformMark> {
 pub type WhatsAppProvider = SidecarProvider<WhatsAppMark>;
 /// Instagram's sidecar handle.
 pub type InstagramProvider = SidecarProvider<InstagramMark>;
+/// Facebook Messenger's sidecar handle (a third isolated OS process).
+pub type MessengerProvider = SidecarProvider<MessengerMark>;
 
 impl<M: PlatformMark> SidecarProvider<M> {
     /// Sends an arbitrary protocol command (used by the smoke test).
@@ -390,29 +608,56 @@ impl<M: PlatformMark> SidecarProvider<M> {
         self.remember_start(data_dir, None)
     }
 
-    /// Instagram only: start with the pasted cookie string already in hand.
+    /// Meta only: start with the pasted cookie string already in hand.
     pub fn start_with_cookies(&self, cookies: &str) -> Result<(), SidecarError> {
         self.remember_start(&self.data_dir, Some(CookieJar::new(cookies)))
     }
 
-    /// Instagram only: persist the cookies encrypted, then start the backend.
-    /// The plaintext never reaches a log: `CookieJar` has a redacted Debug.
-    pub fn login(&self, cookies: &str) -> Result<(), SidecarError> {
-        cookies::save_cookies(&self.cookie_path(), cookies)
+    /// Guided cookie import (Cookie header, cookies.txt, JSON, or cURL):
+    /// normalize and validate, persist encrypted, then start the backend.
+    /// The raw value never reaches a log: `CookieJar` has a redacted Debug.
+    pub fn login_cookies(&self, raw: &str) -> Result<(), SidecarError> {
+        let canonical = cookies::parse_cookie_input(M::PLATFORM, raw)
             .map_err(|error| SidecarError::Cookie(error.to_string()))?;
-        self.start_with_cookies(cookies)
+        cookies::save_cookies(&self.cookie_path(), M::PLATFORM, &canonical)
+            .map_err(|error| SidecarError::Cookie(error.to_string()))?;
+        self.start_with_cookies(&canonical)
     }
 
-    /// Instagram only: replay the encrypted cookie file if one exists, else
-    /// start empty and let the sidecar ask the user for cookies.
+    /// Backwards-compatible T-14 name for `login_cookies`.
+    pub fn login(&self, raw: &str) -> Result<(), SidecarError> {
+        self.login_cookies(raw)
+    }
+
+    /// Start a native username/password login. The password is one-shot and
+    /// zeroized in [`chat_core::Secret`]; it is never persisted.
+    pub fn login_start(&self, username: &str, password: &str) -> Result<(), SidecarError> {
+        self.send(SidecarCommand::LoginStart {
+            platform: M::PLATFORM,
+            username: username.to_owned(),
+            password: chat_core::Secret::new(password),
+        })
+    }
+
+    /// Continue a 2FA challenge with a one-shot code.
+    pub fn login_code(&self, code: &str) -> Result<(), SidecarError> {
+        self.send(SidecarCommand::LoginCode {
+            platform: M::PLATFORM,
+            code: chat_core::Secret::new(code),
+        })
+    }
+
+    /// Meta only: replay the encrypted cookie file if one exists, else start
+    /// empty and let the sidecar ask for credentials.
     pub fn start_from_store(&self) -> Result<(), SidecarError> {
-        let stored = cookies::load_cookies(&self.cookie_path())
+        let stored = cookies::load_cookies(&self.cookie_path(), M::PLATFORM)
             .map_err(|error| SidecarError::Cookie(error.to_string()))?;
         self.remember_start(&self.data_dir, stored.map(CookieJar::new))
     }
 
     fn cookie_path(&self) -> PathBuf {
-        self.data_dir.join("instagram.cookies")
+        self.data_dir
+            .join(format!("{}.cookies", M::PLATFORM.as_str()))
     }
 
     fn remember_start(
@@ -545,6 +790,18 @@ pub fn spawn_instagram(
     spawn_for(config, events, wake)
 }
 
+/// Starts the Messenger supervisor thread. One process per platform: a
+/// Messenger crash never touches WhatsApp or Instagram (L5).
+pub fn spawn_messenger(
+    config: SidecarConfig,
+    events: mpsc::Sender<ProviderEvent>,
+    wake: Wake,
+) -> Result<MessengerProvider, SidecarError> {
+    let mut config = config;
+    config.platform = Platform::Messenger;
+    spawn_for(config, events, wake)
+}
+
 /// Starts one supervisor thread for the platform selected by `M`.
 pub fn spawn_for<M: PlatformMark>(
     config: SidecarConfig,
@@ -573,6 +830,7 @@ pub fn spawn_for<M: PlatformMark>(
         dropped: dropped.clone(),
         start: start.clone(),
         phase: phase.clone(),
+        meta: MetaLoginState::Idle,
     };
     thread::Builder::new()
         .name(format!("{}-sidecar-supervisor", M::PLATFORM.as_str()))
@@ -610,6 +868,9 @@ struct Supervisor {
     dropped: Arc<AtomicU64>,
     start: Arc<Mutex<Option<SidecarCommand>>>,
     phase: Arc<AtomicU8>,
+    /// Provider-driven Meta login state (Instagram/Messenger). Mirrors
+    /// `meta_login_transition` in spec/LAWS.bend.
+    meta: MetaLoginState,
 }
 
 impl Supervisor {
@@ -782,10 +1043,17 @@ impl Supervisor {
 
     fn spawn_child(&self) -> Result<(Child, LifecycleGuard), SidecarError> {
         let mut command = Command::new(&self.config.binary);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        match self.config.stderr_file.as_ref() {
+            Some(path) => {
+                let file = std::fs::File::create(path)
+                    .map_err(|error| SidecarError::Io(error.to_string()))?;
+                command.stderr(Stdio::from(file));
+            }
+            None => {
+                command.stderr(Stdio::inherit());
+            }
+        }
         for (key, value) in &self.config.env {
             command.env(key, value);
         }
@@ -841,7 +1109,7 @@ impl Supervisor {
                 platform,
                 state,
                 detail,
-            } => match self.next_auth(*auth, state, detail.as_deref()) {
+            } => match self.next_auth(state, detail.as_deref()) {
                 Some(next) => {
                     *auth = next;
                     ProviderEvent::AuthChanged {
@@ -860,6 +1128,19 @@ impl Supervisor {
                     return true;
                 }
             },
+            // Only the supervisor persists cookies; the UI never sees them.
+            ProviderEvent::SessionCookies { platform, cookies } => {
+                if matches!(platform, Platform::Instagram | Platform::Messenger)
+                    && let Err(error) =
+                        cookies::save_cookies(&self.cookie_path(), platform, cookies.as_str())
+                {
+                    eprintln!(
+                        "provider-sidecar: failed to persist {} cookies: {error}",
+                        platform.as_str()
+                    );
+                }
+                return true;
+            }
             other => other,
         };
         if self.events.blocking_send(event).is_err() {
@@ -869,14 +1150,15 @@ impl Supervisor {
         true
     }
 
+    fn cookie_path(&self) -> PathBuf {
+        self.config
+            .data_dir
+            .join(format!("{}.cookies", self.config.platform.as_str()))
+    }
+
     /// Map one sidecar AuthChanged onto the platform's pure transition. Only
     /// signals the Go sidecar actually emits are accepted.
-    fn next_auth(
-        &self,
-        prev: AuthState,
-        state: AuthState,
-        detail: Option<&str>,
-    ) -> Option<AuthState> {
+    fn next_auth(&mut self, state: AuthState, detail: Option<&str>) -> Option<AuthState> {
         match self.config.platform {
             Platform::WhatsApp => {
                 let signal = match state {
@@ -890,20 +1172,13 @@ impl Supervisor {
                     AuthState::Disconnected => Some(WhatsAppAuthSignal::WaOffline),
                     _ => None,
                 };
-                signal.map(|signal| whatsapp_auth_transition(prev, signal))
+                signal.map(|signal| whatsapp_auth_transition(state, signal))
             }
-            Platform::Instagram => {
-                let signal = match state {
-                    AuthState::WaitingForCookies => Some(InstagramAuthSignal::NoCookies),
-                    AuthState::Connected => match detail {
-                        Some("cookie_login") => Some(InstagramAuthSignal::CookiesOk),
-                        _ => None,
-                    },
-                    AuthState::Error => Some(InstagramAuthSignal::Rejected),
-                    AuthState::Disconnected => Some(InstagramAuthSignal::Offline),
-                    _ => None,
-                };
-                signal.map(|signal| instagram_auth_transition(prev, signal))
+            Platform::Instagram | Platform::Messenger => {
+                let signal = meta_login_signal(state, detail)?;
+                let next = meta_login_transition(self.meta, signal);
+                self.meta = next;
+                Some(meta_ui_state(next))
             }
             _ => None,
         }
@@ -915,7 +1190,14 @@ impl Supervisor {
         // reducer handles.
         *auth = match self.config.platform {
             Platform::WhatsApp => whatsapp_auth_transition(*auth, WhatsAppAuthSignal::WaOffline),
-            Platform::Instagram => instagram_auth_transition(*auth, InstagramAuthSignal::Offline),
+            Platform::Instagram => {
+                self.meta = MetaLoginState::Idle;
+                instagram_auth_transition(*auth, InstagramAuthSignal::Offline)
+            }
+            Platform::Messenger => {
+                self.meta = MetaLoginState::Idle;
+                meta_offline_state()
+            }
             _ => AuthState::Disconnected,
         };
         let _ = self.events.blocking_send(ProviderEvent::AuthChanged {

@@ -2,7 +2,7 @@
 
 [![check](https://github.com/raufimusaddiq/chatz/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/raufimusaddiq/chatz/actions/workflows/check.yml)
 
-A native desktop chat app that puts Telegram, WhatsApp, Slack and Instagram DMs in one window. It is built for Windows first, and also runs on Linux and macOS. It is written in Rust. There is no WebView, Electron or server; the app talks to each platform directly from your PC.
+A native desktop chat app that puts Telegram, WhatsApp, Slack, Instagram DMs and Facebook Messenger in one window. It is built for Windows first, and also runs on Linux and macOS. It is written in Rust. There is no WebView, Electron or server; the app talks to each platform directly from your PC.
 
 The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 
@@ -14,7 +14,7 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 | 1 | UI skeleton (rune), mock data | done |
 | 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9]) | in progress |
 | 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
-| 4 | Search, notifications, tray, Slack; Instagram DM via the same Go sidecar (T-14) | done |
+| 4 | Search, notifications, tray, Slack; Instagram + Messenger via the same Go sidecar (T-14, T-18) | done |
 
 ## Requirements
 
@@ -56,24 +56,56 @@ can set the same two variables later.
 
 ## Instagram DM / Messenger
 
-Instagram DMs run through the same Go sidecar binary as WhatsApp
-(`sidecar-go`), using [`messagix`](https://go.mau.fi/mautrix-meta). The `start`
-command's `platform` field selects the backend, and the app spawns **one sidecar
-process per platform**, so an Instagram crash never touches WhatsApp or
-Telegram (law `ig_crash_leaves_whatsapp` / L5).
+Instagram DMs and Facebook Messenger run through the same Go sidecar binary as
+WhatsApp (`sidecar-go`), using [`messagix`](https://go.mau.fi/mautrix-meta).
+Messenger is its own platform slot and its own OS process: an Instagram crash
+cannot touch WhatsApp, Telegram or Messenger (laws
+`ig_crash_leaves_whatsapp` / `messenger_crash_leaves_instagram` / L5).
 
-Sign-in is a pasted browser session cookie set (`sessionid`, `csrftoken`,
-`ds_user_id`). The cookie string is:
-- stored **encrypted at rest** with the same scheme as the Telegram session
-  (DPAPI on Windows, OS keychain + XChaCha20-Poly1305 on Linux/macOS), in
-  `%LOCALAPPDATA%\ChatMux\instagram.cookies`;
+### Sign-in
+
+Each Meta panel offers two honest paths:
+
+1. **Username + password + 2FA (primary).** Instagram uses
+   `instameow.CreateInstagramWebSession`; Messenger uses the MessengerLite
+   login. If Meta asks for a challenge, the panel takes a TOTP, SMS,
+   WhatsApp or email code, or tells you to approve the sign-in in the official
+   app on another device and polls until it completes. A wrong password or code
+   becomes `Failed(bad_credentials)` and is **never retried automatically**. A
+   429 becomes `Failed(rate_limited)` with a cooldown; wait and press Sign in
+   again. A captcha, passkey or unsupported checkpoint becomes
+   `Failed(unsupported)` and the panel offers the cookie fallback.
+2. **Guided cookie import (fallback).** Paste a whole `Cookie` header, a
+   Netscape `cookies.txt`, a JSON export, or a `Copy as cURL` command. The four
+   formats are parsed and normalized; required cookies are checked before
+   anything is sent. Instagram needs `sessionid`, `csrftoken`, `ds_user_id`;
+   Messenger needs `xs`, `c_user`, `datr`. The app never reads browser profile
+   files.
+
+The password is used once, zeroized in Rust (`zeroize`) and never stored. The
+resulting cookie set is:
+- emitted by the sidecar only after a confirmed login, then stored **encrypted
+  at rest** with the same scheme as the Telegram session (DPAPI on Windows, OS
+  keychain + XChaCha20-Poly1305 on Linux/macOS), in
+  `%LOCALAPPDATA%\ChatMux\instagram.cookies` or `messenger.cookies`;
 - redacted from `Debug` output and never logged by the Rust or Go side;
 - never committed; `*.cookies` is gitignored.
 
-There is no real login in the gate: `instagram_smoke` starts the sidecar with
-`CHATMUX_TEST_NO_NETWORK=1` and fake/no cookies, then proves
-`WaitingForCookies` -> `Error`, the L4 send block, encryption at rest, crash
-isolation and terminal Stop.
+### Account safety
+
+A password login from this app looks like a new device to Meta. That is
+expected: enable two-factor authentication first, keep the official app signed
+in so you can approve a login request, and use a dedicated account. Meta can
+still require a captcha, passkey or checkpoint this client cannot complete;
+that is why the cookie fallback exists. Reusing cookies avoids a new-device
+checkpoint but copies a full-account credential, so treat the paste as a secret.
+
+There is no real network in the gate: the Go sidecar has a deterministic fake
+login backend selected by `CHATMUX_TEST_FAKE_LOGIN=1`. `meta_login_smoke`
+proves password success, TOTP success and failure without retry, unsupported
+checkpoint -> cookie fallback, 429 cooldown, all four cookie formats,
+encrypted persistence, the password never appearing in files or logs, and
+Messenger crash isolation. `instagram_smoke` keeps proving the T-14 cookie path.
 
 > **ToS risk.** `messagix` is an unofficial Meta client. Using it with your own
 > account is not endorsed by Meta and can violate the Instagram/Messenger Terms

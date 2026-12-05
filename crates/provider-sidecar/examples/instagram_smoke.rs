@@ -3,7 +3,7 @@
 //!
 //! Builds the real Go binary into a temp dir, spawns one Instagram process
 //! through the production supervisor, and proves:
-//!   * no cookies -> `WaitingForCookies` (never Connected),
+//!   * no cookies -> `WaitingForUsername` (never Connected),
 //!   * pasted cookies -> the cookie store is encrypted on disk and the test
 //!     network switch yields Error, which blocks sending (L4),
 //!   * killing Instagram disconnects only Instagram; WhatsApp and Telegram keep
@@ -111,14 +111,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let provider = spawn_instagram(config, event_tx, Arc::new(|| {}))?;
     provider.start_from_store()?;
 
-    // 1) No cookies: the Instagram-only waiting state, never Connected.
+    // 1) No cookies: the username/password prompt, never Connected.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut saw_waiting = false;
     while Instant::now() < deadline {
         while let Ok(event) = event_rx.try_recv() {
             if let ProviderEvent::AuthChanged {
                 platform: Platform::Instagram,
-                state: AuthState::WaitingForCookies,
+                state: AuthState::WaitingForUsername,
                 ..
             } = &event
             {
@@ -131,10 +131,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    check(saw_waiting, "Instagram never asked for cookies after Start")?;
     check(
-        app.auth_state(Platform::Instagram) == AuthState::WaitingForCookies,
-        "no cookies must leave Instagram WaitingForCookies",
+        saw_waiting,
+        "Instagram never asked for a username/password after Start",
+    )?;
+    check(
+        app.auth_state(Platform::Instagram) == AuthState::WaitingForUsername,
+        "no cookies must leave Instagram WaitingForUsername",
     )?;
     check(
         app.auth_state(Platform::WhatsApp) == AuthState::Connected,

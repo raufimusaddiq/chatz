@@ -10,4 +10,5 @@ workspace = true
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
+zeroize = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }

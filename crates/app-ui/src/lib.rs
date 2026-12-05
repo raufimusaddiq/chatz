@@ -23,7 +23,8 @@ use chat_core::{
     notify_decision, notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
 };
 use provider_sidecar::{
-    InstagramMark, InstagramProvider, SidecarConfig, WhatsAppMark, WhatsAppProvider,
+    InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
+    WhatsAppMark, WhatsAppProvider,
 };
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
@@ -35,6 +36,7 @@ use rune::{
     text_input,
 };
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 /// Bounded provider -> UI channel (BLUEPRINT 7D: no unbounded channels).
 const CHANNEL_CAPACITY: usize = 256;
@@ -62,13 +64,25 @@ enum UiCommand {
 pub struct Ui {
     app: AppState,
     composer: TextEdit,
+    /// Code / cookie paste for the Meta panels.
     auth_input: TextEdit,
+    /// Username or email for the Meta password login.
+    auth_user: TextEdit,
+    /// The Meta panel is showing the guided cookie import instead of the
+    /// username/password form.
+    auth_cookie_mode: bool,
+    /// Latest Meta challenge/failure detail (`challenge:totp`,
+    /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
+    auth_detail: Option<String>,
+    /// Per-platform wall-clock cooldown after a 429. No submit before it ends.
+    meta_cooldown: BTreeMap<Platform, i64>,
     events: mpsc::Receiver<ProviderEvent>,
     events_tx: mpsc::Sender<ProviderEvent>,
     commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
     whatsapp: Option<WhatsAppProvider>,
     instagram: Option<InstagramProvider>,
+    messenger: Option<MessengerProvider>,
     slack: Option<SlackProvider>,
     /// Latest QR payload from the WhatsApp sidecar (AuthChanged detail).
     wa_qr: Option<String>,
@@ -237,12 +251,17 @@ fn headless_init() -> Ui {
         app,
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
+        auth_user: TextEdit::new(""),
+        auth_cookie_mode: false,
+        auth_detail: None,
+        meta_cooldown: BTreeMap::new(),
         events,
         events_tx,
         commands,
         telegram: None,
         whatsapp: None,
         instagram: None,
+        messenger: None,
         slack: None,
         wa_qr: None,
         store: None,
@@ -394,6 +413,35 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         } = &event
         {
             s.auth_error = Some(text.clone());
+        }
+        if let ProviderEvent::AuthChanged {
+            platform,
+            state,
+            detail,
+        } = &event
+            && matches!(platform, Platform::Instagram | Platform::Messenger)
+        {
+            s.auth_detail = detail.clone();
+            // The password and code never stay in UI state after an outcome.
+            s.auth_input.text.clear();
+            s.auth_input.set_caret(0);
+            s.auth_user.text.clear();
+            s.auth_user.set_caret(0);
+            if *state == AuthState::Connected {
+                s.auth_cookie_mode = false;
+            }
+            if let Some(seconds) = detail
+                .as_deref()
+                .and_then(|value| value.strip_prefix("rate_limited:"))
+                && let Ok(seconds) = seconds.parse::<u64>()
+            {
+                let until = now_ms().saturating_add(
+                    i64::try_from(seconds)
+                        .unwrap_or(i64::MAX / 1000)
+                        .saturating_mul(1000),
+                );
+                s.meta_cooldown.insert(*platform, until);
+            }
         }
         // The QR payload rides on AuthChanged.detail while waiting for a scan;
         // any other WhatsApp auth state invalidates the on-screen code.
@@ -559,12 +607,17 @@ fn init() -> Ui {
         app,
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
+        auth_user: TextEdit::new(""),
+        auth_cookie_mode: false,
+        auth_detail: None,
+        meta_cooldown: BTreeMap::new(),
         events: event_rx,
         events_tx: event_tx,
         commands: command_tx,
         telegram,
         whatsapp: None,
         instagram: None,
+        messenger: None,
         slack,
         wa_qr: None,
         store,
@@ -598,6 +651,7 @@ fn init() -> Ui {
         Platform::Telegram,
         Platform::WhatsApp,
         Platform::Instagram,
+        Platform::Messenger,
         Platform::Slack,
     ] {
         ui.live_since.insert(platform, started);
@@ -852,6 +906,11 @@ fn request_provider_history(
                 .fetch_history(room_id.clone(), before, HISTORY_PAGE)
                 .is_ok()
         }),
+        Platform::Messenger => s.messenger.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
     }
 }
 
@@ -905,6 +964,9 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     }
     if platform == Platform::Instagram {
         ensure_instagram(s);
+    }
+    if platform == Platform::Messenger {
+        ensure_messenger(s);
     }
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
@@ -1268,6 +1330,25 @@ static SEED_ROOMS: &[SeedRoom] = &[
         ],
     },
     SeedRoom {
+        platform: Platform::Messenger,
+        id: "msg-jordan",
+        name: "Jordan",
+        messages: &[
+            SeedMessage {
+                id: "msg-1",
+                body: "Did the native build finish?",
+                from_me: false,
+                status: MessageStatus::Read,
+            },
+            SeedMessage {
+                id: "msg-2",
+                body: "Green gate, no WebView.",
+                from_me: true,
+                status: MessageStatus::Delivered,
+            },
+        ],
+    },
+    SeedRoom {
         platform: Platform::Slack,
         id: "sl-general",
         name: "#general",
@@ -1301,14 +1382,19 @@ static SEED_ROOMS: &[SeedRoom] = &[
 
 fn auth_for(platform: Platform) -> AuthState {
     match platform {
-        Platform::Instagram => AuthState::WaitingForCookies,
+        Platform::Instagram | Platform::Messenger => AuthState::WaitingForUsername,
         _ => AuthState::Connected,
     }
 }
 
 fn seed_events() -> Vec<ProviderEvent> {
     let mut events = Vec::new();
-    for platform in [Platform::WhatsApp, Platform::Instagram, Platform::Slack] {
+    for platform in [
+        Platform::WhatsApp,
+        Platform::Instagram,
+        Platform::Messenger,
+        Platform::Slack,
+    ] {
         events.push(ProviderEvent::AuthChanged {
             platform,
             state: auth_for(platform),
@@ -1431,6 +1517,7 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
         Platform::Telegram,
         Platform::WhatsApp,
         Platform::Instagram,
+        Platform::Messenger,
         Platform::Slack,
     ] {
         let active = s.active == platform;
@@ -1455,6 +1542,9 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                         }
                         if platform == Platform::Instagram {
                             ensure_instagram(s);
+                        }
+                        if platform == Platform::Messenger {
+                            ensure_messenger(s);
                         }
                     }
                 })
@@ -1840,12 +1930,61 @@ fn ensure_instagram(s: &mut Ui) {
     }
 }
 
+fn ensure_messenger(s: &mut Ui) {
+    let existing = s.messenger.as_ref().map(MessengerProvider::phase);
+    if !provider_sidecar::should_attach(existing) {
+        return;
+    }
+    s.messenger = None;
+    let config = match SidecarConfig::resolve() {
+        Ok(config) => config,
+        Err(error) => {
+            report_sidecar_error(
+                s,
+                Platform::Messenger,
+                &format!("messenger sidecar: {error}"),
+            );
+            return;
+        }
+    };
+    let wake: provider_sidecar::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    match provider_sidecar::spawn_messenger(config, s.events_tx.clone(), wake) {
+        Ok(provider) => {
+            if let Err(error) = provider.start_from_store() {
+                report_sidecar_error(
+                    s,
+                    Platform::Messenger,
+                    &format!("messenger sidecar start: {error}"),
+                );
+            }
+            s.messenger = Some(provider);
+        }
+        Err(error) => report_sidecar_error(
+            s,
+            Platform::Messenger,
+            &format!("messenger sidecar: {error}"),
+        ),
+    }
+}
+
 fn report_whatsapp_error(s: &Ui, text: &str) {
     report_sidecar_error(s, Platform::WhatsApp, text);
 }
 
 fn report_sidecar_error(s: &Ui, platform: Platform, text: &str) {
     eprintln!("chatmux: {text}");
+    let _ = s.events_tx.try_send(ProviderEvent::AuthChanged {
+        platform,
+        state: AuthState::Error,
+        detail: Some(text.to_owned()),
+    });
+}
+
+fn send_auth_error(s: &Ui, platform: Platform, text: &str) {
     let _ = s.events_tx.try_send(ProviderEvent::AuthChanged {
         platform,
         state: AuthState::Error,
@@ -1933,25 +2072,239 @@ fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
         )
 }
 
-fn instagram_auth_area(s: &Ui, t: Theme) -> El {
-    let state = s.app.auth_state(Platform::Instagram);
+fn meta_detail_text(detail: Option<&str>) -> Option<String> {
+    let detail = detail?;
+    Some(match detail {
+        "challenge:totp" => String::from("Enter the 6-digit code from your authenticator app."),
+        "challenge:sms" => String::from("Enter the SMS code Meta sent to your phone."),
+        "challenge:whatsapp" => String::from("Enter the WhatsApp code Meta sent you."),
+        "challenge:email" => String::from("Enter the code Meta sent to your email."),
+        "challenge:approve" => String::from(
+            "Approve this sign-in in the official app on another device. This panel polls until it completes.",
+        ),
+        "bad_credentials" | "wrong_password" => String::from(
+            "That username or password was rejected. Nothing was retried automatically; edit the fields and try again.",
+        ),
+        "unsupported" => String::from(
+            "Meta requires a captcha, passkey or checkpoint this client cannot complete. Use the guided cookie fallback below.",
+        ),
+        "network" => String::from("The connection failed. Check your network and try again."),
+        value if value.starts_with("rate_limited") => {
+            let seconds = value.strip_prefix("rate_limited:").unwrap_or("60");
+            format!(
+                "Meta is rate-limiting login attempts. Wait {seconds} seconds before trying again; nothing is retried automatically."
+            )
+        }
+        _ => detail.to_owned(),
+    })
+}
+
+fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
+    let state = s.app.auth_state(platform);
+    let label = platform_label(platform);
+    let detail = meta_detail_text(s.auth_detail.as_deref());
+    let cookie_view = matches!(state, AuthState::WaitingForCookies)
+        || (state == AuthState::Error && s.auth_cookie_mode)
+        || (state == AuthState::Error
+            && s.auth_detail
+                .as_deref()
+                .is_some_and(|value| value == "unsupported"));
+    let approve =
+        state == AuthState::WaitingForCode && s.auth_detail.as_deref() == Some("challenge:approve");
+    let code_view = state == AuthState::WaitingForCode && !approve;
+    let submitting = state == AuthState::Submitting;
     let (title, hint) = match state {
+        AuthState::WaitingForUsername => (
+            "Sign in with your password",
+            "Enter the username/email and password for this account. The password is used once, zeroized, and never stored.",
+        ),
+        AuthState::WaitingForPassword => (
+            "Enter your password",
+            "The password is used once, zeroized, and never stored.",
+        ),
+        AuthState::WaitingForCode => (
+            "Two-factor verification",
+            "Finish the challenge Meta asked for. A wrong code is not retried automatically.",
+        ),
         AuthState::WaitingForCookies => (
-            "Sign in to Instagram",
-            "Paste the session cookies (sessionid, csrftoken, ds_user_id) from a signed-in browser. They are stored encrypted on this device.",
+            "Import session cookies",
+            "Paste a Cookie header, cookies.txt, a JSON export, or a Copy as cURL command. Files are never read from your browser profile.",
+        ),
+        AuthState::Submitting => (
+            "Signing in",
+            "Contacting Meta; this may take a few seconds.",
         ),
         AuthState::Error => (
-            "Instagram sign-in error",
-            s.auth_error
-                .as_deref()
-                .unwrap_or("Instagram could not sign in with those cookies."),
+            "Sign-in failed",
+            "Review the reason below. The password is never retried automatically.",
         ),
         AuthState::Disconnected => (
-            "Instagram disconnected",
-            "The sidecar reconnects with backoff. Paste fresh cookies to sign in again.",
+            "Reconnect",
+            "The sidecar reconnects with backoff. Enter your password to sign in again.",
         ),
-        _ => ("Instagram", "Waiting for the sidecar."),
+        AuthState::Connected => (label, "Connected."),
+        _ => (label, "Waiting for the sidecar."),
     };
+    let mut panel = col()
+        .key(format!("{}-auth-panel", platform.as_str()))
+        .w(440.0)
+        .padding(16.0)
+        .gap(space::S3)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+        .child(
+            text(hint.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key(format!("{}-tos-warning", platform.as_str()))
+                .w_full()
+                .padding(10.0)
+                .radius(radius::MD)
+                .fill(tok::accent(2, true).alpha(0.15))
+                .child(
+                    text("Unofficial client: Meta may flag, rate-limit or ban accounts using it. Enable 2FA and use a dedicated account.")
+                        .font(type_::LABEL)
+                        .color(tok::accent(2, true))
+                        .wrap(),
+                ),
+        );
+    if let Some(detail) = detail {
+        panel = panel.child(
+            text(detail)
+                .font(type_::LABEL)
+                .color(tok::accent(2, true))
+                .wrap(),
+        );
+    }
+    if let Some(until) = s.meta_cooldown.get(&platform).copied()
+        && !provider_sidecar::meta_retry_allowed(now_ms(), until)
+    {
+        let seconds = until.saturating_sub(now_ms()).saturating_add(999) / 1000;
+        panel = panel.child(
+            text(format!("Retry available in {seconds}s."))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if submitting {
+        panel = panel.child(
+            text("Waiting for Meta...")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else if approve {
+        panel = panel.child(
+            text("Waiting for approval on your other device...")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else if code_view {
+        panel = panel
+            .child(
+                el().key(format!("{}-code-shell", platform.as_str()))
+                    .w_full()
+                    .h(38.0)
+                    .px(space::S3)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text_input(&s.auth_input, type_::BODY)
+                            .key(format!("{}-code-input", platform.as_str()))
+                            .w_full()
+                            .single_line()
+                            .secure()
+                            .label("Verification code")
+                            .color(t.text)
+                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                    ),
+            )
+            .child(meta_submit_button(platform, "Submit code", t));
+    } else if cookie_view {
+        panel = panel
+            .child(
+                text("Required cookies: Instagram sessionid, csrftoken, ds_user_id; Messenger xs, c_user, datr.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                el().key(format!("{}-cookie-shell", platform.as_str()))
+                    .w_full()
+                    .h(38.0)
+                    .px(space::S3)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text_input(&s.auth_input, type_::BODY)
+                            .key(format!("{}-cookie-input", platform.as_str()))
+                            .w_full()
+                            .single_line()
+                            .secure()
+                            .label("Cookie header, cookies.txt, JSON or cURL")
+                            .color(t.text)
+                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                    ),
+            )
+            .child(meta_submit_button(platform, "Use cookies", t))
+            .child(meta_toggle_button("Use password instead", t));
+    } else if state != AuthState::Connected {
+        panel = panel
+            .child(
+                el().key(format!("{}-user-shell", platform.as_str()))
+                    .w_full()
+                    .h(38.0)
+                    .px(space::S3)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text_input(&s.auth_user, type_::BODY)
+                            .key(format!("{}-user-input", platform.as_str()))
+                            .w_full()
+                            .single_line()
+                            .label("Username or email")
+                            .color(t.text)
+                            .on_edit(|s: &mut Ui| &mut s.auth_user)
+                            .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                    ),
+            )
+            .child(
+                el().key(format!("{}-password-shell", platform.as_str()))
+                    .w_full()
+                    .h(38.0)
+                    .px(space::S3)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text_input(&s.auth_input, type_::BODY)
+                            .key(format!("{}-password-input", platform.as_str()))
+                            .w_full()
+                            .single_line()
+                            .secure()
+                            .label("Password")
+                            .color(t.text)
+                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                    ),
+            )
+            .child(meta_submit_button(platform, "Sign in", t))
+            .child(meta_toggle_button("Use cookies instead", t));
+    }
     col()
         .key("chat")
         .h_full()
@@ -1967,76 +2320,43 @@ fn instagram_auth_area(s: &Ui, t: Theme) -> El {
                 .px(16.0)
                 .center_y()
                 .fill(t.card.alpha(0.4))
-                .child(text("Instagram").font(type_::TITLE).color(t.text)),
+                .child(text(label).font(type_::TITLE).color(t.text)),
         )
         .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            col().w_full().grow(1.0).center().child(
-                col()
-                    .key("ig-auth-panel")
-                    .w(440.0)
-                    .padding(16.0)
-                    .gap(space::S3)
-                    .radius(radius::LG)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-                    .child(
-                        text(hint.to_owned())
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .key("ig-tos-warning")
-                            .w_full()
-                            .padding(10.0)
-                            .radius(radius::MD)
-                            .fill(tok::accent(2, true).alpha(0.15))
-                            .child(
-                                text("Unofficial client: Meta may flag, rate-limit or ban accounts using it. Use a dedicated account.")
-                                    .font(type_::LABEL)
-                                    .color(tok::accent(2, true))
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        el().key("ig-auth-input-shell")
-                            .w_full()
-                            .h(38.0)
-                            .px(space::S3)
-                            .center_y()
-                            .radius(radius::MD)
-                            .fill(t.bg)
-                            .border(1.0, t.card_border)
-                            .child(
-                                text_input(&s.auth_input, type_::BODY)
-                                    .key("ig-auth-input")
-                                    .w_full()
-                                    .single_line()
-                                    .secure()
-                                    .label("sessionid=...; csrftoken=...; ds_user_id=...")
-                                    .color(t.text)
-                                    .on_edit(|s: &mut Ui| &mut s.auth_input)
-                                    .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .key("ig-auth-submit")
-                            .role("button")
-                            .label("Sign in")
-                            .h(38.0)
-                            .center()
-                            .radius(radius::MD)
-                            .fill(tok::accent(0, true))
-                            .hover(t.hover)
-                            .on_press(submit_auth)
-                            .child(text("Sign in").font(type_::LABEL).color(rune::Color::WHITE)),
-                    ),
-            ),
-        )
+        .child(col().w_full().grow(1.0).center().child(panel))
+}
+
+fn meta_submit_button(platform: Platform, label: &'static str, t: Theme) -> El {
+    row()
+        .key(format!("{}-auth-submit", platform.as_str()))
+        .role("button")
+        .label(label)
+        .h(38.0)
+        .center()
+        .radius(radius::MD)
+        .fill(tok::accent(0, true))
+        .hover(t.hover)
+        .on_press(submit_auth)
+        .child(text(label).font(type_::LABEL).color(rune::Color::WHITE))
+}
+
+fn meta_toggle_button(label: &'static str, t: Theme) -> El {
+    row()
+        .key("meta-auth-toggle")
+        .role("button")
+        .label(label)
+        .h(30.0)
+        .center()
+        .radius(radius::MD)
+        .fill(t.card)
+        .hover(t.hover)
+        .on_press(|s: &mut Ui| {
+            s.auth_cookie_mode = !s.auth_cookie_mode;
+            s.auth_detail = None;
+            s.auth_input.text.clear();
+            s.auth_input.set_caret(0);
+        })
+        .child(text(label).font(type_::LABEL).color(t.text_secondary))
 }
 
 fn qr_grid(code: &QrCode) -> El {
@@ -2174,9 +2494,10 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
             "Telegram disconnected",
             "Enter your phone number to reconnect.",
         ),
-        AuthState::WaitingForQr | AuthState::Connected => {
-            ("Telegram", "Not waiting for auth input.")
-        }
+        AuthState::WaitingForQr
+        | AuthState::WaitingForUsername
+        | AuthState::Submitting
+        | AuthState::Connected => ("Telegram", "Not waiting for auth input."),
         AuthState::WaitingForCookies => ("Instagram", "Paste session cookies."),
     }
 }
@@ -2186,7 +2507,11 @@ fn auth_field_label(state: AuthState) -> &'static str {
         AuthState::WaitingForPhone | AuthState::Error | AuthState::Disconnected => "Phone",
         AuthState::WaitingForCode => "Login code",
         AuthState::WaitingForPassword => "Password",
-        AuthState::WaitingForQr | AuthState::WaitingForCookies | AuthState::Connected => "Input",
+        AuthState::WaitingForQr
+        | AuthState::WaitingForUsername
+        | AuthState::WaitingForCookies
+        | AuthState::Submitting
+        | AuthState::Connected => "Input",
     }
 }
 
@@ -2199,7 +2524,12 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     if s.active == Platform::Instagram
         && s.app.auth_state(Platform::Instagram) != AuthState::Connected
     {
-        return instagram_auth_area(s, t);
+        return meta_auth_area(s, t, Platform::Instagram);
+    }
+    if s.active == Platform::Messenger
+        && s.app.auth_state(Platform::Messenger) != AuthState::Connected
+    {
+        return meta_auth_area(s, t, Platform::Messenger);
     }
     if s.active == Platform::Telegram
         && s.app.auth_state(Platform::Telegram) != AuthState::Connected
@@ -2503,6 +2833,15 @@ fn send_from_composer(s: &mut Ui) {
             return;
         };
         instagram.send_text(&token, &room_id, &body).is_ok()
+    } else if platform == Platform::Messenger {
+        let Some(messenger) = s.messenger.as_ref() else {
+            return;
+        };
+        // L4: Messenger sends through the same capability token.
+        let Some(token) = s.app.connected::<MessengerMark>(Platform::Messenger) else {
+            return;
+        };
+        messenger.send_text(&token, &room_id, &body).is_ok()
     } else if platform == Platform::Slack
         && let Some(slack) = s.slack.as_ref()
     {
@@ -2529,22 +2868,72 @@ fn send_from_composer(s: &mut Ui) {
 }
 
 fn submit_auth(s: &mut Ui) {
-    let body = s.auth_input.text.trim().to_owned();
+    let mut body = s.auth_input.text.trim().to_owned();
     if body.is_empty() {
         return;
     }
-    // Instagram's cookie login goes straight to its own sidecar process; the
-    // connected token still comes only from the confirmed provider event.
-    if s.active == Platform::Instagram {
-        if s.instagram.is_none() {
+    if matches!(s.active, Platform::Instagram | Platform::Messenger) {
+        let platform = s.active;
+        if let Some(until) = s.meta_cooldown.get(&platform).copied()
+            && !provider_sidecar::meta_retry_allowed(now_ms(), until)
+        {
+            let seconds = until.saturating_sub(now_ms()).saturating_add(999) / 1000;
+            s.auth_detail = Some(format!("rate_limited:{seconds}"));
+            return;
+        }
+        if platform == Platform::Instagram && s.instagram.is_none() {
             ensure_instagram(s);
         }
-        if let Some(instagram) = s.instagram.as_ref() {
-            // Success or failure: the cookie text never stays in UI state.
-            let _ = instagram.login(&body);
+        if platform == Platform::Messenger && s.messenger.is_none() {
+            ensure_messenger(s);
         }
+        let state = s.app.auth_state(platform);
+        let unsupported = state == AuthState::Error
+            && s.auth_detail
+                .as_deref()
+                .is_some_and(|detail| detail == "unsupported");
+        let cookie_mode =
+            s.auth_cookie_mode || state == AuthState::WaitingForCookies || unsupported;
+        let outcome = match (platform, state) {
+            (Platform::Instagram, AuthState::WaitingForCode) => s
+                .instagram
+                .as_ref()
+                .map(|provider| provider.login_code(&body)),
+            (Platform::Messenger, AuthState::WaitingForCode) => s
+                .messenger
+                .as_ref()
+                .map(|provider| provider.login_code(&body)),
+            (Platform::Instagram, _) if cookie_mode => s
+                .instagram
+                .as_ref()
+                .map(|provider| provider.login_cookies(&body)),
+            (Platform::Messenger, _) if cookie_mode => s
+                .messenger
+                .as_ref()
+                .map(|provider| provider.login_cookies(&body)),
+            (Platform::Instagram, _) => {
+                let username = s.auth_user.text.trim().to_owned();
+                s.instagram
+                    .as_ref()
+                    .map(|provider| provider.login_start(&username, &body))
+            }
+            (Platform::Messenger, _) => {
+                let username = s.auth_user.text.trim().to_owned();
+                s.messenger
+                    .as_ref()
+                    .map(|provider| provider.login_start(&username, &body))
+            }
+            (_, _) => None,
+        };
+        if let Some(Err(error)) = outcome {
+            send_auth_error(s, platform, &error.to_string());
+        }
+        body.zeroize();
         s.auth_input.text.clear();
         s.auth_input.set_caret(0);
+        s.auth_user.text.clear();
+        s.auth_user.set_caret(0);
+        s.auth_detail = None;
         return;
     }
     if s.telegram.is_none() {
@@ -2556,7 +2945,9 @@ fn submit_auth(s: &mut Ui) {
         AuthState::WaitingForPassword => AuthInput::Password(body),
         AuthState::Disconnected
         | AuthState::WaitingForQr
+        | AuthState::WaitingForUsername
         | AuthState::WaitingForCookies
+        | AuthState::Submitting
         | AuthState::Connected => return,
     };
     // One mutation path: next_auth lives in chat-core and mirrors the Bend law.
@@ -2580,6 +2971,7 @@ fn platform_label(platform: Platform) -> &'static str {
         Platform::Telegram => "Telegram",
         Platform::WhatsApp => "WhatsApp",
         Platform::Instagram => "Instagram",
+        Platform::Messenger => "Messenger",
         Platform::Slack => "Slack",
     }
 }
@@ -2589,9 +2981,11 @@ fn auth_color(state: AuthState, t: Theme) -> rune::Color {
         AuthState::Connected => tok::accent(4, true),
         AuthState::WaitingForQr
         | AuthState::WaitingForPhone
+        | AuthState::WaitingForUsername
         | AuthState::WaitingForCode
         | AuthState::WaitingForPassword
-        | AuthState::WaitingForCookies => tok::accent(3, true),
+        | AuthState::WaitingForCookies
+        | AuthState::Submitting => tok::accent(3, true),
         AuthState::Error => tok::accent(2, true),
         AuthState::Disconnected => t.control_off,
     }
