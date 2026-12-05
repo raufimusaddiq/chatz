@@ -804,9 +804,13 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
 }
 
 fn ensure_whatsapp(s: &mut Ui) {
-    if s.whatsapp.is_some() {
+    let existing = s.whatsapp.as_ref().map(WhatsAppProvider::phase);
+    // Mirrors `should_attach`: a Stopped/missing supervisor is replaced so
+    // selecting WhatsApp again is a real retry; a Running/Backoff one is kept.
+    if !provider_sidecar::should_attach(existing) {
         return;
     }
+    s.whatsapp = None;
     let config = match SidecarConfig::resolve() {
         Ok(config) => config,
         Err(error) => {
@@ -822,12 +826,6 @@ fn ensure_whatsapp(s: &mut Ui) {
     });
     match provider_sidecar::spawn(config, s.events_tx.clone(), wake) {
         Ok(provider) => {
-            // Mirrors `wa_start`: a fresh sidecar starts on the QR step.
-            s.app.reduce(ProviderEvent::AuthChanged {
-                platform: Platform::WhatsApp,
-                state: provider_sidecar::whatsapp_auth_on_start(),
-                detail: None,
-            });
             if let Err(error) = provider.start(&data_dir) {
                 report_whatsapp_error(s, &format!("whatsapp sidecar start: {error}"));
             }

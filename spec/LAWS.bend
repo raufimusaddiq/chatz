@@ -513,12 +513,14 @@ law isolation_other_untouched:
   {slots_second(crash_first(s)) == slots_second(s) : AuthState}
 
 # ---------------------------------------------------------------------------
-# Phase 3: WhatsApp sidecar lifecycle (L5 extension)
+
 # ---------------------------------------------------------------------------
-# The Go sidecar is supervised by provider-sidecar. A crash only moves the
-# WhatsApp auth slot to Disconnected (L5) and the supervisor retries with a
-# capped exponential backoff. The Rust counterpart is
-# provider_sidecar::Backoff plus the supervisor loop in provider-sidecar/src/lib.rs.
+# Phase 3: WhatsApp sidecar lifecycle and auth gate
+# ---------------------------------------------------------------------------
+# The supervisor is a small state machine: a crash enters Backoff, a restart
+# returns to Running, and Stop is terminal (Stopped never respawns). A healthy
+# run resets the retry delay. Auth changes only through signals the Go sidecar
+# actually emits; Connected is reachable only from PairOk or RestoredOk.
 
 type Backoff is Data:
   B250{}
@@ -567,34 +569,134 @@ law backoff_4000_grows:
 law backoff_is_capped:
   {bump_backoff(B8000{}) == B8000{} : Backoff}
 
-# WhatsApp auth only reaches Connected through the provider's PairSuccess
-# event; the start transition waits for a QR and a crash disconnects.
-def wa_start() -> AuthState:
-  WaitingForQr{}
+def backoff_after_run(b: Backoff, healthy: Bool) -> Backoff:
+  match healthy:
+    case True{}:
+      initial_backoff()
+    case False{}:
+      b
 
-def wa_pair_success() -> AuthState:
-  Connected{}
+law healthy_run_resets_backoff:
+  {backoff_after_run(B8000{}, True{}) == B250{} : Backoff}
 
-def wa_sidecar_crash() -> AuthState:
-  Disconnected{}
+law short_run_keeps_backoff:
+  {backoff_after_run(B2000{}, False{}) == B2000{} : Backoff}
 
-law whatsapp_start_waits_for_qr:
-  {wa_start() == WaitingForQr{} : AuthState}
+# Restart/stop lifecycle.
+type SidecarPhase is Data:
+  RunningP{}
+  BackoffP{}
+  StoppedP{}
 
-law whatsapp_qr_blocks_send:
-  {can_send(wa_start()) == False{} : Bool}
+type SidecarSignal is Data:
+  CrashSig{}
+  RestartSig{}
+  StopSig{}
 
-law whatsapp_pair_connects:
-  {wa_pair_success() == Connected{} : AuthState}
+def phase_transition(p: SidecarPhase, s: SidecarSignal) -> SidecarPhase:
+  match p:
+    case StoppedP{}:
+      StoppedP{}
+    case _:
+      match s:
+        case CrashSig{}:
+          BackoffP{}
+        case RestartSig{}:
+          RunningP{}
+        case StopSig{}:
+          StoppedP{}
 
-law whatsapp_pair_may_send:
-  {can_send(wa_pair_success()) == True{} : Bool}
+def phase_allows_spawn(p: SidecarPhase) -> Bool:
+  match p:
+    case StoppedP{}:
+      False{}
+    case _:
+      True{}
 
-law whatsapp_crash_disconnects:
-  {wa_sidecar_crash() == Disconnected{} : AuthState}
+def should_attach(p: SidecarPhase) -> Bool:
+  match p:
+    case StoppedP{}:
+      True{}
+    case _:
+      False{}
 
-law whatsapp_crash_blocks_send:
-  {can_send(wa_sidecar_crash()) == False{} : Bool}
+law crash_from_running_enters_backoff:
+  {phase_transition(RunningP{}, CrashSig{}) == BackoffP{} : SidecarPhase}
+
+law crash_after_stop_stays_stopped:
+  {phase_transition(StoppedP{}, CrashSig{}) == StoppedP{} : SidecarPhase}
+
+law restart_returns_running:
+  {phase_transition(BackoffP{}, RestartSig{}) == RunningP{} : SidecarPhase}
+
+law stop_from_running_is_terminal:
+  {phase_transition(RunningP{}, StopSig{}) == StoppedP{} : SidecarPhase}
+
+law stop_from_backoff_is_terminal:
+  {phase_transition(BackoffP{}, StopSig{}) == StoppedP{} : SidecarPhase}
+
+law stopped_cannot_spawn:
+  {phase_allows_spawn(StoppedP{}) == False{} : Bool}
+
+law backoff_may_spawn:
+  {phase_allows_spawn(BackoffP{}) == True{} : Bool}
+
+law attach_after_stop:
+  {should_attach(StoppedP{}) == True{} : Bool}
+
+law no_attach_while_running:
+  {should_attach(RunningP{}) == False{} : Bool}
+
+law no_attach_while_backoff:
+  {should_attach(BackoffP{}) == False{} : Bool}
+
+# Auth gate: only these signals cause any transition.
+type WaAuthSignal is Data:
+  QrWait{}
+  PairOk{}
+  RestoredOk{}
+  WaError{}
+  WaOffline{}
+
+def wa_auth_transition(prev: AuthState, signal: WaAuthSignal) -> AuthState:
+  match signal:
+    case QrWait{}:
+      WaitingForQr{}
+    case PairOk{}:
+      Connected{}
+    case RestoredOk{}:
+      Connected{}
+    case WaError{}:
+      Error{}
+    case WaOffline{}:
+      Disconnected{}
+
+law wa_pair_connects:
+  {wa_auth_transition(WaitingForQr{}, PairOk{}) == Connected{} : AuthState}
+
+law wa_restored_connects_from_disconnected:
+  {wa_auth_transition(Disconnected{}, RestoredOk{}) == Connected{} : AuthState}
+
+law wa_restored_connects_from_waiting:
+  {wa_auth_transition(WaitingForQr{}, RestoredOk{}) == Connected{} : AuthState}
+
+law wa_qr_waits_after_restart:
+  {wa_auth_transition(Connected{}, QrWait{}) == WaitingForQr{} : AuthState}
+
+law wa_qr_never_connects:
+  {auth_is_connected(wa_auth_transition(WaitingForQr{}, QrWait{})) == False{} : Bool}
+
+law wa_error_blocks_send:
+  {can_send(wa_auth_transition(WaitingForQr{}, WaError{})) == False{} : Bool}
+
+law wa_crash_disconnects:
+  {wa_auth_transition(Connected{}, WaOffline{}) == Disconnected{} : AuthState}
+
+law wa_crash_blocks_send:
+  {can_send(wa_auth_transition(Connected{}, WaOffline{})) == False{} : Bool}
+
+law wa_connected_not_from_qr:
+  {auth_is_connected(wa_auth_transition(Connected{}, QrWait{})) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
 # Bounded NDJSON reader

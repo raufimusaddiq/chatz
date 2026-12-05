@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use chat_core::{AppState, AuthState, Platform, ProviderEvent};
 use provider_sidecar::ipc::IpcReader;
-use provider_sidecar::{SidecarConfig, WhatsAppMark, spawn};
+use provider_sidecar::{
+    Backoff, SidecarConfig, SidecarPhase, SidecarSignal, WhatsAppAuthSignal, WhatsAppMark,
+    backoff_after_run, phase_transition, should_attach, spawn, whatsapp_auth_transition,
+};
 use tokio::sync::mpsc;
 
 fn check(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {
@@ -66,7 +69,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let binary = temp.join(binary_name());
     build_sidecar(&root, &binary)?;
 
-    // 1) Real process: start/stop, kill, and require a WhatsApp-only disconnect.
+    // 1) Real process: start, kill, require a crash followed by a restart that
+    // replays Start and returns WhatsApp to a live auth state.
     let mut app = AppState::default();
     for platform in [Platform::Telegram, Platform::Instagram, Platform::WhatsApp] {
         app.reduce(ProviderEvent::AuthChanged {
@@ -86,34 +90,89 @@ fn main() -> Result<(), Box<dyn Error>> {
     ));
     let provider = spawn(config, event_tx, Arc::new(|| {}))?;
     provider.start(&data_dir)?;
-    // Let the sidecar flush its oversized test line and process Start.
-    std::thread::sleep(Duration::from_millis(500));
-    provider.stop();
-    provider.kill();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut saw_disconnect = false;
+    // First run must process Start and emit an auth state.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut started = false;
     while Instant::now() < deadline {
         while let Ok(event) = event_rx.try_recv() {
-            if let ProviderEvent::SidecarCrashed { platform } = &event
-                && *platform == Platform::WhatsApp
+            if let ProviderEvent::AuthChanged {
+                platform: Platform::WhatsApp,
+                state,
+                ..
+            } = &event
+                && matches!(state, AuthState::WaitingForQr | AuthState::Connected)
             {
-                saw_disconnect = true;
+                started = true;
             }
             app.reduce(event);
         }
-        if saw_disconnect && app.auth_state(Platform::WhatsApp) == AuthState::Disconnected {
+        if started {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     check(
-        saw_disconnect,
+        started,
+        "sidecar never emitted its initial auth state after Start",
+    )?;
+
+    // Kill without Stop: crash -> Disconnected -> backoff -> replay Start ->
+    // WaitingForQr (or Connected for a restored session).
+    provider.kill();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut saw_crash = false;
+    let mut saw_disconnected = false;
+    let mut restarted_auth = false;
+    while Instant::now() < deadline {
+        while let Ok(event) = event_rx.try_recv() {
+            match &event {
+                ProviderEvent::SidecarCrashed { platform } if *platform == Platform::WhatsApp => {
+                    saw_crash = true;
+                }
+                ProviderEvent::AuthChanged {
+                    platform: Platform::WhatsApp,
+                    state: AuthState::Disconnected,
+                    ..
+                } => {
+                    saw_disconnected = true;
+                }
+                ProviderEvent::AuthChanged {
+                    platform: Platform::WhatsApp,
+                    state,
+                    ..
+                } if saw_crash
+                    && matches!(state, AuthState::WaitingForQr | AuthState::Connected) =>
+                {
+                    restarted_auth = true;
+                }
+                _ => {}
+            }
+            app.reduce(event);
+        }
+        if saw_crash && saw_disconnected && restarted_auth {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(
+        saw_crash,
         "supervisor never emitted SidecarCrashed for WhatsApp",
     )?;
     check(
-        app.auth_state(Platform::WhatsApp) == AuthState::Disconnected,
-        "L5 failed: WhatsApp must be Disconnected after the sidecar is killed",
+        saw_disconnected,
+        "L5 failed: WhatsApp auth did not move to Disconnected after the crash",
+    )?;
+    check(
+        restarted_auth,
+        "respawned sidecar did not emit auth again (Start was not replayed)",
+    )?;
+    check(
+        matches!(
+            app.auth_state(Platform::WhatsApp),
+            AuthState::WaitingForQr | AuthState::Connected
+        ),
+        "WhatsApp did not return to a live auth state after restart",
     )?;
     check(
         app.auth_state(Platform::Telegram) == AuthState::Connected,
@@ -126,6 +185,72 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         provider.dropped_lines() > 0,
         "bounded reader did not drop the sidecar's oversized stdout line",
+    )?;
+
+    // Stop is terminal, and selecting WhatsApp again asks for a fresh
+    // supervisor (`should_attach`).
+    provider.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && provider.phase() != SidecarPhase::Stopped {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(
+        provider.phase() == SidecarPhase::Stopped,
+        "Stop must leave the supervisor Stopped",
+    )?;
+    check(
+        provider.should_reattach(),
+        "a Stopped provider asks the UI for a fresh supervisor",
+    )?;
+    check(
+        should_attach(Some(SidecarPhase::Stopped)),
+        "ensure_whatsapp must spawn a fresh supervisor after Stop",
+    )?;
+    check(
+        !should_attach(Some(SidecarPhase::Running)),
+        "a Running provider must not be duplicated",
+    )?;
+    check(
+        !should_attach(Some(SidecarPhase::Backoff)),
+        "a Backoff provider must not be duplicated",
+    )?;
+
+    // Pure law mirrors.
+    check(
+        phase_transition(SidecarPhase::Running, SidecarSignal::Crash) == SidecarPhase::Backoff,
+        "crash must enter Backoff",
+    )?;
+    check(
+        phase_transition(SidecarPhase::Backoff, SidecarSignal::Restart) == SidecarPhase::Running,
+        "restart must return Running",
+    )?;
+    check(
+        phase_transition(SidecarPhase::Stopped, SidecarSignal::Restart) == SidecarPhase::Stopped,
+        "Stopped must be terminal",
+    )?;
+    check(
+        whatsapp_auth_transition(AuthState::Disconnected, WhatsAppAuthSignal::PairOk)
+            == AuthState::Connected,
+        "pair success must connect",
+    )?;
+    check(
+        whatsapp_auth_transition(AuthState::Disconnected, WhatsAppAuthSignal::RestoredOk)
+            == AuthState::Connected,
+        "restored session must connect",
+    )?;
+    check(
+        whatsapp_auth_transition(AuthState::Connected, WhatsAppAuthSignal::QrWait)
+            == AuthState::WaitingForQr,
+        "QR wait must not connect",
+    )?;
+    check(
+        whatsapp_auth_transition(AuthState::Connected, WhatsAppAuthSignal::WaOffline)
+            == AuthState::Disconnected,
+        "crash must disconnect",
+    )?;
+    check(
+        backoff_after_run(Backoff::B8000, true) == Backoff::B250,
+        "a healthy run must reset backoff",
     )?;
 
     // 2) Reader-level hardening: one > 1 MiB line followed by a valid event.

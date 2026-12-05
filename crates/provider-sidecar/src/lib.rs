@@ -29,10 +29,10 @@ use std::ffi::OsString;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chat_core::{
     AuthState, ChatProvider, ConnectedToken, CoreError, MessageId, Platform, ProviderEvent, RoomId,
@@ -53,22 +53,76 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
 pub struct WhatsAppMark;
 
-/// Mirrors `wa_start` in `spec/LAWS.bend`: a fresh WhatsApp sidecar starts on
-/// the QR step, never Connected.
-pub fn whatsapp_auth_on_start() -> AuthState {
-    AuthState::WaitingForQr
+/// Mirrors `SidecarPhase` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarPhase {
+    Running,
+    Backoff,
+    Stopped,
 }
 
-/// Mirrors `wa_pair_success` in `spec/LAWS.bend`: only the provider's pairing
-/// success event may move the slot to Connected.
-pub fn whatsapp_auth_on_pair_success() -> AuthState {
-    AuthState::Connected
+/// Mirrors `SidecarSignal` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarSignal {
+    Crash,
+    Restart,
+    Stop,
 }
 
-/// Mirrors `wa_sidecar_crash` in `spec/LAWS.bend`: a crash only disconnects
-/// this platform; the caller scopes it to WhatsApp.
-pub fn whatsapp_auth_on_crash() -> AuthState {
-    AuthState::Disconnected
+/// Mirrors `phase_transition` in `spec/LAWS.bend`. A stopped supervisor is
+/// terminal: no signal can revive it.
+pub fn phase_transition(phase: SidecarPhase, signal: SidecarSignal) -> SidecarPhase {
+    match phase {
+        SidecarPhase::Stopped => SidecarPhase::Stopped,
+        SidecarPhase::Running | SidecarPhase::Backoff => match signal {
+            SidecarSignal::Crash => SidecarPhase::Backoff,
+            SidecarSignal::Restart => SidecarPhase::Running,
+            SidecarSignal::Stop => SidecarPhase::Stopped,
+        },
+    }
+}
+
+/// Mirrors `phase_allows_spawn` in `spec/LAWS.bend`.
+pub fn phase_allows_spawn(phase: SidecarPhase) -> bool {
+    !matches!(phase, SidecarPhase::Stopped)
+}
+
+/// Mirrors `should_attach` in `spec/LAWS.bend`: only a missing provider or a
+/// stopped one needs a fresh supervisor. Running/Backoff already have one.
+pub fn should_attach(phase: Option<SidecarPhase>) -> bool {
+    match phase {
+        None => true,
+        Some(phase) => matches!(phase, SidecarPhase::Stopped),
+    }
+}
+
+/// Mirrors `WaAuthSignal` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhatsAppAuthSignal {
+    QrWait,
+    PairOk,
+    RestoredOk,
+    WaError,
+    WaOffline,
+}
+
+/// Mirrors `wa_auth_transition` in `spec/LAWS.bend`. Connected is only
+/// reachable through PairOk (QR pairing) or RestoredOk (stored session).
+pub fn whatsapp_auth_transition(_prev: AuthState, signal: WhatsAppAuthSignal) -> AuthState {
+    match signal {
+        WhatsAppAuthSignal::QrWait => AuthState::WaitingForQr,
+        WhatsAppAuthSignal::PairOk | WhatsAppAuthSignal::RestoredOk => AuthState::Connected,
+        WhatsAppAuthSignal::WaError => AuthState::Error,
+        WhatsAppAuthSignal::WaOffline => AuthState::Disconnected,
+    }
+}
+
+/// A run at least this long counts as healthy and resets the backoff.
+pub const HEALTHY_RUN: Duration = Duration::from_secs(60);
+
+/// Mirrors `backoff_after_run` in `spec/LAWS.bend`.
+pub fn backoff_after_run(current: Backoff, healthy: bool) -> Backoff {
+    if healthy { Backoff::initial() } else { current }
 }
 
 /// Restart delays, mirroring `Backoff` in `spec/LAWS.bend`.
@@ -183,6 +237,22 @@ fn find_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+fn phase_to_u8(phase: SidecarPhase) -> u8 {
+    match phase {
+        SidecarPhase::Running => 0,
+        SidecarPhase::Backoff => 1,
+        SidecarPhase::Stopped => 2,
+    }
+}
+
+fn phase_from_u8(value: u8) -> SidecarPhase {
+    match value {
+        1 => SidecarPhase::Backoff,
+        2 => SidecarPhase::Stopped,
+        _ => SidecarPhase::Running,
+    }
+}
+
 /// UI-side handle. Cheap to clone; every call enqueues on a bounded channel.
 #[derive(Debug, Clone)]
 pub struct WhatsAppProvider {
@@ -190,6 +260,8 @@ pub struct WhatsAppProvider {
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
+    start: Arc<Mutex<Option<SidecarCommand>>>,
+    phase: Arc<AtomicU8>,
 }
 
 impl WhatsAppProvider {
@@ -201,11 +273,16 @@ impl WhatsAppProvider {
     }
 
     /// Lazy activation: the caller invokes this only when WhatsApp is selected.
+    /// The command is remembered so a respawned child receives it again.
     pub fn start(&self, data_dir: &Path) -> Result<(), SidecarError> {
-        self.send(SidecarCommand::Start {
+        let command = SidecarCommand::Start {
             platform: Platform::WhatsApp,
             data_dir: data_dir.to_string_lossy().into_owned(),
-        })
+        };
+        if let Ok(mut guard) = self.start.lock() {
+            *guard = Some(command.clone());
+        }
+        self.send(command)
     }
 
     pub fn mark_read(&self, room: RoomId, message_id: MessageId) -> Result<(), SidecarError> {
@@ -249,6 +326,17 @@ impl WhatsAppProvider {
     pub fn dropped_lines(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// Current supervisor phase, used by `ensure_whatsapp` to decide whether a
+    /// fresh supervisor is needed after Stop or a terminal failure.
+    pub fn phase(&self) -> SidecarPhase {
+        phase_from_u8(self.phase.load(Ordering::Relaxed))
+    }
+
+    /// Mirrors `should_attach`: only a stopped supervisor needs reattaching.
+    pub fn should_reattach(&self) -> bool {
+        should_attach(Some(self.phase()))
+    }
 }
 
 static SEND_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -291,6 +379,10 @@ pub fn spawn(
     let child = Arc::new(Mutex::new(None));
     let stopping = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicU64::new(0));
+    let start = Arc::new(Mutex::new(None));
+    // Backoff means "a supervisor exists and is starting"; it prevents a
+    // duplicate attach before the first child is running.
+    let phase = Arc::new(AtomicU8::new(phase_to_u8(SidecarPhase::Backoff)));
 
     let supervisor = Supervisor {
         config,
@@ -299,6 +391,8 @@ pub fn spawn(
         child: child.clone(),
         stopping: stopping.clone(),
         dropped: dropped.clone(),
+        start: start.clone(),
+        phase: phase.clone(),
     };
     thread::Builder::new()
         .name(String::from("wa-sidecar-supervisor"))
@@ -310,6 +404,8 @@ pub fn spawn(
         child,
         stopping,
         dropped,
+        start,
+        phase,
     })
 }
 
@@ -330,44 +426,74 @@ struct Supervisor {
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
+    start: Arc<Mutex<Option<SidecarCommand>>>,
+    phase: Arc<AtomicU8>,
 }
 
 impl Supervisor {
-    fn run(self, mut commands: mpsc::Receiver<SidecarCommand>) {
+    fn run(mut self, mut commands: mpsc::Receiver<SidecarCommand>) {
         let mut backoff = Backoff::initial();
+        let mut phase = SidecarPhase::Backoff;
+        let mut auth = AuthState::Disconnected;
+
         loop {
             let (mut child, _guard) = match self.spawn_child() {
                 Ok(spawned) => spawned,
                 Err(error) => {
                     eprintln!("provider-sidecar: spawn failed: {error}");
-                    self.emit_crash();
-                    if self.stopping.load(Ordering::Relaxed) {
+                    phase = phase_transition(phase, SidecarSignal::Crash);
+                    self.set_phase(phase);
+                    self.emit_crash(&mut auth);
+                    if !self.should_continue(phase) {
                         break;
                     }
                     thread::sleep(backoff.duration());
                     backoff = backoff.bump();
+                    phase = phase_transition(phase, SidecarSignal::Restart);
+                    self.set_phase(phase);
                     continue;
                 }
             };
 
-            let stdin = child.stdin.take();
+            phase = phase_transition(phase, SidecarSignal::Restart);
+            self.set_phase(phase);
+            let started_at = Instant::now();
+
+            let mut stdin = child.stdin.take();
             let stdout = child.stdout.take();
             if stdin.is_none() || stdout.is_none() {
                 eprintln!("provider-sidecar: child pipes unavailable");
                 let _ = child.kill();
                 let _ = child.wait();
-                self.emit_crash();
-                if self.stopping.load(Ordering::Relaxed) {
+                phase = phase_transition(phase, SidecarSignal::Crash);
+                self.set_phase(phase);
+                self.emit_crash(&mut auth);
+                if !self.should_continue(phase) {
                     break;
                 }
                 thread::sleep(backoff.duration());
                 backoff = backoff.bump();
+                phase = phase_transition(phase, SidecarSignal::Restart);
+                self.set_phase(phase);
                 continue;
+            }
+
+            // Replay the remembered Start before the writer takes stdin: a
+            // respawned child otherwise sits idle forever.
+            if let Some(start) = self.start_command()
+                && let Some(writer) = stdin.as_mut()
+                && ipc::write_command(writer, &start).is_err()
+            {
+                eprintln!("provider-sidecar: failed to replay Start");
             }
 
             if let Ok(mut guard) = self.child.lock() {
                 *guard = Some(child);
             }
+
+            // The replayed Start makes the Go sidecar emit WaitingForQr (fresh
+            // session) or Connected + restored_session (stored session); `send`
+            // routes both through `whatsapp_auth_transition`.
 
             let alive = Arc::new(AtomicBool::new(true));
             let writer_alive = alive.clone();
@@ -381,7 +507,10 @@ impl Supervisor {
                 Err(error) => {
                     eprintln!("provider-sidecar: writer thread failed: {error}");
                     alive.store(false, Ordering::Relaxed);
-                    self.emit_crash();
+                    self.kill_child();
+                    phase = phase_transition(phase, SidecarSignal::Crash);
+                    self.set_phase(phase);
+                    self.emit_crash(&mut auth);
                     break;
                 }
             };
@@ -391,7 +520,7 @@ impl Supervisor {
                 loop {
                     match reader.next_event() {
                         Ok(Some(event)) => {
-                            if !self.send(event) {
+                            if !self.send(&mut auth, event) {
                                 self.stopping.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -412,7 +541,10 @@ impl Supervisor {
                 Ok(receiver) => commands = receiver,
                 Err(_) => {
                     eprintln!("provider-sidecar: writer thread panicked");
-                    self.emit_crash();
+                    self.kill_child();
+                    phase = phase_transition(phase, SidecarSignal::Crash);
+                    self.set_phase(phase);
+                    self.emit_crash(&mut auth);
                     break;
                 }
             }
@@ -423,14 +555,46 @@ impl Supervisor {
                 let _ = child.wait();
             }
 
+            let healthy = started_at.elapsed() >= HEALTHY_RUN;
+            let stopped = self.stopping.load(Ordering::Relaxed);
+            phase = if stopped {
+                phase_transition(phase, SidecarSignal::Stop)
+            } else {
+                phase_transition(phase, SidecarSignal::Crash)
+            };
+            self.set_phase(phase);
             // L5: the crash event is scoped to this platform only; the core
             // reducer decides the auth slot.
-            self.emit_crash();
-            if self.stopping.load(Ordering::Relaxed) {
+            self.emit_crash(&mut auth);
+            if !self.should_continue(phase) {
                 break;
             }
+            backoff = backoff_after_run(backoff, healthy);
             thread::sleep(backoff.duration());
             backoff = backoff.bump();
+            phase = phase_transition(phase, SidecarSignal::Restart);
+            self.set_phase(phase);
+        }
+    }
+
+    fn should_continue(&self, phase: SidecarPhase) -> bool {
+        phase_allows_spawn(phase) && !self.stopping.load(Ordering::Relaxed)
+    }
+
+    fn set_phase(&self, phase: SidecarPhase) {
+        self.phase.store(phase_to_u8(phase), Ordering::Relaxed);
+    }
+
+    fn start_command(&self) -> Option<SidecarCommand> {
+        self.start.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn kill_child(&self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -443,37 +607,80 @@ impl Supervisor {
         for (key, value) in &self.config.env {
             command.env(key, value);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(win32_job::CREATE_NO_WINDOW);
-        }
         #[cfg(target_os = "linux")]
         {
             linux_job::configure(&mut command);
             linux_job::install_pdeathsig(&mut command);
         }
 
-        let child = command
-            .spawn()
-            .map_err(|error| SidecarError::Io(error.to_string()))?;
-
         #[cfg(windows)]
-        let guard = {
-            let job =
-                win32_job::JobObject::new().map_err(|error| SidecarError::Io(error.to_string()))?;
-            job.assign(&child)
+        {
+            // CREATE_SUSPENDED: spawn running would let the child race ahead
+            // before the Job Object owns it.
+            let suspended = win32_job::spawn_suspended(&mut command)
                 .map_err(|error| SidecarError::Io(error.to_string()))?;
-            LifecycleGuard { _job: job }
-        };
-        #[cfg(not(windows))]
-        let guard = LifecycleGuard;
+            let job = match win32_job::JobObject::new() {
+                Ok(job) => job,
+                // Dropping `suspended` kills and waits, so no orphan escapes.
+                Err(error) => return Err(SidecarError::Io(error.to_string())),
+            };
+            if let Err(error) = suspended.assign(&job) {
+                return Err(SidecarError::Io(error.to_string()));
+            }
+            let child = suspended
+                .resume()
+                .map_err(|error| SidecarError::Io(error.to_string()))?;
+            Ok((child, LifecycleGuard { _job: job }))
+        }
 
-        Ok((child, guard))
+        #[cfg(not(windows))]
+        {
+            let child = command
+                .spawn()
+                .map_err(|error| SidecarError::Io(error.to_string()))?;
+            Ok((child, LifecycleGuard))
+        }
     }
 
-    fn send(&self, event: ProviderEvent) -> bool {
-        let event = normalize_auth_event(event);
+    fn send(&mut self, auth: &mut AuthState, event: ProviderEvent) -> bool {
+        let event = match event {
+            ProviderEvent::AuthChanged {
+                platform: Platform::WhatsApp,
+                state,
+                detail,
+            } => {
+                let signal = match state {
+                    AuthState::WaitingForQr => Some(WhatsAppAuthSignal::QrWait),
+                    AuthState::Connected => match detail.as_deref() {
+                        Some("pair_success") => Some(WhatsAppAuthSignal::PairOk),
+                        Some("restored_session") => Some(WhatsAppAuthSignal::RestoredOk),
+                        // A bare Connected without a sidecar signal is not
+                        // allowed to issue a ConnectedToken (L4).
+                        _ => None,
+                    },
+                    AuthState::Error => Some(WhatsAppAuthSignal::WaError),
+                    AuthState::Disconnected => Some(WhatsAppAuthSignal::WaOffline),
+                    _ => None,
+                };
+                match signal {
+                    Some(signal) => {
+                        *auth = whatsapp_auth_transition(*auth, signal);
+                        ProviderEvent::AuthChanged {
+                            platform: Platform::WhatsApp,
+                            state: *auth,
+                            detail,
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "provider-sidecar: dropped WhatsApp Connected without pair/restored signal"
+                        );
+                        return true;
+                    }
+                }
+            }
+            other => other,
+        };
         if self.events.blocking_send(event).is_err() {
             return false;
         }
@@ -481,44 +688,29 @@ impl Supervisor {
         true
     }
 
-    fn emit_crash(&self) {
-        // The direct auth transition mirrors `wa_sidecar_crash`; the
-        // SidecarCrashed event is the L5 fault signal the core reducer handles.
+    fn emit_auth_signal(
+        &mut self,
+        auth: &mut AuthState,
+        signal: WhatsAppAuthSignal,
+        detail: Option<String>,
+    ) {
+        *auth = whatsapp_auth_transition(*auth, signal);
         let _ = self.events.blocking_send(ProviderEvent::AuthChanged {
             platform: self.config.platform,
-            state: whatsapp_auth_on_crash(),
-            detail: None,
+            state: *auth,
+            detail,
         });
+        (self.wake)();
+    }
+
+    fn emit_crash(&mut self, auth: &mut AuthState) {
+        // The auth transition mirrors `wa_crash_disconnects`; SidecarCrashed is
+        // the L5 fault signal the core reducer handles.
+        self.emit_auth_signal(auth, WhatsAppAuthSignal::WaOffline, None);
         let _ = self.events.blocking_send(ProviderEvent::SidecarCrashed {
             platform: self.config.platform,
         });
         (self.wake)();
-    }
-}
-
-/// Mirrors the QR auth laws in `spec/LAWS.bend`: the only WhatsApp auth states
-/// the supervisor can pass upward on the QR path are the ones the laws define.
-fn normalize_auth_event(event: ProviderEvent) -> ProviderEvent {
-    match event {
-        ProviderEvent::AuthChanged {
-            platform: Platform::WhatsApp,
-            state: AuthState::WaitingForQr,
-            detail,
-        } => ProviderEvent::AuthChanged {
-            platform: Platform::WhatsApp,
-            state: whatsapp_auth_on_start(),
-            detail,
-        },
-        ProviderEvent::AuthChanged {
-            platform: Platform::WhatsApp,
-            state: AuthState::Connected,
-            detail,
-        } => ProviderEvent::AuthChanged {
-            platform: Platform::WhatsApp,
-            state: whatsapp_auth_on_pair_success(),
-            detail,
-        },
-        other => other,
     }
 }
 

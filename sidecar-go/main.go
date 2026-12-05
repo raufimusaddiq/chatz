@@ -12,9 +12,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +38,13 @@ import (
 const maxLineBytes = 1 * 1024 * 1024
 
 const platformWhatsApp = "whats_app"
+
+// AuthState::Connected is gated on one of these detail markers, so a bare
+// socket reconnect cannot grant a ConnectedToken before pairing or restore.
+const (
+	pairSignal     = "pair_success"
+	restoredSignal = "restored_session"
+)
 
 // ---------------------------------------------------------------------------
 // Wire types. These match the serde shapes in crates/chat-core/src/event.rs.
@@ -207,7 +216,7 @@ func (s *sidecarServer) start(cmd sidecarCommand) {
 		}
 		emitAuth("waiting_for_qr", nil)
 	} else {
-		emitAuth("connected", nil)
+		emitAuth("connected", stringPtr(restoredSignal))
 	}
 
 	s.client = client
@@ -229,7 +238,7 @@ func (s *sidecarServer) handleQRChannel(ch <-chan whatsmeow.QRChannelItem) {
 			code := item.Code
 			emitAuth("waiting_for_qr", &code)
 		case whatsmeow.QRChannelSuccess.Event:
-			emitAuth("connected", nil)
+			emitAuth("connected", stringPtr(pairSignal))
 		case whatsmeow.QRChannelTimeout.Event:
 			emitAuth("disconnected", stringPtr("QR code timed out"))
 		case whatsmeow.QRChannelEventError:
@@ -253,10 +262,10 @@ func (s *sidecarServer) handleEvent(raw any) {
 		paired := s.client != nil && s.client.Store.ID != nil
 		s.mu.Unlock()
 		if paired {
-			emitAuth("connected", nil)
+			emitAuth("connected", stringPtr(restoredSignal))
 		}
 	case *events.PairSuccess:
-		emitAuth("connected", nil)
+		emitAuth("connected", stringPtr(pairSignal))
 	case *events.Disconnected:
 		emitAuth("disconnected", stringPtr("socket disconnected"))
 	case *events.LoggedOut:
@@ -440,6 +449,65 @@ func oversizedTestLine() {
 	emit(providerEvent{Type: line})
 }
 
+// readCommandLine reads one newline-terminated line without buffering more than
+// maxLineBytes. An oversized line is consumed through its newline and reported
+// (oversized=true) so the caller can resync at the next command instead of
+// letting bufio.Scanner's hard ErrTooLong kill the sidecar.
+func readCommandLine(reader *bufio.Reader) ([]byte, bool, error) {
+	line := make([]byte, 0, 256)
+	oversized := false
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 && !oversized {
+			if len(line)+len(chunk) > maxLineBytes {
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		switch {
+		case err == nil:
+			return line, oversized, nil
+		case err == bufio.ErrBufferFull:
+			continue
+		case err == io.EOF:
+			return line, oversized, io.EOF
+		default:
+			return nil, oversized, err
+		}
+	}
+}
+
+func handleCommandLine(server *sidecarServer, line []byte) bool {
+	if len(line) == 0 {
+		return true
+	}
+	var cmd sidecarCommand
+	if err := json.Unmarshal(line, &cmd); err != nil {
+		logger.Warnf("bad command line: %v", err)
+		return true
+	}
+	switch cmd.Cmd {
+	case "start":
+		server.start(cmd)
+	case "send_text":
+		server.sendText(cmd)
+	case "mark_read":
+		server.markRead(cmd)
+	case "fetch_history":
+		// whatsmeow does not expose a server-side history fetch primitive;
+		// history arrives through events.HistorySync after pairing.
+		logger.Infof("fetch_history: served from embedded history sync events")
+	case "stop":
+		server.shutdown()
+		return false
+	default:
+		logger.Warnf("unknown command %q", cmd.Cmd)
+	}
+	return true
+}
+
 // ---------------------------------------------------------------------------
 // main: NDJSON command loop
 // ---------------------------------------------------------------------------
@@ -450,38 +518,24 @@ func main() {
 	}
 
 	server := &sidecarServer{}
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(os.Stdin, 64*1024)
+	for {
+		line, oversized, err := readCommandLine(reader)
+		if oversized {
+			logger.Warnf("dropping oversized stdin command line (> %d bytes)", maxLineBytes)
+		} else if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if !handleCommandLine(server, line) {
+				return
+			}
 		}
-		var cmd sidecarCommand
-		if err := json.Unmarshal(line, &cmd); err != nil {
-			logger.Warnf("bad command line: %v", err)
-			continue
+		if err == io.EOF {
+			break
 		}
-		switch cmd.Cmd {
-		case "start":
-			server.start(cmd)
-		case "send_text":
-			server.sendText(cmd)
-		case "mark_read":
-			server.markRead(cmd)
-		case "fetch_history":
-			// whatsmeow does not expose a server-side history fetch primitive;
-			// history arrives through events.HistorySync after pairing.
-			logger.Infof("fetch_history: served from embedded history sync events")
-		case "stop":
-			server.shutdown()
-			return
-		default:
-			logger.Warnf("unknown command %q", cmd.Cmd)
+		if err != nil {
+			logger.Errorf("stdin: %v", err)
+			break
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		logger.Errorf("stdin: %v", err)
 	}
 	// stdin EOF: the parent died or closed the pipe. Exit on every OS.
 	server.shutdown()

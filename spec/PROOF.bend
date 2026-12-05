@@ -275,7 +275,9 @@ def Laws.isolation_other_untouched(s):
       {==}
 
 # ---------------------------------------------------------------------------
-# Phase 3: WhatsApp sidecar lifecycle
+
+# ---------------------------------------------------------------------------
+# Phase 3: WhatsApp sidecar lifecycle and auth gate
 # ---------------------------------------------------------------------------
 def Laws.backoff_starts_small():
   {==}
@@ -298,27 +300,70 @@ def Laws.backoff_4000_grows():
 def Laws.backoff_is_capped():
   {==}
 
-def Laws.whatsapp_start_waits_for_qr():
+def Laws.healthy_run_resets_backoff():
   {==}
 
-def Laws.whatsapp_qr_blocks_send():
+def Laws.short_run_keeps_backoff():
   {==}
 
-def Laws.whatsapp_pair_connects():
+def Laws.crash_from_running_enters_backoff():
   {==}
 
-def Laws.whatsapp_pair_may_send():
+def Laws.crash_after_stop_stays_stopped():
   {==}
 
-def Laws.whatsapp_crash_disconnects():
+def Laws.restart_returns_running():
   {==}
 
-def Laws.whatsapp_crash_blocks_send():
+def Laws.stop_from_running_is_terminal():
   {==}
 
-# ---------------------------------------------------------------------------
-# Bounded NDJSON reader
-# ---------------------------------------------------------------------------
+def Laws.stop_from_backoff_is_terminal():
+  {==}
+
+def Laws.stopped_cannot_spawn():
+  {==}
+
+def Laws.backoff_may_spawn():
+  {==}
+
+def Laws.attach_after_stop():
+  {==}
+
+def Laws.no_attach_while_running():
+  {==}
+
+def Laws.no_attach_while_backoff():
+  {==}
+
+def Laws.wa_pair_connects():
+  {==}
+
+def Laws.wa_restored_connects_from_disconnected():
+  {==}
+
+def Laws.wa_restored_connects_from_waiting():
+  {==}
+
+def Laws.wa_qr_waits_after_restart():
+  {==}
+
+def Laws.wa_qr_never_connects():
+  {==}
+
+def Laws.wa_error_blocks_send():
+  {==}
+
+def Laws.wa_crash_disconnects():
+  {==}
+
+def Laws.wa_crash_blocks_send():
+  {==}
+
+def Laws.wa_connected_not_from_qr():
+  {==}
+
+# Bounded NDJSON reader (kept from the original Phase 3 section).
 def Laws.ipc_line_at_limit_fits():
   {==}
 
