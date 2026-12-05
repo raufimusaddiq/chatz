@@ -278,7 +278,13 @@ fn spawn_telegram(
     let config = match TelegramConfig::load() {
         Ok(config) => config,
         Err(error) => {
-            let text = format!("telegram setup failed: {error}");
+            // A baked build serves end users: keep credential names out of the
+            // panel and leave the detailed error to the developer's console.
+            let text = if provider_telegram::has_baked_credentials() {
+                String::from("Telegram is not ready on this device. Try again later.")
+            } else {
+                format!("telegram setup failed: {error}")
+            };
             let _ = events.try_send(ProviderEvent::AuthChanged {
                 platform: Platform::Telegram,
                 state: AuthState::Error,
@@ -1042,9 +1048,14 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
             "Two-factor password",
             "This account has 2FA enabled. Enter the cloud password.",
         ),
+        // Baked builds target end users: never mention api_id/api_hash here.
+        AuthState::Error if provider_telegram::has_baked_credentials() => (
+            "Telegram sign-in error",
+            "Telegram could not sign in. Check your connection, then enter your phone number.",
+        ),
         AuthState::Error => (
             "Telegram sign-in error",
-            "Set TG_API_ID and TG_API_HASH (or %APPDATA%\\ChatMux\\telegram.json), then enter your phone number.",
+            "This build has no Telegram app credentials. The developer sets CHATZ_TG_API_ID and CHATZ_TG_API_HASH when building.",
         ),
         AuthState::Disconnected => (
             "Telegram disconnected",

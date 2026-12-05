@@ -19,6 +19,15 @@ Read BLUEPRINT.md first. It is the spec.
 - Never commit secrets or session files (API keys, tokens, `*.session`).
 - Don't edit BLUEPRINT.md outside an explicit ticket that allows it.
 
+## Done means
+
+A ticket is not done until its report includes one of these:
+
+- **Laws → Rust map:** each new or changed law in `spec/LAWS.bend`, its proof in `spec/PROOF.bend`, and the exact Rust function that mirrors it 1-to-1, or
+- **"No state rule changed"**, with a one-line reason (e.g. docs or tooling only).
+
+A rule counts as a state rule if it decides what state is allowed next or what a failure does: status, auth, unread, ordering, isolation, retries, file or session safety, config precedence, and so on. If one was added without a law, reviewers must send the ticket back.
+
 ## Git
 
 - `main` is protected. Every change lands through a PR, squash-merged.
