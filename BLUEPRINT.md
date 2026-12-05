@@ -1,13 +1,13 @@
-# Blueprint: Unified Native Windows Chat App (Rust + Rune + Bend 2)
+# Blueprint: Unified Native Desktop Chat App (Rust + Rune + Bend 2)
 
-A **100% native Windows** all-in-one chat application (**zero WebView/Electron**, **zero VPS/Matrix**) built with a **Rust-first** architecture, **Laws-Driven Development (LDD)** using [Bend 2](https://github.com/bendlang/bend), **strict Memory & Borrow-Checker Safety**, and **zero unit tests**—correctness is guaranteed through formal proofs (`bend check`) and compile-time / structural enforcement in Rust's type system.
+A **native desktop** all-in-one chat application (Windows first, also Linux and macOS) (**zero WebView/Electron**, **zero VPS/Matrix**) built with a **Rust-first** architecture, **Laws-Driven Development (LDD)** using [Bend 2](https://github.com/bendlang/bend), **strict Memory & Borrow-Checker Safety**, and **zero unit tests**—correctness is guaranteed through formal proofs (`bend check`) and compile-time / structural enforcement in Rust's type system.
 
 ## 1. Core Requirements Checklist
 
-* **100% Native Windows GPU UI:** Powered by `anomalyco/rune` (D3D12 / `wgpu`, Mica/Acrylic, `El::virtual_rows`, native IME `TextEdit`). No WebView or Electron.
-* **100% Local (No Matrix / VPS):** Direct connections from the Windows PC to each chat platform. No intermediary servers required.
+* **Native GPU UI (Windows first, also Linux and macOS):** Powered by `anomalyco/rune` (`wgpu`; D3D12 on Windows, Vulkan/Metal elsewhere), Windows 11 Mica/Acrylic (`El::system_material`, falling back to a plain fill on other OSes), `El::virtual_rows`, native IME `TextEdit`. No WebView or Electron.
+* **100% Local (No Matrix / VPS):** Direct connections from your PC to each chat platform. No intermediary servers required.
 * **Rust-First, Sidecar Only When Needed:** Use native Rust libraries for platforms with mature ecosystems (`grammers` for Telegram, optionally `slack-morphism` for Slack). Use a thin **Go sidecar** *only* for protocols without a mature Rust equivalent (`whatsmeow` for WhatsApp, optionally `messagix` for IG/FB DM).
-* **Single-App Experience:** The Go sidecar is spawned automatically and silently by the Rust binary (`CREATE_NO_WINDOW`), bound to a **Windows Job Object** (`KILL_ON_JOB_CLOSE`), and only started when its corresponding account is active (*lazy spawn*).
+* **Single-App Experience:** The Go sidecar is spawned automatically and silently by the Rust binary (no console window on Windows), tied to OS process-lifecycle guarantees per OS (section 8C), and only started when its corresponding account is active (*lazy spawn*).
 * **Laws-Driven Development (Bend 2):** All core state-machine laws are formally proven in `spec/LAWS.bend`.
 * **Memory & Borrow-Checker Safety:** `#![forbid(unsafe_code)]` across all core & UI crates, strict isolation of Win32 FFI inside an RAII wrapper, single-owner state with zero shared mutable state across threads, bounded memory for IPC/RAM, and zero-panic compiler lints.
 * **Zero Unit Tests:** No `#[test]`, `proptest`, or `cargo test`. Every law in `LAWS.bend` is enforced directly by code (*make illegal states unrepresentable* via typestate, private fields, and deterministic data structures).
@@ -18,7 +18,7 @@ A **100% native Windows** all-in-one chat application (**zero WebView/Electron**
 | :--- | :--- | :--- |
 | **Formal Verification (LDD)** | **Bend 2** (`bendlang/bend`) | Defines and mathematically proves core state-machine laws (`spec/LAWS.bend`) prior to Rust implementation. |
 | **Primary Language (Core & UI)** | **Rust** (Edition 2024) | Native performance, minimal RAM footprint, memory/borrow safety guarantees, and a strong type system to enforce L1–L6 at compile time. |
-| **Native GPU UI Framework** | **`anomalyco/rune`** (pinned `rev`) | Direct GPU rendering on Windows via `wgpu` (D3D12/DXBC), Windows 11 Mica/Acrylic (`El::system_material`), virtual scrolling (`El::virtual_rows`), `rune::memo`, `rune-edit` (`TextEdit` + native IME), `rune-kit`, Windfoil text rendering, and headless mode for visual verification. |
+| **Native GPU UI Framework** | **`anomalyco/rune`** (pinned `rev`) | Direct GPU rendering via `wgpu` (D3D12/DXBC on Windows, Vulkan/Metal on Linux/macOS), Windows 11 Mica/Acrylic (`El::system_material`, plain-fill fallback elsewhere), virtual scrolling (`El::virtual_rows`), `rune::memo`, `rune-edit` (`TextEdit` + native IME), `rune-kit`, Windfoil text rendering, and headless mode for visual verification. |
 | **Async Runtime & Core Crates** | **`tokio`**, **`serde`**, **`serde_json`**, **`thiserror`**, **`async-trait`** | Non-blocking networking/IPC on background threads separated from the UI via bounded channels, plus JSON serialization for the sidecar contract. |
 | **Local Storage & Search** | **SQLite** (`rusqlite` / `sqlx` + **FTS5**) | Single local source of truth for instant startup, `PRIMARY KEY` constraints (L2), memory paging (anti-OOM), and cross-platform global search. |
 | **Native Rust Provider (MVP)** | **`grammers`** (Pure Rust) | Pure Rust + Tokio MTProto implementation for Telegram without heavy C++ dependencies. |
@@ -27,8 +27,8 @@ A **100% native Windows** all-in-one chat application (**zero WebView/Electron**
 | **Go Sidecar Provider (MVP)** | **`whatsmeow`** (`go.mau.fi/whatsmeow`) | The most mature and actively maintained WhatsApp multi-device library (QR code login). |
 | **Go Sidecar Provider (Expansion)** | **`messagix`** (`mautrix/meta`) | Go module for Instagram DM & FB Messenger in Phase 4, sharing the same sidecar binary. |
 | **Rust ↔ Go IPC** | **NDJSON** over `stdin` / `stdout` | Ultra-thin newline-delimited JSON protocol with strict line-size limits (bounded buffer); avoids CGO/FFI `.dll` memory-corruption risks. |
-| **Windows OS Integration** | **`windows-sys` / `windows`** crate + Win32 API | Silent sidecar spawning (`CREATE_NO_WINDOW`), process lifecycle binding via **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) inside an isolated RAII module, native Windows notifications, and system tray. |
-| **Verification & Build Gate** | **`bend check`**, **`cargo clippy`**, **`go vet`**, **MSYS2 MinGW-w64** | Replaces unit tests with formal proof checking + strict static analysis (`-D warnings`, `-D clippy::unwrap_used`, `-D clippy::expect_used`, `-D clippy::panic`, `-D clippy::indexing_slicing`). |
+| **OS Integration** | **`windows-sys` / `windows`** crate + Win32 API on Windows; native APIs elsewhere | Silent sidecar spawning (`CREATE_NO_WINDOW`), process lifecycle binding via a **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) inside an isolated RAII module, with Linux/macOS equivalents (section 8C); native notifications and system tray. |
+| **Verification & Build Gate** | **`cargo xtask check`** (`bend`, **`cargo clippy`**, **`go vet`**, **MSYS2 MinGW-w64** on Windows) | Replaces unit tests with formal proof checking + strict static analysis (`-D warnings`, `-D clippy::unwrap_used`, `-D clippy::expect_used`, `-D clippy::panic`, `-D clippy::indexing_slicing`). One cross-platform Rust runner; Bend goes through WSL on Windows and runs natively elsewhere. |
 
 ## 3. Architecture Diagram
 
@@ -81,10 +81,12 @@ A **100% native Windows** all-in-one chat application (**zero WebView/Electron**
 ```text
 unified-chat/
 ├── Cargo.toml                  # Workspace root + strict [workspace.lints]
+├── .cargo/
+│   └── config.toml             # `cargo xtask check` alias
 ├── BLUEPRINT.md                # This document
 ├── spec/
 │   ├── LAWS.bend               # Domain type definitions + formal proofs L1–L6
-│   └── check.ps1               # Verification gate (bend check + clippy + go vet + build)
+│   └── PROOF.bend              # Proof harness (run by `cargo xtask check`)
 ├── crates/
 │   ├── chat-core/              # #![forbid(unsafe_code)]
 │   │   ├── Cargo.toml
@@ -101,7 +103,8 @@ unified-chat/
 │   │       ├── lib.rs
 │   │       ├── ipc.rs          # Bounded NDJSON reader/writer (anti-OOM)
 │   │       └── win32_job.rs    # Sole FFI module: RAII JobObject + Drop
-│   └── app-ui/                 # #![forbid(unsafe_code)] — Main anomalyco/rune binary
+│   ├── app-ui/                 # #![forbid(unsafe_code)] — Main anomalyco/rune binary
+│   └── xtask/                  # Cross-platform `cargo xtask check` gate
 └── sidecar-go/                 # Thin Go binary for whatsmeow (+ messagix later)
     ├── go.mod
     └── main.go
@@ -237,9 +240,9 @@ The Go sidecar is intentionally kept "dumb" (no local message cache) and communi
   * `{"cmd": "fetch_history", "req_id": "...", "room_id": "...", "before_id": null, "limit": 50}`
   * `{"cmd": "stop"}`
 
-### C. Windows Sidecar Lifecycle (Single-App Feel)
-1. **Silent Spawn:** Launch `wa-sidecar.exe` with `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) so no console window flashes.
-2. **Anti-Zombie Process:** Assign the sidecar process handle to a **Windows Job Object** (wrapped in RAII `JobObject`) with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. If the main app exits or crashes, Windows automatically terminates the sidecar.
+### C. Sidecar Lifecycle (Single-App Feel, Windows first)
+1. **Silent Spawn:** On Windows launch `wa-sidecar.exe` with `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) so no console window flashes. Linux and macOS spawn it without an attached terminal.
+2. **Anti-Zombie Process (per OS):** Windows assigns the sidecar to a **Windows Job Object** (RAII `JobObject`) with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Linux sets `PR_SET_PDEATHSIG` (or a dedicated process group that is killed on parent exit). macOS uses a parent-watch (kqueue `NOTE_EXIT` or a pipe-close watchdog), since it has no `PDEATHSIG` equivalent. If the main app exits or crashes, the OS terminates the sidecar.
 3. **Isolated Auto-Restart:** If the sidecar crashes unexpectedly, `provider-sidecar` emits `AuthChanged { Disconnected }` scoped strictly to that platform (L5) and restarts the sidecar with exponential backoff without disrupting the UI or Telegram.
 4. **Lazy Spawn & Distribution:** The sidecar is only spawned when the user activates its platform. For single-`.exe` distribution, the Go binary can be embedded via `include_bytes!` and extracted once to `%LOCALAPPDATA%`.
 
@@ -248,26 +251,32 @@ The Go sidecar is intentionally kept "dumb" (no local message cache) and communi
 Every feature addition or state change must pass these 4 steps:
 1. **Prove the Law (`spec/LAWS.bend`):** Add new types and theorems, then run `bend check spec/LAWS.bend`. Do not write Rust code until the proof passes.
 2. **Enforce in Rust's Type System & Borrow Checker (`crates/chat-core`):** Translate the law into by-code constraints (private fields, typestate, exhaustive `match`, `BTreeMap`, owned IDs, SQLite constraints) with zero `unsafe` and zero `unwrap`/`indexing`.
-3. **Run the Verification Gate (`spec/check.ps1`):**
-   ```powershell
-   bend check spec/LAWS.bend
-   cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
-   Push-Location sidecar-go; go vet ./...; Pop-Location
-   cargo build --workspace
+3. **Run the Verification Gate (`cargo xtask check`):**
+   ```bash
+   cargo xtask check
    ```
+   It runs, in order and failing on the first error: the Bend proof, `cargo clippy` with the zero-panic lints, `go vet ./...` in `sidecar-go`, `cargo build --workspace`, and every `crates/*/examples/*_smoke.rs`.
 4. **Integrate with UI (`anomalyco/rune`):** Render `&AppState` purely (`fn view(s: &State, cx: &mut Cx) -> El`) and use `anomalyco/rune`'s **headless** mode to verify UI layout and rendering.
 
-## 10. Windows Environment Prerequisites
+## 10. Environment Prerequisites
 
+**All platforms**
 * **Rust Toolchain:** Stable, edition 2024.
-* **MSYS2 / MinGW-w64:** Install `mingw-w64-ucrt-x86_64-binutils` and add `C:\msys64\ucrt64\bin` to `PATH` (required to build `anomalyco/rune` on Windows).
-* **Bend 2 CLI:** `bend` available in `PATH` for `bend check`.
-* **Go Toolchain (1.23+):** Required to build `sidecar-go/wa-sidecar.exe`.
+* **Bend 2 CLI:** `bend` on `PATH` or at `~/.bend/bin/bend`.
+* **Go Toolchain (1.23+):** Required for `go vet` and to build the sidecar.
 * **Pin `anomalyco/rune` Commit:** Pin the `rune` dependency in `Cargo.toml` to a specific `rev` commit to avoid daily breaking changes.
+
+**Windows only**
+* **WSL:** Bend does not run natively on Windows, so the gate runs it through WSL. Install Bend 2 under `~/.bend/bin/bend` inside WSL.
+* **MSYS2 / MinGW-w64:** Install `mingw-w64-ucrt-x86_64-binutils` and add `C:\msys64\ucrt64\bin` to `PATH` (required to build `anomalyco/rune` with the GNU toolchain). The gate prepends that directory when it exists.
+
+**Linux / macOS**
+* No WSL or MSYS2; Bend and the build run natively.
+* **Linux:** A C toolchain and the usual `wgpu` windowing libraries (X11/Wayland) to run the app.
 
 ## 11. Implementation Roadmap
 
-* **Phase 0 — Foundation, Formal Guardrails & Memory Safety:** Set up the Cargo workspace with strict `[workspace.lints]` (`unsafe_code = "forbid"`, zero-panic lints), complete `spec/LAWS.bend` (L1–L6), build `crates/chat-core` with typestate and `RoomId`/`MessageId` owned newtypes, and create `spec/check.ps1`.
+* **Phase 0 — Foundation, Formal Guardrails & Memory Safety:** Set up the Cargo workspace with strict `[workspace.lints]` (`unsafe_code = "forbid"`, zero-panic lints), complete `spec/LAWS.bend` (L1–L6), build `crates/chat-core` with typestate and `RoomId`/`MessageId` owned newtypes, and create the `crates/xtask` gate (`cargo xtask check`).
 * **Phase 1 — UI Skeleton (`anomalyco/rune`):** Verify Windows build (MinGW), build a 3-column layout (platform sidebar, room list with `El::virtual_rows`, chat area + `TextEdit` + Mica/Acrylic) backed by single-owner `AppState` and a mock provider.
 * **Phase 2 — First Native Provider (Telegram):** Implement `provider-telegram` (`#![forbid(unsafe_code)]`) using `grammers` (phone/OTP/2FA auth flow + real-time sync via bounded channel to SQLite).
 * **Phase 3 — First Go Sidecar (WhatsApp):** Implement `sidecar-go` (`whatsmeow` + NDJSON) and `provider-sidecar` (`CREATE_NO_WINDOW` + RAII `win32_job.rs` + bounded NDJSON reader + QR login rendering in Rune UI).

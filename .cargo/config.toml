@@ -1,0 +1,3 @@
+[alias]
+# `cargo xtask check` replaces the old PowerShell gate.
+xtask = "run -p xtask --"
