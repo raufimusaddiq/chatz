@@ -14,7 +14,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  # Include the calling workflow so a reusable call from release.yml cannot
+  # cancel the standalone `check` run whose `gate-linux` job is the required
+  # status check (in a reusable call github.workflow is the caller's name).
+  group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

@@ -24,12 +24,23 @@ it. You do not need Rust, Go, a separate sidecar, or any environment variables:
 the WhatsApp/Instagram sidecar is embedded in the app, and the developer's
 Telegram and Slack app keys are baked in at build time.
 
-- **Windows x64:** `ChatMux-<version>-x64.exe` (Inno Setup installer). SmartScreen
-  may warn because the build is unsigned for now: *More info* -> *Run anyway*.
+- **Windows x64:** `ChatMux-<version>-x64.exe` (Inno Setup installer) or the
+  portable `chatz-windows-x64.exe`. The app, the embedded sidecar and the
+  installer are Authenticode-signed. With the
+  `WINDOWS_CERT_*` repository secrets the signature uses the official
+  code-signing certificate; without them each build is signed by a fresh
+  self-signed certificate, so SmartScreen shows *Unknown publisher* unless you
+  import `chatz-signing-public.cer` from the release. Never ignore a signature
+  warning.
 - **Linux x64:** `chatz-linux-x64.tar.gz`. Extract it and run `./chatz/chatz`;
   `chatz.desktop` is included. The usual `wgpu` windowing libraries are needed.
 - **macOS:** `chatz-macos-arm64-<version>.dmg` or `chatz-macos-x64-<version>.dmg`.
   Unsigned for now: right-click *ChatMux.app* -> *Open* the first time.
+
+Every release also ships `SHA256SUMS.txt`; verify a download with
+`sha256sum -c SHA256SUMS.txt` (Windows: compare `Get-FileHash -Algorithm SHA256`).
+The self-signed public certificate is `chatz-signing-public.cer` (present only
+when the build used the ephemeral certificate).
 
 Builds without the repository secrets ship unbaked and say so in the app; only
 official releases carry the keys.
@@ -80,7 +91,7 @@ and its Telegram panel says the build has no app credentials. See
 
 `.github/workflows/release.yml` bakes these from GitHub Actions secrets (never
 echoed, never committed). A build with any of them missing still works and says
-so loudly in the log; only official releases carry all five:
+so loudly in the log; only official releases carry all of them:
 
 | Secret | Purpose |
 |---|---|
@@ -89,6 +100,11 @@ so loudly in the log; only official releases carry all five:
 | `CHATZ_SLACK_CLIENT_ID` | Slack OAuth app client id (T-17) |
 | `CHATZ_SLACK_CLIENT_SECRET` | Slack OAuth app client secret (T-17) |
 | `CHATZ_SLACK_APP_TOKEN` | Slack Socket Mode app-level token (T-17) |
+| `WINDOWS_CERT_PFX_BASE64` | Base64 of the real Windows code-signing `.pfx` |
+| `WINDOWS_CERT_PASSWORD` | Password for that `.pfx` |
+
+Without the two `WINDOWS_CERT_*` secrets the Windows build is still signed, but
+with a per-release ephemeral self-signed certificate (public `.cer` attached).
 
 ## Instagram DM / Messenger
 
