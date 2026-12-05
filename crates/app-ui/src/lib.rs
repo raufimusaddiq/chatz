@@ -82,7 +82,10 @@ pub struct Ui {
     /// User settings loaded from `settings.json` in the app data dir.
     settings: Settings,
     data_dir: PathBuf,
+    sidecar_dir: PathBuf,
     settings_path: PathBuf,
+    /// Platform whose "Remove data" button is waiting for a second press.
+    purge_confirm: Option<Platform>,
     composer: TextEdit,
     /// Code / cookie paste for the Meta panels.
     auth_input: TextEdit,
@@ -291,6 +294,16 @@ fn headless_settings_init() -> Ui {
     ui
 }
 
+/// The Welcome screen starts only on a fresh install with nothing connected.
+/// Mirrors `welcome_start` in `spec/LAWS.bend`.
+///
+/// LAW: welcome_start_fresh
+/// LAW: welcome_start_done
+/// LAW: welcome_start_connected
+fn welcome_start(welcome_done: bool, connected: bool) -> bool {
+    !welcome_done && !connected
+}
+
 fn headless_init() -> Ui {
     let (events_tx, events) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (commands, _command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
@@ -301,7 +314,9 @@ fn headless_init() -> Ui {
         screen: Screen::Main,
         settings: Settings::default(),
         data_dir: PathBuf::from(".chatmux"),
+        sidecar_dir: PathBuf::from(".chatmux-sidecar"),
         settings_path: PathBuf::from(".chatmux").join("settings.json"),
+        purge_confirm: None,
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
@@ -472,6 +487,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                     // A saved session may connect right after launch.
                     if s.screen == Screen::Welcome {
                         s.screen = Screen::Main;
+                    }
+                    if !s.settings.welcome_done {
+                        s.settings.welcome_done = true;
+                        save_settings(s);
                     }
                 }
                 _ => {
@@ -668,6 +687,7 @@ fn init() -> Ui {
     let slack = spawn_slack(event_tx.clone());
     let app = seed_state();
     let data_dir = app_data_dir();
+    let sidecar_dir = sidecar_data_dir();
     let settings_path = data_dir.join("settings.json");
     let settings = Settings::load(&settings_path);
     let (store, store_error) = match open_store(&data_dir) {
@@ -680,10 +700,16 @@ fn init() -> Ui {
 
     let mut ui = Ui {
         app,
-        screen: Screen::Welcome,
+        screen: if welcome_start(settings.welcome_done, false) {
+            Screen::Welcome
+        } else {
+            Screen::Main
+        },
         settings,
         data_dir,
+        sidecar_dir,
         settings_path,
+        purge_confirm: None,
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
@@ -1769,7 +1795,7 @@ fn welcome_view(_s: &Ui, t: Theme) -> El {
                                 .center()
                                 .radius(radius::MD)
                                 .hover(t.hover)
-                                .on_press(|s: &mut Ui| s.screen = Screen::Main)
+                                .on_press(skip_welcome)
                                 .child(
                                     text("Skip for now")
                                         .font(type_::LABEL)
@@ -1833,6 +1859,25 @@ fn settings_view(s: &Ui, t: Theme) -> El {
                 )
                 .child(
                     row()
+                        .key(format!("settings-remove-{}", platform.as_str()))
+                        .role("button")
+                        .label("Remove data")
+                        .h(30.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .hover(t.hover)
+                        .on_press(move |s: &mut Ui| s.purge_confirm = Some(platform))
+                        .child(
+                            text("Remove data")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
                         .key(format!("settings-action-{}", platform.as_str()))
                         .role("button")
                         .label(if connected { "Sign out" } else { "Sign in" })
@@ -1864,6 +1909,54 @@ fn settings_view(s: &Ui, t: Theme) -> El {
                         ),
                 ),
         );
+        if s.purge_confirm == Some(platform) {
+            accounts = accounts.child(
+                row()
+                    .key(format!("settings-confirm-{}", platform.as_str()))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(space::S2)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(tok::accent(2, true).alpha(0.15))
+                    .child(
+                        text(format!(
+                            "Delete every {} room and message on this device?",
+                            platform_label(platform)
+                        ))
+                        .font(type_::LABEL)
+                        .color(tok::accent(2, true))
+                        .wrap(),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        row()
+                            .key(format!("settings-confirm-delete-{}", platform.as_str()))
+                            .role("button")
+                            .label("Delete")
+                            .h(28.0)
+                            .px(10.0)
+                            .center()
+                            .radius(radius::MD)
+                            .fill(tok::accent(2, true))
+                            .on_press(move |s: &mut Ui| remove_platform_data(s, platform))
+                            .child(text("Delete").font(type_::LABEL).color(rune::Color::WHITE)),
+                    )
+                    .child(
+                        row()
+                            .key(format!("settings-confirm-cancel-{}", platform.as_str()))
+                            .role("button")
+                            .label("Cancel")
+                            .h(28.0)
+                            .px(10.0)
+                            .center()
+                            .radius(radius::MD)
+                            .fill(t.card)
+                            .on_press(|s: &mut Ui| s.purge_confirm = None)
+                            .child(text("Cancel").font(type_::LABEL).color(t.text_secondary)),
+                    ),
+            );
+        }
     }
     body = body.child(accounts);
 
@@ -1925,31 +2018,20 @@ fn settings_view(s: &Ui, t: Theme) -> El {
             .fill(t.card)
             .border(1.0, t.card_border)
             .child(text("Data location").font(type_::TITLE).color(t.text))
-            .child(
-                text(s.data_dir.display().to_string())
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(
-                row()
-                    .key("settings-open-folder")
-                    .role("button")
-                    .label("Open folder")
-                    .h(30.0)
-                    .px(12.0)
-                    .center()
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .hover(t.hover)
-                    .on_press(open_data_folder)
-                    .child(
-                        text("Open folder")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    ),
-            ),
+            .child(data_path_row(
+                "settings-open-app-folder",
+                "App data (settings, database, Telegram session)",
+                &s.data_dir,
+                t,
+                open_data_folder,
+            ))
+            .child(data_path_row(
+                "settings-open-sidecar-folder",
+                "Sidecar data (WhatsApp, Instagram, Messenger)",
+                &s.sidecar_dir,
+                t,
+                open_sidecar_folder,
+            )),
     );
 
     body = body.child(
@@ -2146,10 +2228,10 @@ fn sign_out_platform(s: &mut Ui, platform: Platform) {
         detail: None,
         flow_id: None,
     });
-    s.screen = if any_connected(&s.app) {
-        Screen::Main
-    } else {
+    s.screen = if welcome_start(s.settings.welcome_done, any_connected(&s.app)) {
         Screen::Welcome
+    } else {
+        Screen::Main
     };
 }
 
@@ -2157,6 +2239,25 @@ fn any_connected(app: &AppState) -> bool {
     ALL_PLATFORMS
         .iter()
         .any(|platform| app.auth_state(*platform) == AuthState::Connected)
+}
+
+/// Settings > Remove data: purge that platform's SQLite rows (transaction, FTS
+/// included), sign it out, then clear its rooms/messages/unread in the model.
+fn remove_platform_data(s: &mut Ui, platform: Platform) {
+    if let Some(store) = s.store.as_ref()
+        && let Err(error) = store.purge_platform(platform)
+    {
+        s.store_error = Some(format!("remove data failed: {error}"));
+        s.purge_confirm = None;
+        return;
+    }
+    sign_out_platform(s, platform);
+    s.app.reduce(AppAction::PlatformPurged { platform });
+    if s.selected.as_ref().is_some_and(|(p, _)| *p == platform) {
+        s.selected = None;
+    }
+    s.purge_confirm = None;
+    s.screen = Screen::Settings;
 }
 
 fn remove_file(path: &Path) {
@@ -2171,6 +2272,14 @@ fn save_settings(s: &mut Ui) {
     if let Err(error) = s.settings.save(&s.settings_path) {
         s.store_error = Some(format!("settings save failed: {error}"));
     }
+}
+
+fn skip_welcome(s: &mut Ui) {
+    if !s.settings.welcome_done {
+        s.settings.welcome_done = true;
+        save_settings(s);
+    }
+    s.screen = Screen::Main;
 }
 
 fn toggle_notifications(s: &mut Ui) {
@@ -2195,6 +2304,58 @@ fn open_data_folder(s: &mut Ui) {
         return;
     }
     let _ = open_path(&path);
+}
+
+fn open_sidecar_folder(s: &mut Ui) {
+    let path = s.sidecar_dir.clone();
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        s.store_error = Some(format!("cannot create {}: {error}", path.display()));
+        return;
+    }
+    let _ = open_path(&path);
+}
+
+fn data_path_row(
+    key: &'static str,
+    label: &'static str,
+    path: &Path,
+    t: Theme,
+    action: fn(&mut Ui),
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(space::S2)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(label).font(type_::LABEL).color(t.text))
+                .child(
+                    text(path.display().to_string())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("{key}-open"))
+                .role("button")
+                .label("Open")
+                .h(28.0)
+                .px(10.0)
+                .center()
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .on_press(action)
+                .child(text("Open").font(type_::LABEL).color(t.text_secondary)),
+        )
 }
 
 fn open_path(path: &Path) -> std::io::Result<()> {

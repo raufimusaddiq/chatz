@@ -17,6 +17,8 @@ pub struct Settings {
     pub previews: bool,
     /// Launch hidden in the tray.
     pub start_minimized: bool,
+    /// The user has passed the first-run Welcome screen (signed in or skipped).
+    pub welcome_done: bool,
 }
 
 impl Default for Settings {
@@ -25,18 +27,65 @@ impl Default for Settings {
             notifications: true,
             previews: true,
             start_minimized: false,
+            welcome_done: false,
         }
     }
 }
 
+/// What to do with the settings file before parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsLoad {
+    /// No file yet: defaults, no warning.
+    Defaults,
+    /// Parsed cleanly: use it.
+    Use,
+    /// Present but corrupt: move it aside, then default.
+    Quarantine,
+}
+
+/// Corrupt settings are quarantined, never silently overwritten. Mirrors
+/// `settings_load_action` in `spec/LAWS.bend`.
+///
+/// LAW: settings_corrupt_quarantined
+/// LAW: settings_missing_defaults
+/// LAW: settings_valid_used
+pub fn settings_load_action(read_ok: bool, parsed: bool) -> SettingsLoad {
+    match (read_ok, parsed) {
+        (true, true) => SettingsLoad::Use,
+        (true, false) => SettingsLoad::Quarantine,
+        (false, _) => SettingsLoad::Defaults,
+    }
+}
+
 impl Settings {
-    /// Loads `settings.json`; a missing or unreadable file is the defaults, so a
-    /// first run never needs a config file.
+    /// Loads `settings.json`; a missing file is the defaults, so a first run
+    /// never needs a config file. A corrupt file is moved to
+    /// `settings.json.bad` before the defaults are used, so a later save never
+    /// silently overwrites it.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        let raw = std::fs::read_to_string(path).ok();
+        let parsed = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        match settings_load_action(raw.is_some(), parsed.is_some()) {
+            SettingsLoad::Use => parsed.unwrap_or_default(),
+            SettingsLoad::Defaults => Self::default(),
+            SettingsLoad::Quarantine => {
+                let bad = path.with_extension("json.bad");
+                eprintln!(
+                    "chatmux: settings file {} is corrupt; moving it to {}",
+                    path.display(),
+                    bad.display()
+                );
+                if let Err(rename) = std::fs::rename(path, &bad) {
+                    eprintln!(
+                        "chatmux: cannot move corrupt settings to {}: {rename}",
+                        bad.display()
+                    );
+                }
+                Self::default()
+            }
+        }
     }
 
     /// Writes `settings.json` through a temp file and rename, so a crash never

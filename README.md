@@ -81,11 +81,11 @@ $env:CHATZ_TG_API_HASH = "<hash from https://my.telegram.org>"
 cargo build --release -p app-ui
 ```
 
-Resolution order is runtime env `TG_API_ID`/`TG_API_HASH`, then
-`%APPDATA%\ChatMux\telegram.json`, then the baked pair; the first two are
-developer overrides. A build without baked values still works for developers,
-and its Telegram panel says the build has no app credentials. See
-[provider-telegram](crates/provider-telegram/README.md).
+Resolution order in debug builds is runtime env `TG_API_ID`/`TG_API_HASH`, then
+`%APPDATA%\ChatMux\telegram.json`, then the baked pair; a release build ignores
+the first two and uses only the baked pair. A build without baked values still
+works for developers, and its Telegram panel says the build has no app
+credentials. See [provider-telegram](crates/provider-telegram/README.md).
 
 ### Release secrets
 
@@ -120,7 +120,9 @@ app-level token) is baked into release builds from
 `CHATZ_SLACK_APP_TOKEN`, exactly like the Telegram credentials. The one-time
 app creation, redirect URL, scopes and secrets are documented in
 [provider-slack](crates/provider-slack/README.md). Runtime env
-(`SLACK_CLIENT_ID`, …) and `slack.json` are developer overrides only.
+(`SLACK_CLIENT_ID`, …) and `slack.json` are debug-only developer overrides; a
+release ignores them. The stored OAuth token is the only runtime token in a
+release build.
 
 ## Instagram DM / Messenger
 
@@ -193,21 +195,33 @@ services, each with one sign-in action: Telegram (phone), WhatsApp (QR), Slack
 (browser OAuth), Instagram and Messenger (password/2FA with cookie fallback).
 The same actions live on the Settings screen, which also has:
 
-- per-platform accounts: signed-in state and **Sign out** (deletes that
-  platform's encrypted session or cookie file; cached messages are local);
+- per-platform accounts: signed-in state, **Sign out** (deletes that
+  platform's encrypted session or cookie file) and **Remove data** (asks once,
+  then deletes that platform's cached rooms and messages, clears its FTS rows in
+  one SQLite transaction, and signs it out; other platforms are untouched);
 - notifications on/off and message previews on/off (previews off shows the
   sender only);
 - **Start minimized to tray**;
-- the local data folder, read-only, with **Open folder**;
+- both local data folders, read-only, each with an **Open** button: app data
+  (`%APPDATA%\ChatMux`: settings, database, Telegram session) and sidecar data
+  (`%LOCALAPPDATA%\ChatMux`: WhatsApp, Instagram, Messenger);
 - the version and **laws proven: N**.
 
 Settings are a small `settings.json` written atomically under
-`%APPDATA%\ChatMux` (the OS data directory). It holds only booleans; account
-secrets stay in the providers' encrypted files. End users never set an
-environment variable or edit a config file. Build-time `CHATZ_*` values are
-baked into release binaries; runtime env vars and `telegram.json` / `slack.json`
-are developer overrides only. `cargo xtask check` renders the Welcome and
-Settings screens headlessly (`ui_smoke`) and writes PNGs under `target/screens`.
+`%APPDATA%\ChatMux`. It holds only booleans; account secrets stay in the
+providers' encrypted files. A corrupt file is moved to `settings.json.bad`
+before defaults are used. The first-run Welcome is shown once; **Skip for now**
+or the first successful sign-in records `welcome_done`, so later launches go
+straight to the app.
+
+End users never set an environment variable or edit a config file. Build-time
+`CHATZ_*` values are baked into release binaries. Runtime overrides
+(`TG_API_*`, `telegram.json`, `SLACK_CLIENT_*`, `slack.json`,
+`CHATMUX_SLACK_TOKEN` / `SLACK_*_TOKEN`) are compiled only in debug builds:
+a release build ignores all of them and uses only its baked identity and the
+signed-in OAuth token, so a stray env var cannot replace the user's account and
+sign-out sticks. `cargo xtask check` renders the Welcome and Settings screens
+headlessly (`ui_smoke`) and writes PNGs under `target/screens`.
 
 ## Check
 

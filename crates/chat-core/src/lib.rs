@@ -26,7 +26,9 @@ pub use notify::{
     is_live_message, notify_decision, should_notify, toast_preview,
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
-pub use settings::{Settings, notifications_allowed, toast_body};
+pub use settings::{
+    Settings, SettingsLoad, notifications_allowed, settings_load_action, toast_body,
+};
 pub use state::{
     AppState, FetchOutcome, PlatformSlot, RAM_ROOM_WINDOW, RoomState, WindowState,
     exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, live_enters_window,

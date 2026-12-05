@@ -44,13 +44,25 @@ fn settings_roundtrip() -> Result<(), String> {
         notifications: false,
         previews: false,
         start_minimized: true,
+        welcome_done: true,
     };
     saved.save(&path)?;
     let loaded = Settings::load(&path);
-    let _ = std::fs::remove_dir_all(&dir);
     if loaded != saved {
         return Err(format!("settings roundtrip: {loaded:?} != {saved:?}"));
     }
+
+    // A corrupt file is preserved as .bad, never silently overwritten.
+    std::fs::write(&path, b"not json").map_err(|error| error.to_string())?;
+    let recovered = Settings::load(&path);
+    if recovered != Settings::default() {
+        return Err(String::from("corrupt settings must fall back to defaults"));
+    }
+    let bad = path.with_extension("json.bad");
+    if !bad.exists() || path.exists() {
+        return Err(format!("corrupt settings not moved to {}", bad.display()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -144,7 +156,9 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             "settings-toggle-notifications",
             "settings-toggle-previews",
             "settings-toggle-start-minimized",
-            "settings-open-folder",
+            "settings-open-app-folder",
+            "settings-open-sidecar-folder",
+            "settings-remove-telegram",
             "settings-laws",
         ] {
             if runtime.find(key).is_none() {

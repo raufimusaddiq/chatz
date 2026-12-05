@@ -152,6 +152,12 @@ pub enum AppAction {
         /// For `Newer`: no newer SQLite row remains, so the window is AtLatest.
         at_latest: bool,
     },
+    /// Settings > Remove data: drops that platform's rooms, messages and unread
+    /// from the model and disconnects its slot. Other platforms are untouched
+    /// (L5). The caller also purges the matching SQLite rows.
+    PlatformPurged {
+        platform: Platform,
+    },
 }
 
 impl From<ProviderEvent> for AppAction {
