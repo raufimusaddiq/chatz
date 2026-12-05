@@ -179,6 +179,45 @@ fn run_platform<M: PlatformMark>(
         "no cookies must not connect",
     )?;
 
+    // Double submit: the provider and the sidecar must accept exactly one.
+    provider.login_start("totp", PASSWORD)?;
+    provider.login_start("totp", PASSWORD)?;
+    let mut submits = 0_u32;
+    check(
+        wait_for(&mut rx, &mut app, Duration::from_secs(20), |event| {
+            if matches!(
+                event,
+                ProviderEvent::AuthChanged {
+                    platform: actual,
+                    state: AuthState::Submitting,
+                    ..
+                } if *actual == platform
+            ) {
+                submits = submits.saturating_add(1);
+            }
+            matches!(
+                event,
+                ProviderEvent::AuthChanged {
+                    platform: actual,
+                    state: AuthState::WaitingForCode,
+                    ..
+                } if *actual == platform
+            )
+        })?,
+        "the first submitted login did not reach the challenge",
+    )?;
+    check(submits == 1, "a double submit reached the sidecar twice")?;
+    provider.login_code("123456")?;
+    check(
+        wait_for(
+            &mut rx,
+            &mut app,
+            Duration::from_secs(20),
+            is_state(platform, AuthState::Connected),
+        )?,
+        "the double-submit flow did not finish",
+    )?;
+
     // Approve-on-another-device: the sidecar polls; no code is entered.
     provider.login_start("approve", PASSWORD)?;
     check(
@@ -263,6 +302,35 @@ fn run_platform<M: PlatformMark>(
             is_state(platform, AuthState::Connected),
         )?,
         "a valid TOTP code did not connect",
+    )?;
+
+    // Supersede a polling approve flow with a cookie Start. The abandoned
+    // flow must not overwrite the pasted cookies or connect later.
+    provider.login_start("approve", PASSWORD)?;
+    check(
+        wait_for(
+            &mut rx,
+            &mut app,
+            Duration::from_secs(20),
+            is_code_detail(platform, "challenge:approve"),
+        )?,
+        "supersede setup did not start the approve poll",
+    )?;
+    provider.login_cookies(cookie_header(platform))?;
+    check(
+        wait_for(
+            &mut rx,
+            &mut app,
+            Duration::from_secs(20),
+            is_state(platform, AuthState::Connected),
+        )?,
+        "the cookie supersede did not connect",
+    )?;
+    std::thread::sleep(Duration::from_millis(700));
+    let stored = cookies::load_cookies(&cookie_file, platform)?.unwrap_or_default();
+    check(
+        stored.contains("VALID") && !stored.contains("FAKE-IG-SESSION"),
+        "a superseded login overwrote the pasted cookies",
     )?;
 
     // Unsupported checkpoint -> Error(unsupported), then cookie fallback.
@@ -360,6 +428,7 @@ fn messenger_crash_leaves_others(binary: &Path, base: &Path) -> Result<(), Box<d
             platform,
             state: AuthState::Connected,
             detail: None,
+            flow_id: None,
         });
     }
     // The start event asks for credentials; seed Connected after it so the
@@ -378,6 +447,7 @@ fn messenger_crash_leaves_others(binary: &Path, base: &Path) -> Result<(), Box<d
             platform,
             state: AuthState::Connected,
             detail: None,
+            flow_id: None,
         });
     }
     provider.kill();
@@ -403,6 +473,58 @@ fn messenger_crash_leaves_others(binary: &Path, base: &Path) -> Result<(), Box<d
     check(
         app.auth_state(Platform::Instagram) == AuthState::Connected,
         "a Messenger crash changed Instagram",
+    )?;
+    provider.stop();
+    Ok(())
+}
+
+fn timeout_flow<M: PlatformMark>(
+    platform: Platform,
+    binary: &Path,
+    base: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let dir = base.join(format!("{}-timeout", platform.as_str()));
+    fs::create_dir_all(&dir)?;
+    let (tx, mut rx) = mpsc::channel::<ProviderEvent>(256);
+    let mut config = SidecarConfig::new(binary.to_path_buf(), dir);
+    config.platform = platform;
+    config.env.push((
+        OsString::from("CHATMUX_TEST_NO_NETWORK"),
+        OsString::from("1"),
+    ));
+    config.env.push((
+        OsString::from("CHATMUX_TEST_FAKE_LOGIN"),
+        OsString::from("1"),
+    ));
+    config.env.push((
+        OsString::from("CHATMUX_TEST_LOGIN_TIMEOUT_MS"),
+        OsString::from("200"),
+    ));
+    let provider = spawn_for::<M>(config, tx, Arc::new(|| {}))?;
+    provider.start_from_store()?;
+    let mut app = AppState::default();
+    check(
+        wait_for(
+            &mut rx,
+            &mut app,
+            Duration::from_secs(10),
+            is_state(platform, AuthState::WaitingForUsername),
+        )?,
+        "timeout flow did not start",
+    )?;
+    provider.login_start("approve", PASSWORD)?;
+    check(
+        wait_for(
+            &mut rx,
+            &mut app,
+            Duration::from_secs(10),
+            is_error_detail(platform, "timeout"),
+        )?,
+        "approve poll did not time out",
+    )?;
+    check(
+        app.auth_state(platform) == AuthState::Error,
+        "a timed-out approve poll must fail, not connect",
     )?;
     provider.stop();
     Ok(())
@@ -449,6 +571,19 @@ fn cookie_parsing() -> Result<(), Box<dyn Error>> {
         cookies::parse_cookie_input(ms, "xs=A; c_user=1").is_err(),
         "Messenger must reject a missing datr",
     )?;
+    let huge = format!("sessionid={}", "a".repeat(70 * 1024));
+    check(
+        cookies::parse_cookie_input(ig, &huge).is_err(),
+        "a 70 KiB cookie paste must be rejected",
+    )?;
+    check(
+        !provider_sidecar::flow_event_allowed(Some("old"), Some("new")),
+        "a stale flow event must be dropped",
+    )?;
+    check(
+        provider_sidecar::flow_event_allowed(Some("same"), Some("same")),
+        "the current flow event must be accepted",
+    )?;
     Ok(())
 }
 
@@ -466,6 +601,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     run_platform::<provider_sidecar::InstagramMark>(Platform::Instagram, &binary, &temp)?;
     run_platform::<provider_sidecar::MessengerMark>(Platform::Messenger, &binary, &temp)?;
     messenger_crash_leaves_others(&binary, &temp)?;
+    timeout_flow::<provider_sidecar::InstagramMark>(Platform::Instagram, &binary, &temp)?;
+    timeout_flow::<provider_sidecar::MessengerMark>(Platform::Messenger, &binary, &temp)?;
     cookie_parsing()?;
     check(
         !provider_sidecar::meta_retry_allowed(10, 20),

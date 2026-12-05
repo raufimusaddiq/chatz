@@ -74,7 +74,9 @@ Each Meta panel offers two honest paths:
    becomes `Failed(bad_credentials)` and is **never retried automatically**. A
    429 becomes `Failed(rate_limited)` with a cooldown; wait and press Sign in
    again. A captcha, passkey or unsupported checkpoint becomes
-   `Failed(unsupported)` and the panel offers the cookie fallback.
+   `Failed(unsupported)` and the panel offers the cookie fallback. Each login
+   attempt has a 3-minute deadline; an approve-on-another-device poll that
+   times out becomes `Failed(timeout)`.
 2. **Guided cookie import (fallback).** Paste a whole `Cookie` header, a
    Netscape `cookies.txt`, a JSON export, or a `Copy as cURL` command. The four
    formats are parsed and normalized; required cookies are checked before
@@ -103,9 +105,11 @@ checkpoint but copies a full-account credential, so treat the paste as a secret.
 There is no real network in the gate: the Go sidecar has a deterministic fake
 login backend selected by `CHATMUX_TEST_FAKE_LOGIN=1`. `meta_login_smoke`
 proves password success, TOTP success and failure without retry, unsupported
-checkpoint -> cookie fallback, 429 cooldown, all four cookie formats,
-encrypted persistence, the password never appearing in files or logs, and
-Messenger crash isolation. `instagram_smoke` keeps proving the T-14 cookie path.
+checkpoint -> cookie fallback, 429 cooldown, all four cookie formats, the
+70 KiB import cap, a superseded login never overwriting cookies or connecting,
+an approve poll timing out, double-submit rejection, encrypted persistence, the
+password never appearing in files or logs, and Messenger crash isolation.
+`instagram_smoke` keeps proving the T-14 cookie path.
 
 > **ToS risk.** `messagix` is an unofficial Meta client. Using it with your own
 > account is not endorsed by Meta and can violate the Instagram/Messenger Terms

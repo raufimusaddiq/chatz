@@ -236,6 +236,7 @@ pub enum MetaFailure {
     RateLimited,
     Unsupported,
     Network,
+    Timeout,
 }
 
 /// Mirrors `MetaLoginState` in `spec/LAWS.bend`.
@@ -261,6 +262,7 @@ pub enum MetaLoginSignal {
     Rate,
     Unsupported,
     Offline,
+    Timeout,
 }
 
 /// Mirrors `meta_login_transition` in `spec/LAWS.bend`. A failed login only
@@ -279,6 +281,8 @@ pub enum MetaLoginSignal {
 /// LAW: meta_restart_from_idle_submits
 /// LAW: meta_ok_connects_from_idle
 /// LAW: meta_cookie_rejection_fails
+/// LAW: meta_timeout_fails
+/// LAW: meta_timeout_never_connects
 /// LAW: meta_failure_needs_attempt
 pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -> MetaLoginState {
     match current {
@@ -296,6 +300,7 @@ pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -
             MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
             MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
             MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            MetaLoginSignal::Timeout => MetaLoginState::Failed(MetaFailure::Timeout),
             _ => current,
         },
         MetaLoginState::Submitting => match signal {
@@ -308,6 +313,7 @@ pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -
             MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
             MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
             MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            MetaLoginSignal::Timeout => MetaLoginState::Failed(MetaFailure::Timeout),
         },
         MetaLoginState::Challenge(challenge) => match signal {
             MetaLoginSignal::Prompt => MetaLoginState::Challenge(challenge),
@@ -319,6 +325,7 @@ pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -
             MetaLoginSignal::Rate => MetaLoginState::Failed(MetaFailure::RateLimited),
             MetaLoginSignal::Unsupported => MetaLoginState::Failed(MetaFailure::Unsupported),
             MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            MetaLoginSignal::Timeout => MetaLoginState::Failed(MetaFailure::Timeout),
         },
         MetaLoginState::Failed(_) => match signal {
             MetaLoginSignal::Ask | MetaLoginSignal::Submit | MetaLoginSignal::Restart => {
@@ -326,6 +333,7 @@ pub fn meta_login_transition(current: MetaLoginState, signal: MetaLoginSignal) -
             }
             MetaLoginSignal::Ok => MetaLoginState::Connected,
             MetaLoginSignal::Offline => MetaLoginState::Failed(MetaFailure::Network),
+            MetaLoginSignal::Timeout => MetaLoginState::Failed(MetaFailure::Timeout),
             _ => current,
         },
     }
@@ -386,6 +394,8 @@ fn meta_failure_signal(detail: Option<&str>) -> MetaLoginSignal {
         MetaLoginSignal::Bad
     } else if name == "network" {
         MetaLoginSignal::Offline
+    } else if name == "timeout" {
+        MetaLoginSignal::Timeout
     } else {
         // Captcha, passkey, unsupported checkpoint, or an unknown rejection:
         // the UI must offer the guided cookie fallback, never retry silently.
@@ -410,6 +420,36 @@ fn meta_login_signal(state: AuthState, detail: Option<&str>) -> Option<MetaLogin
         AuthState::Disconnected => Some(MetaLoginSignal::Offline),
         AuthState::WaitingForQr | AuthState::WaitingForPhone => None,
     }
+}
+
+/// Whether an incoming login event belongs to the current flow. A stale
+/// SessionCookies/Connected from a superseded flow is dropped. Mirrors
+/// `flow_event_allowed`.
+///
+/// LAW: flow_event_current_accepted
+/// LAW: flow_event_stale_dropped
+/// LAW: flow_event_unscoped_accepted
+/// LAW: flow_event_no_current_drops
+pub fn flow_event_allowed(current: Option<&str>, event: Option<&str>) -> bool {
+    match (current, event) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(_), None) => true,
+        (Some(current), Some(event)) => current == event,
+    }
+}
+
+/// A new login_start is rejected while a login or challenge is in flight.
+/// Mirrors `meta_start_allowed`.
+///
+/// LAW: meta_start_blocked_submitting
+/// LAW: meta_start_blocked_challenge
+/// LAW: meta_start_allowed_idle
+pub fn meta_start_allowed(state: AuthState) -> bool {
+    !matches!(
+        state,
+        AuthState::Submitting | AuthState::WaitingForPassword | AuthState::WaitingForCode
+    )
 }
 
 /// Whether a rate-limited user may submit again. Mirrors `meta_retry_allowed`.
@@ -583,6 +623,8 @@ pub struct SidecarProvider<M: PlatformMark> {
     dropped: Arc<AtomicU64>,
     start: Arc<Mutex<Option<SidecarCommand>>>,
     phase: Arc<AtomicU8>,
+    current_flow: Arc<Mutex<Option<String>>>,
+    flow_active: Arc<AtomicBool>,
     data_dir: PathBuf,
     _mark: PhantomData<fn() -> M>,
 }
@@ -605,11 +647,13 @@ impl<M: PlatformMark> SidecarProvider<M> {
     /// Lazy activation: the caller invokes this only when the platform is
     /// selected. The command is remembered so a respawned child receives it.
     pub fn start(&self, data_dir: &Path) -> Result<(), SidecarError> {
+        self.clear_login_flow();
         self.remember_start(data_dir, None)
     }
 
     /// Meta only: start with the pasted cookie string already in hand.
     pub fn start_with_cookies(&self, cookies: &str) -> Result<(), SidecarError> {
+        self.clear_login_flow();
         self.remember_start(&self.data_dir, Some(CookieJar::new(cookies)))
     }
 
@@ -630,26 +674,62 @@ impl<M: PlatformMark> SidecarProvider<M> {
     }
 
     /// Start a native username/password login. The password is one-shot and
-    /// zeroized in [`chat_core::Secret`]; it is never persisted.
+    /// zeroized in [`chat_core::Secret`]; it is never persisted. A second
+    /// submit while a login/challenge is in flight is ignored.
+    ///
     pub fn login_start(&self, username: &str, password: &str) -> Result<(), SidecarError> {
-        self.send(SidecarCommand::LoginStart {
+        if self.flow_active.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let flow_id = format!(
+            "{}-{}",
+            M::PLATFORM.as_str(),
+            LOGIN_FLOW_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        if let Ok(mut guard) = self.current_flow.lock() {
+            *guard = Some(flow_id.clone());
+        }
+        self.flow_active.store(true, Ordering::Relaxed);
+        let result = self.send(SidecarCommand::LoginStart {
             platform: M::PLATFORM,
+            flow_id,
             username: username.to_owned(),
             password: chat_core::Secret::new(password),
-        })
+        });
+        if result.is_err() {
+            self.clear_login_flow();
+        }
+        result
     }
 
     /// Continue a 2FA challenge with a one-shot code.
     pub fn login_code(&self, code: &str) -> Result<(), SidecarError> {
+        let flow_id = self
+            .current_flow
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(flow_id) = flow_id else {
+            return Ok(());
+        };
         self.send(SidecarCommand::LoginCode {
             platform: M::PLATFORM,
+            flow_id,
             code: chat_core::Secret::new(code),
         })
+    }
+
+    fn clear_login_flow(&self) {
+        if let Ok(mut guard) = self.current_flow.lock() {
+            *guard = None;
+        }
+        self.flow_active.store(false, Ordering::Relaxed);
     }
 
     /// Meta only: replay the encrypted cookie file if one exists, else start
     /// empty and let the sidecar ask for credentials.
     pub fn start_from_store(&self) -> Result<(), SidecarError> {
+        self.clear_login_flow();
         let stored = cookies::load_cookies(&self.cookie_path(), M::PLATFORM)
             .map_err(|error| SidecarError::Cookie(error.to_string()))?;
         self.remember_start(&self.data_dir, stored.map(CookieJar::new))
@@ -731,6 +811,7 @@ impl<M: PlatformMark> SidecarProvider<M> {
 }
 
 static SEND_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOGIN_FLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// L4: sending is impossible without a `ConnectedToken` issued by chat-core.
 impl<M: PlatformMark> ChatProvider for SidecarProvider<M> {
@@ -817,6 +898,8 @@ pub fn spawn_for<M: PlatformMark>(
     let stopping = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicU64::new(0));
     let start = Arc::new(Mutex::new(None));
+    let current_flow = Arc::new(Mutex::new(None));
+    let flow_active = Arc::new(AtomicBool::new(false));
     // Backoff means "a supervisor exists and is starting"; it prevents a
     // duplicate attach before the first child is running.
     let phase = Arc::new(AtomicU8::new(phase_to_u8(SidecarPhase::Backoff)));
@@ -830,6 +913,8 @@ pub fn spawn_for<M: PlatformMark>(
         dropped: dropped.clone(),
         start: start.clone(),
         phase: phase.clone(),
+        current_flow: current_flow.clone(),
+        flow_active: flow_active.clone(),
         meta: MetaLoginState::Idle,
     };
     thread::Builder::new()
@@ -844,6 +929,8 @@ pub fn spawn_for<M: PlatformMark>(
         dropped,
         start,
         phase,
+        current_flow,
+        flow_active,
         data_dir,
         _mark: PhantomData,
     })
@@ -868,6 +955,8 @@ struct Supervisor {
     dropped: Arc<AtomicU64>,
     start: Arc<Mutex<Option<SidecarCommand>>>,
     phase: Arc<AtomicU8>,
+    current_flow: Arc<Mutex<Option<String>>>,
+    flow_active: Arc<AtomicBool>,
     /// Provider-driven Meta login state (Instagram/Messenger). Mirrors
     /// `meta_login_transition` in spec/LAWS.bend.
     meta: MetaLoginState,
@@ -1104,18 +1193,51 @@ impl Supervisor {
             );
             return true;
         }
+        // A superseded login flow must never persist cookies or connect.
+        let current = self
+            .current_flow
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let event_flow = match &event {
+            ProviderEvent::AuthChanged { flow_id, .. }
+            | ProviderEvent::SessionCookies { flow_id, .. } => flow_id.clone(),
+            _ => None,
+        };
+        let scoped = matches!(
+            event,
+            ProviderEvent::AuthChanged { .. } | ProviderEvent::SessionCookies { .. }
+        );
+        if scoped && !flow_event_allowed(current.as_deref(), event_flow.as_deref()) {
+            eprintln!(
+                "provider-sidecar: dropped stale {} login event from the {} supervisor",
+                source.as_str(),
+                self.config.platform.as_str()
+            );
+            return true;
+        }
         let event = match event {
             ProviderEvent::AuthChanged {
                 platform,
                 state,
                 detail,
+                flow_id,
             } => match self.next_auth(state, detail.as_deref()) {
                 Some(next) => {
                     *auth = next;
+                    if matches!(platform, Platform::Instagram | Platform::Messenger)
+                        && matches!(
+                            next,
+                            AuthState::Connected | AuthState::Error | AuthState::Disconnected
+                        )
+                    {
+                        self.clear_login_flow();
+                    }
                     ProviderEvent::AuthChanged {
                         platform,
                         state: *auth,
                         detail,
+                        flow_id,
                     }
                 }
                 None => {
@@ -1129,7 +1251,12 @@ impl Supervisor {
                 }
             },
             // Only the supervisor persists cookies; the UI never sees them.
-            ProviderEvent::SessionCookies { platform, cookies } => {
+            ProviderEvent::SessionCookies {
+                platform,
+                cookies,
+                flow_id,
+            } => {
+                let _ = flow_id;
                 if matches!(platform, Platform::Instagram | Platform::Messenger)
                     && let Err(error) =
                         cookies::save_cookies(&self.cookie_path(), platform, cookies.as_str())
@@ -1148,6 +1275,13 @@ impl Supervisor {
         }
         (self.wake)();
         true
+    }
+
+    fn clear_login_flow(&self) {
+        if let Ok(mut guard) = self.current_flow.lock() {
+            *guard = None;
+        }
+        self.flow_active.store(false, Ordering::Relaxed);
     }
 
     fn cookie_path(&self) -> PathBuf {
@@ -1188,6 +1322,7 @@ impl Supervisor {
         // The auth transition mirrors `wa_crash_disconnects` /
         // `ig_crash_disconnects`; SidecarCrashed is the L5 fault signal the core
         // reducer handles.
+        self.clear_login_flow();
         *auth = match self.config.platform {
             Platform::WhatsApp => whatsapp_auth_transition(*auth, WhatsAppAuthSignal::WaOffline),
             Platform::Instagram => {
@@ -1204,6 +1339,7 @@ impl Supervisor {
             platform: self.config.platform,
             state: *auth,
             detail: None,
+            flow_id: None,
         });
         let _ = self.events.blocking_send(ProviderEvent::SidecarCrashed {
             platform: self.config.platform,

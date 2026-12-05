@@ -129,7 +129,19 @@ fn required_present(platform: Platform, pairs: &BTreeMap<String, String>) -> boo
 
 /// Parse any supported import format, drop empty pairs, and validate the
 /// platform's required cookies. Returns the canonical `name=value; ...` form.
+/// Import limits: a browser cookie header is small. Rejecting early keeps a
+/// paste or a malicious export from allocating an unbounded map.
+pub const MAX_COOKIE_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_COOKIE_COUNT: usize = 200;
+pub const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+pub const MAX_COOKIE_NAME_BYTES: usize = 256;
+
 pub fn parse_cookie_input(platform: Platform, raw: &str) -> Result<String, CookieError> {
+    if raw.len() > MAX_COOKIE_INPUT_BYTES {
+        return Err(CookieError::Format(format!(
+            "cookie import is larger than {MAX_COOKIE_INPUT_BYTES} bytes"
+        )));
+    }
     let trimmed = raw.trim();
     let trimmed = match trimmed.get(..7) {
         Some(prefix) if prefix.eq_ignore_ascii_case("cookie:") => {
@@ -146,9 +158,14 @@ pub fn parse_cookie_input(platform: Platform, raw: &str) -> Result<String, Cooki
     } else if looks_like_curl(trimmed) {
         parse_curl(trimmed, &mut pairs)?;
     } else if trimmed.contains('\t') {
-        parse_cookies_txt(trimmed, &mut pairs);
+        parse_cookies_txt(trimmed, &mut pairs)?;
     } else {
-        parse_header(trimmed, &mut pairs);
+        parse_header(trimmed, &mut pairs)?;
+    }
+    if pairs.len() > MAX_COOKIE_COUNT {
+        return Err(CookieError::Format(format!(
+            "cookie import has more than {MAX_COOKIE_COUNT} cookies"
+        )));
     }
     if pairs.is_empty() {
         return Err(CookieError::Format(String::from(
@@ -182,27 +199,38 @@ fn looks_like_curl(raw: &str) -> bool {
     lower.starts_with("curl ") || lower.contains(" curl ") || lower.contains("--cookie")
 }
 
-fn push_pair(pairs: &mut BTreeMap<String, String>, name: &str, value: &str) {
+fn push_pair(
+    pairs: &mut BTreeMap<String, String>,
+    name: &str,
+    value: &str,
+) -> Result<(), CookieError> {
     let name = name
         .trim()
         .trim_matches('"')
         .trim_matches('\'')
         .to_ascii_lowercase();
     let value = value.trim().trim_matches('"').trim_matches('\'');
+    if name.len() > MAX_COOKIE_NAME_BYTES || value.len() > MAX_COOKIE_VALUE_BYTES {
+        return Err(CookieError::Format(String::from(
+            "a cookie name or value exceeds the import limit",
+        )));
+    }
     if !name.is_empty() && !value.is_empty() {
         pairs.insert(name, value.to_owned());
     }
+    Ok(())
 }
 
-fn parse_header(raw: &str, pairs: &mut BTreeMap<String, String>) {
+fn parse_header(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), CookieError> {
     for field in raw.split([';', '\n', '\r']) {
         if let Some((name, value)) = field.split_once('=') {
-            push_pair(pairs, name, value);
+            push_pair(pairs, name, value)?;
         }
     }
+    Ok(())
 }
 
-fn parse_cookies_txt(raw: &str, pairs: &mut BTreeMap<String, String>) {
+fn parse_cookies_txt(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), CookieError> {
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -212,9 +240,10 @@ fn parse_cookies_txt(raw: &str, pairs: &mut BTreeMap<String, String>) {
         let name = fields.nth(5);
         let value = fields.next();
         if let (Some(name), Some(value)) = (name, value) {
-            push_pair(pairs, name, value);
+            push_pair(pairs, name, value)?;
         }
     }
+    Ok(())
 }
 
 fn parse_json(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), CookieError> {
@@ -227,7 +256,7 @@ fn parse_json(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), Coo
             _ => {
                 for (name, value) in map {
                     if let Some(value) = value.as_str() {
-                        push_pair(pairs, name, value);
+                        push_pair(pairs, name, value)?;
                     }
                 }
                 return Ok(());
@@ -243,7 +272,7 @@ fn parse_json(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), Coo
         let name = item.get("name").and_then(serde_json::Value::as_str);
         let value = item.get("value").and_then(serde_json::Value::as_str);
         if let (Some(name), Some(value)) = (name, value) {
-            push_pair(pairs, name, value);
+            push_pair(pairs, name, value)?;
         }
     }
     Ok(())
@@ -256,7 +285,7 @@ fn parse_curl(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), Coo
     {
         let end = header.find(['"', '\'', '\n']).unwrap_or(header.len());
         if let Some(value) = header.get(..end) {
-            parse_header(value, pairs);
+            parse_header(value, pairs)?;
             return Ok(());
         }
     }
@@ -269,7 +298,7 @@ fn parse_curl(raw: &str, pairs: &mut BTreeMap<String, String>) -> Result<(), Coo
             let rest = rest.trim_start();
             let end = rest.find(['"', '\'', '\n']).unwrap_or(rest.len());
             if let Some(value) = rest.get(..end) {
-                parse_header(value, pairs);
+                parse_header(value, pairs)?;
                 return Ok(());
             }
         }

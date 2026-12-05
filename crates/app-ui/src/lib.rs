@@ -418,6 +418,7 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             platform,
             state,
             detail,
+            ..
         } = &event
             && matches!(platform, Platform::Instagram | Platform::Messenger)
         {
@@ -1098,6 +1099,7 @@ fn spawn_telegram(
                 platform: Platform::Telegram,
                 state: AuthState::Error,
                 detail: Some(text.clone()),
+                flow_id: None,
             });
             return (None, Some(text));
         }
@@ -1124,6 +1126,7 @@ fn spawn_telegram(
                     platform: Platform::Telegram,
                     state: AuthState::Error,
                     detail: Some(text),
+                    flow_id: None,
                 });
                 return;
             }
@@ -1137,6 +1140,7 @@ fn spawn_telegram(
                         platform: Platform::Telegram,
                         state: AuthState::Error,
                         detail: Some(text),
+                        flow_id: None,
                     })
                     .await;
                 report_wake();
@@ -1173,6 +1177,7 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
                     platform: Platform::Slack,
                     state: AuthState::Error,
                     detail: Some(text),
+                    flow_id: None,
                 });
                 report_wake();
                 return;
@@ -1187,6 +1192,7 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
                         platform: Platform::Slack,
                         state: AuthState::Error,
                         detail: Some(text),
+                        flow_id: None,
                     })
                     .await;
                 report_wake();
@@ -1399,6 +1405,7 @@ fn seed_events() -> Vec<ProviderEvent> {
             platform,
             state: auth_for(platform),
             detail: None,
+            flow_id: None,
         });
     }
     let mut index: i64 = 0;
@@ -1981,6 +1988,7 @@ fn report_sidecar_error(s: &Ui, platform: Platform, text: &str) {
         platform,
         state: AuthState::Error,
         detail: Some(text.to_owned()),
+        flow_id: None,
     });
 }
 
@@ -1989,6 +1997,7 @@ fn send_auth_error(s: &Ui, platform: Platform, text: &str) {
         platform,
         state: AuthState::Error,
         detail: Some(text.to_owned()),
+        flow_id: None,
     });
 }
 
@@ -2227,7 +2236,7 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(meta_submit_button(platform, "Submit code", t));
+            .child(meta_submit_button(platform, "Submit code", t, true));
     } else if cookie_view {
         panel = panel
             .child(
@@ -2257,7 +2266,7 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(meta_submit_button(platform, "Use cookies", t))
+            .child(meta_submit_button(platform, "Use cookies", t, state != AuthState::Submitting))
             .child(meta_toggle_button("Use password instead", t));
     } else if state != AuthState::Connected {
         panel = panel
@@ -2302,7 +2311,12 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(meta_submit_button(platform, "Sign in", t))
+            .child(meta_submit_button(
+                platform,
+                "Sign in",
+                t,
+                provider_sidecar::meta_start_allowed(state),
+            ))
             .child(meta_toggle_button("Use cookies instead", t));
     }
     col()
@@ -2326,18 +2340,27 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
         .child(col().w_full().grow(1.0).center().child(panel))
 }
 
-fn meta_submit_button(platform: Platform, label: &'static str, t: Theme) -> El {
-    row()
+fn meta_submit_button(platform: Platform, label: &'static str, t: Theme, enabled: bool) -> El {
+    let mut button = row()
         .key(format!("{}-auth-submit", platform.as_str()))
         .role("button")
         .label(label)
         .h(38.0)
         .center()
         .radius(radius::MD)
-        .fill(tok::accent(0, true))
-        .hover(t.hover)
-        .on_press(submit_auth)
-        .child(text(label).font(type_::LABEL).color(rune::Color::WHITE))
+        .fill(if enabled {
+            tok::accent(0, true)
+        } else {
+            t.control_off
+        });
+    if enabled {
+        button = button.hover(t.hover).on_press(submit_auth);
+    }
+    button.child(text(label).font(type_::LABEL).color(if enabled {
+        rune::Color::WHITE
+    } else {
+        t.text_secondary
+    }))
 }
 
 fn meta_toggle_button(label: &'static str, t: Theme) -> El {
@@ -2874,6 +2897,16 @@ fn submit_auth(s: &mut Ui) {
     }
     if matches!(s.active, Platform::Instagram | Platform::Messenger) {
         let platform = s.active;
+        let state = s.app.auth_state(platform);
+        // In-flight login/challenge states reject a new login_start. Code and
+        // cookie submits are separate actions and stay allowed.
+        if !matches!(
+            state,
+            AuthState::WaitingForCode | AuthState::WaitingForCookies
+        ) && !provider_sidecar::meta_start_allowed(state)
+        {
+            return;
+        }
         if let Some(until) = s.meta_cooldown.get(&platform).copied()
             && !provider_sidecar::meta_retry_allowed(now_ms(), until)
         {
@@ -2887,7 +2920,6 @@ fn submit_auth(s: &mut Ui) {
         if platform == Platform::Messenger && s.messenger.is_none() {
             ensure_messenger(s);
         }
-        let state = s.app.auth_state(platform);
         let unsupported = state == AuthState::Error
             && s.auth_detail
                 .as_deref()

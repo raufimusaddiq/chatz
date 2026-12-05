@@ -247,7 +247,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         platform: Platform::Telegram,
         state: AuthState::WaitingForPhone,
         detail: None,
-    });
+        flow_id: None,
+});
 
     // A code on the phone screen is a no-op (mismatch law).
     app.reduce(AppAction::AuthInput {
@@ -301,7 +302,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         platform: Platform::Telegram,
         state: AuthState::Connected,
         detail: None,
-    });
+        flow_id: None,
+});
     check(
         app.auth_state(Platform::Telegram) == AuthState::Connected,
         "provider confirmation must connect",
@@ -329,7 +331,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         platform: Platform::Telegram,
         state: AuthState::Error,
         detail: None,
-    });
+        flow_id: None,
+});
     retry.reduce(AppAction::AuthInput {
         platform: Platform::Telegram,
         input: AuthInput::Phone(String::from("+15551234567")),

@@ -55,6 +55,10 @@ pub enum ProviderEvent {
         /// message bodies or key material.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Login flow this event belongs to. The supervisor drops a
+        /// SessionCookies/Connected event from a superseded flow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_id: Option<String>,
     },
     RoomUpserted {
         room: Room,
@@ -86,6 +90,8 @@ pub enum ProviderEvent {
     SessionCookies {
         platform: Platform,
         cookies: CookieJar,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_id: Option<String>,
     },
     /// L5 fault signal. Scoped to one platform; the reducer touches only that
     /// platform's slot.
@@ -225,12 +231,14 @@ pub enum SidecarCommand {
     /// `SessionCookies` before `AuthChanged(Connected)`.
     LoginStart {
         platform: Platform,
+        flow_id: String,
         username: String,
         password: Secret,
     },
     /// Continue a 2FA challenge (TOTP/SMS/WhatsApp/email/backup code).
     LoginCode {
         platform: Platform,
+        flow_id: String,
         code: Secret,
     },
     SendText {

@@ -844,6 +844,33 @@ def Laws.meta_ok_connects_from_idle():
 def Laws.meta_cookie_rejection_fails():
   {==}
 
+def Laws.meta_timeout_fails():
+  {==}
+
+def Laws.meta_timeout_never_connects():
+  {==}
+
+def Laws.flow_event_current_accepted():
+  {==}
+
+def Laws.flow_event_stale_dropped():
+  {==}
+
+def Laws.flow_event_unscoped_accepted():
+  {==}
+
+def Laws.flow_event_no_current_drops():
+  {==}
+
+def Laws.meta_start_blocked_submitting():
+  {==}
+
+def Laws.meta_start_blocked_challenge():
+  {==}
+
+def Laws.meta_start_allowed_idle():
+  {==}
+
 def Laws.meta_failure_needs_attempt(signal):
   match signal:
     case Laws.MetaPrompt{}:
@@ -855,6 +882,8 @@ def Laws.meta_failure_needs_attempt(signal):
     case Laws.MetaRestart{}:
       {==}
     case Laws.MetaChallengeSignal{c}:
+      {==}
+    case Laws.MetaTimeoutSignal{}:
       {==}
     case Laws.MetaOk{}:
       {==}

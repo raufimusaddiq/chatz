@@ -73,6 +73,7 @@ type sidecarCommand struct {
 	Platform  string  `json:"platform,omitempty"`
 	DataDir   string  `json:"data_dir,omitempty"`
 	Cookies   string  `json:"cookies,omitempty"`
+	FlowID    string  `json:"flow_id,omitempty"`
 	Username  string  `json:"username,omitempty"`
 	Password  string  `json:"password,omitempty"`
 	Code      string  `json:"code,omitempty"`
@@ -98,6 +99,7 @@ type providerEvent struct {
 	IsTyping  *bool    `json:"is_typing,omitempty"`
 	Rows      uint32   `json:"rows,omitempty"`
 	Cookies   string   `json:"cookies,omitempty"`
+	FlowID    string   `json:"flow_id,omitempty"`
 }
 
 type room struct {
@@ -182,11 +184,16 @@ func emitAuth(state string, detail *string) {
 }
 
 func emitAuthFor(platform, state string, detail *string) {
+	emitAuthForFlow(platform, state, detail, "")
+}
+
+func emitAuthForFlow(platform, state string, detail *string, flowID string) {
 	emit(providerEvent{
 		Type:     "auth_changed",
 		Platform: platform,
 		State:    state,
 		Detail:   detail,
+		FlowID:   flowID,
 	})
 }
 
@@ -218,7 +225,9 @@ type sidecarServer struct {
 // once. Only the resulting cookies are emitted for encrypted persistence.
 type metaFlow struct {
 	mu           sync.Mutex
+	id           string
 	platform     string
+	ctx          context.Context
 	ig           *instameow.Client
 	messenger    *messagix.Client
 	challenge    string
@@ -350,12 +359,8 @@ func metaPlatformTypes(platform string) igtypes.Platform {
 
 func (s *sidecarServer) startMeta(platform string, cmd sidecarCommand) {
 	s.mu.Lock()
-	if s.meta != nil {
-		if s.meta.cancel != nil {
-			s.meta.cancel()
-		}
-		s.meta = nil
-	}
+	stopFlow(s.meta)
+	s.meta = nil
 	if s.igStarted {
 		// A live client owns the slot. A process that only emitted
 		// WaitingForUsername/Error has no client yet, so a later Start with
@@ -385,19 +390,19 @@ func (s *sidecarServer) startMeta(platform string, cmd sidecarCommand) {
 		emitAuthFor(platform, "waiting_for_username", stringPtr("enter your username and password"))
 		return
 	}
-	s.startMetaClient(platform, jar, "cookie_login")
+	s.startMetaClient(platform, jar, "cookie_login", "")
 }
 
 // startMetaClient starts the real messagix socket after a cookie or password
 // login. Test mode never dials Meta; with the fake-login env it still proves
 // the Connected transition.
-func (s *sidecarServer) startMetaClient(platform string, jar *igcookies.Cookies, detail string) {
+func (s *sidecarServer) startMetaClient(platform string, jar *igcookies.Cookies, detail, flowID string) {
 	if os.Getenv("CHATMUX_TEST_NO_NETWORK") == "1" {
 		if os.Getenv("CHATMUX_TEST_FAKE_LOGIN") == "1" {
-			emitAuthFor(platform, "connected", stringPtr(detail))
+			emitAuthForFlow(platform, "connected", stringPtr(detail), flowID)
 			return
 		}
-		emitAuthFor(platform, "error", stringPtr("Meta network is disabled in tests"))
+		emitAuthForFlow(platform, "error", stringPtr("Meta network is disabled in tests"), flowID)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -416,16 +421,16 @@ func (s *sidecarServer) startMetaClient(platform string, jar *igcookies.Cookies,
 	go func() {
 		if err := client.Connect(ctx); err != nil {
 			logger.Errorf("%s connect: %v", platform, err)
-			emitAuthFor(platform, "error", stringPtr("connect failed"))
+			emitAuthForFlow(platform, "error", stringPtr("connect failed"), flowID)
 			return
 		}
 		// L4: only a confirmed session may issue the ConnectedToken; a socket
 		// that came up without valid cookies stays Error.
 		if !client.IsAuthenticated() {
-			emitAuthFor(platform, "error", stringPtr("the session cookies were rejected"))
+			emitAuthForFlow(platform, "error", stringPtr("the session cookies were rejected"), flowID)
 			return
 		}
-		emitAuthFor(platform, "connected", stringPtr(detail))
+		emitAuthForFlow(platform, "connected", stringPtr(detail), flowID)
 		<-ctx.Done()
 	}()
 }
@@ -928,22 +933,60 @@ func main() {
 // Meta password/2FA flows
 // ---------------------------------------------------------------------------
 
+func loginTimeout() time.Duration {
+	if raw := os.Getenv("CHATMUX_TEST_LOGIN_TIMEOUT_MS"); raw != "" {
+		if millis, err := strconv.Atoi(raw); err == nil && millis > 0 {
+			return time.Duration(millis) * time.Millisecond
+		}
+	}
+	return 3 * time.Minute
+}
+
+// stopFlow marks a superseded flow dead and cancels its context. It never
+// emits anything: a cancelled flow must not persist cookies or connect.
+func stopFlow(flow *metaFlow) {
+	if flow == nil {
+		return
+	}
+	flow.mu.Lock()
+	flow.stopped = true
+	cancel := flow.cancel
+	flow.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *sidecarServer) flowIsCurrent(flow *metaFlow) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.meta == flow
+}
+
 func (s *sidecarServer) handleLoginStart(cmd sidecarCommand) {
 	platform := s.activePlatform()
 	if platform != cmd.Platform || (platform != platformInstagram && platform != platformMessenger) {
 		return
 	}
-	flow := &metaFlow{platform: platform}
-	ctx, cancel := context.WithCancel(context.Background())
-	flow.cancel = cancel
 	s.mu.Lock()
-	if s.meta != nil && s.meta.cancel != nil {
-		s.meta.cancel()
+	if s.meta != nil {
+		s.meta.mu.Lock()
+		active := !s.meta.stopped
+		s.meta.mu.Unlock()
+		if active {
+			// A second submit while the first is in flight is a no-op.
+			s.mu.Unlock()
+			return
+		}
 	}
+	old := s.meta
+	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout())
+	flow := &metaFlow{id: cmd.FlowID, platform: platform, ctx: ctx, cancel: cancel}
 	s.meta = flow
 	s.mu.Unlock()
+	stopFlow(old)
 
-	emitAuthFor(platform, "submitting", stringPtr("submitting"))
+	emitAuthForFlow(platform, "submitting", stringPtr("submitting"), flow.id)
 
 	if os.Getenv("CHATMUX_TEST_FAKE_LOGIN") == "1" {
 		s.fakeLoginStart(flow, cmd.Username, cmd.Password)
@@ -960,7 +1003,7 @@ func (s *sidecarServer) handleLoginCode(cmd sidecarCommand) {
 	s.mu.Lock()
 	flow := s.meta
 	s.mu.Unlock()
-	if flow == nil || flow.platform != cmd.Platform {
+	if flow == nil || flow.platform != cmd.Platform || flow.id != cmd.FlowID {
 		return
 	}
 	flow.mu.Lock()
@@ -1006,29 +1049,31 @@ func (s *sidecarServer) fakeLoginStart(flow *metaFlow, username, password string
 		flow.mu.Lock()
 		flow.challenge = "totp"
 		flow.mu.Unlock()
-		emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:totp"))
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:totp"), flow.id)
 	case "approve":
 		flow.mu.Lock()
 		flow.challenge = "approve"
 		flow.mu.Unlock()
-		emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:approve"))
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
 		go func() {
-			time.Sleep(400 * time.Millisecond)
-			flow.mu.Lock()
-			stopped := flow.stopped
-			flow.mu.Unlock()
-			if !stopped {
-				s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
+			select {
+			case <-flow.ctx.Done():
+				if errors.Is(flow.ctx.Err(), context.DeadlineExceeded) {
+					s.failMeta(flow, "timeout")
+				}
+				return
+			case <-time.After(400 * time.Millisecond):
 			}
+			s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
 		}()
 	case "bad":
-		emitAuthFor(flow.platform, "error", stringPtr("bad_credentials"))
+		s.failMeta(flow, "bad_credentials")
 	case "unsupported":
-		emitAuthFor(flow.platform, "error", stringPtr("unsupported"))
+		s.failMeta(flow, "unsupported")
 	case "rate":
-		emitAuthFor(flow.platform, "error", stringPtr("rate_limited:60"))
+		s.failMeta(flow, "rate_limited:60")
 	default:
-		emitAuthFor(flow.platform, "error", stringPtr("bad_credentials"))
+		s.failMeta(flow, "bad_credentials")
 	}
 	_ = password
 }
@@ -1041,21 +1086,20 @@ func (s *sidecarServer) fakeLoginCode(flow *metaFlow, code string) {
 		s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
 		return
 	}
-	emitAuthFor(flow.platform, "error", stringPtr("bad_credentials"))
+	s.failMeta(flow, "bad_credentials")
 }
 
 func (s *sidecarServer) finishMeta(flow *metaFlow, jar *igcookies.Cookies, detail string) {
 	if jar == nil {
-		emitAuthFor(flow.platform, "error", stringPtr("unsupported"))
+		s.failMeta(flow, "unsupported")
 		return
 	}
-	if flow.platform == platformMessenger {
-		// The password flow runs through MessengerLite, but the long-lived
-		// socket uses the regular Messenger endpoints and the same cookies.
-		jar.Platform = igtypes.Messenger
+	if !s.flowIsCurrent(flow) {
+		return
 	}
 	flow.mu.Lock()
-	if flow.stopped {
+	cancelled := flow.stopped || (flow.ctx != nil && flow.ctx.Err() != nil)
+	if cancelled {
 		flow.mu.Unlock()
 		return
 	}
@@ -1065,15 +1109,24 @@ func (s *sidecarServer) finishMeta(flow *metaFlow, jar *igcookies.Cookies, detai
 	if cancel != nil {
 		cancel()
 	}
+	if flow.platform == platformMessenger {
+		// The password flow runs through MessengerLite, but the long-lived
+		// socket uses the regular Messenger endpoints and the same cookies.
+		jar.Platform = igtypes.Messenger
+	}
 	emit(providerEvent{
 		Type:     "session_cookies",
 		Platform: flow.platform,
 		Cookies:  jar.String(),
+		FlowID:   flow.id,
 	})
-	s.startMetaClient(flow.platform, jar, detail)
+	s.startMetaClient(flow.platform, jar, detail, flow.id)
 }
 
 func (s *sidecarServer) failMeta(flow *metaFlow, detail string) {
+	if !s.flowIsCurrent(flow) {
+		return
+	}
 	flow.mu.Lock()
 	stopped := flow.stopped
 	flow.stopped = true
@@ -1085,14 +1138,17 @@ func (s *sidecarServer) failMeta(flow *metaFlow, detail string) {
 	if cancel != nil {
 		cancel()
 	}
-	emitAuthFor(flow.platform, "error", stringPtr(detail))
+	emitAuthForFlow(flow.platform, "error", stringPtr(detail), flow.id)
 }
 
 func classifyMetaError(err error) string {
 	if err == nil {
 		return "unsupported"
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
 		return "network"
 	}
 	text := strings.ToLower(err.Error())
@@ -1153,7 +1209,7 @@ func (s *sidecarServer) realInstagramStart(ctx context.Context, flow *metaFlow, 
 	flow.challenge = name
 	flow.authPlatform = challenge.AuthPlatform || challenge.ChallengeURL != ""
 	flow.mu.Unlock()
-	emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:"+name))
+	emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:"+name), flow.id)
 	if challenge.AuthPlatform || challenge.ChallengeURL != "" {
 		go s.pollInstagramAuthPlatform(ctx, flow)
 	}
@@ -1168,13 +1224,13 @@ func (s *sidecarServer) realInstagramCode(flow *metaFlow, code string) {
 		return
 	}
 	if authPlatform {
-		step, err := client.DoInstagramWebAuthPlatformSteps(context.Background(), map[string]string{
+		step, err := client.DoInstagramWebAuthPlatformSteps(flow.ctx, map[string]string{
 			"verification_code": code,
 		})
 		s.handleInstagramAuthPlatformStep(flow, step, err)
 		return
 	}
-	if err := client.CompleteInstagramWebSessionTwoFactor(context.Background(), code); err != nil {
+	if err := client.CompleteInstagramWebSessionTwoFactor(flow.ctx, code); err != nil {
 		s.failMeta(flow, classifyMetaError(err))
 		return
 	}
@@ -1185,6 +1241,9 @@ func (s *sidecarServer) pollInstagramAuthPlatform(ctx context.Context, flow *met
 	for {
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			}
 			return
 		case <-time.After(2 * time.Second):
 		}
@@ -1228,7 +1287,7 @@ func (s *sidecarServer) handleInstagramAuthPlatformStep(flow *metaFlow, step *br
 		}
 		return true
 	case bridgev2.LoginStepTypeDisplayAndWait:
-		emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:approve"))
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
 		return false
 	case bridgev2.LoginStepTypeCookies:
 		s.failMeta(flow, "unsupported")
@@ -1254,7 +1313,7 @@ func (s *sidecarServer) handleInstagramAuthPlatformStep(flow *metaFlow, step *br
 			}
 		}
 		if needsCode {
-			emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:totp"))
+			emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:totp"), flow.id)
 			return false
 		}
 		if len(input) == 0 {
@@ -1267,7 +1326,7 @@ func (s *sidecarServer) handleInstagramAuthPlatformStep(flow *metaFlow, step *br
 		if client == nil {
 			return true
 		}
-		next, nextErr := client.DoInstagramWebAuthPlatformSteps(context.Background(), input)
+		next, nextErr := client.DoInstagramWebAuthPlatformSteps(flow.ctx, input)
 		return s.handleInstagramAuthPlatformStep(flow, next, nextErr)
 	default:
 		s.failMeta(flow, "unsupported")
@@ -1308,7 +1367,7 @@ func (s *sidecarServer) realMessengerCode(flow *metaFlow, code string) {
 	default:
 		input["totp_code"] = code
 	}
-	step, newCookies, err := client.MessengerLite.DoLoginSteps(context.Background(), input)
+	step, newCookies, err := client.MessengerLite.DoLoginSteps(flow.ctx, input)
 	s.handleMessengerStep(flow, step, newCookies, err)
 }
 
@@ -1337,7 +1396,7 @@ func (s *sidecarServer) handleMessengerStep(flow *metaFlow, step *bridgev2.Login
 		}
 		s.failMeta(flow, "unsupported")
 	case bridgev2.LoginStepTypeDisplayAndWait:
-		emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:approve"))
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
 		go s.pollMessenger(flow)
 	case bridgev2.LoginStepTypeCookies:
 		s.failMeta(flow, "unsupported")
@@ -1376,7 +1435,7 @@ func (s *sidecarServer) handleMessengerStep(flow *metaFlow, step *bridgev2.Login
 			flow.mu.Lock()
 			flow.challenge = needsCode
 			flow.mu.Unlock()
-			emitAuthFor(flow.platform, "waiting_for_code", stringPtr("challenge:"+needsCode))
+			emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:"+needsCode), flow.id)
 			return
 		}
 		if len(input) == 0 {
@@ -1389,7 +1448,7 @@ func (s *sidecarServer) handleMessengerStep(flow *metaFlow, step *bridgev2.Login
 		if client == nil {
 			return
 		}
-		next, cookies, nextErr := client.MessengerLite.DoLoginSteps(context.Background(), input)
+		next, cookies, nextErr := client.MessengerLite.DoLoginSteps(flow.ctx, input)
 		s.handleMessengerStep(flow, next, cookies, nextErr)
 	default:
 		s.failMeta(flow, "unsupported")
@@ -1397,7 +1456,17 @@ func (s *sidecarServer) handleMessengerStep(flow *metaFlow, step *bridgev2.Login
 }
 
 func (s *sidecarServer) pollMessenger(flow *metaFlow) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 	for {
+		select {
+		case <-flow.ctx.Done():
+			if errors.Is(flow.ctx.Err(), context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			}
+			return
+		case <-ticker.C:
+		}
 		flow.mu.Lock()
 		client := flow.messenger
 		stopped := flow.stopped
@@ -1405,10 +1474,13 @@ func (s *sidecarServer) pollMessenger(flow *metaFlow) {
 		if client == nil || stopped {
 			return
 		}
-		time.Sleep(2 * time.Second)
-		step, cookies, err := client.MessengerLite.DoLoginSteps(context.Background(), nil)
+		step, cookies, err := client.MessengerLite.DoLoginSteps(flow.ctx, nil)
 		if err != nil {
-			s.failMeta(flow, classifyMetaError(err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			} else {
+				s.failMeta(flow, classifyMetaError(err))
+			}
 			return
 		}
 		if cookies != nil {

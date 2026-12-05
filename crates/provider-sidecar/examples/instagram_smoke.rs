@@ -105,7 +105,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             platform,
             state,
             detail: None,
-        });
+            flow_id: None,
+});
     }
 
     let provider = spawn_instagram(config, event_tx, Arc::new(|| {}))?;

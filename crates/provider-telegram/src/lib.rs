@@ -453,6 +453,7 @@ pub async fn run(
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::Connected,
                     detail: None,
+                    flow_id: None,
                 },
             )
             .await
@@ -469,6 +470,7 @@ pub async fn run(
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::WaitingForPhone,
                     detail: None,
+                    flow_id: None,
                 },
             )
             .await;
@@ -481,6 +483,7 @@ pub async fn run(
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::Error,
                     detail: Some(format!("authorization check failed: {error}")),
+                    flow_id: None,
                 },
             )
             .await;
@@ -841,6 +844,7 @@ async fn emit_auth_detail(
             platform: Platform::Telegram,
             state,
             detail,
+            flow_id: None,
         },
     )
     .await

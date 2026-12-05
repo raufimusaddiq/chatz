@@ -736,7 +736,8 @@ async fn emit_auth(
             platform: Platform::Slack,
             state: state.to_state(),
             detail,
-        },
+            flow_id: None,
+},
     )
     .await
 }

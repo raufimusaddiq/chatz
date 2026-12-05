@@ -534,6 +534,7 @@ impl AppState {
                 platform,
                 state,
                 detail: _,
+                flow_id: _,
             } => {
                 self.slot_mut(platform).auth = state;
                 false

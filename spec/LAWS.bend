@@ -1748,6 +1748,7 @@ type MetaFailure is Data:
   MetaRateLimited{}
   MetaUnsupported{}
   MetaNetwork{}
+  MetaTimeout{}
 
 type MetaLoginState is Data:
   MetaIdle{}
@@ -1767,6 +1768,7 @@ type MetaLoginSignal is Data:
   MetaRate{}
   MetaUnsupportedSignal{}
   MetaOffline{}
+  MetaTimeoutSignal{}
 
 def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> MetaLoginState:
   match curr:
@@ -1796,6 +1798,8 @@ def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> Meta
           MetaFailedState{MetaUnsupported{}}
         case MetaOffline{}:
           MetaFailedState{MetaNetwork{}}
+        case MetaTimeoutSignal{}:
+          MetaFailedState{MetaTimeout{}}
         case _:
           curr
     case MetaSubmitting{}:
@@ -1820,6 +1824,8 @@ def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> Meta
           MetaFailedState{MetaUnsupported{}}
         case MetaOffline{}:
           MetaFailedState{MetaNetwork{}}
+        case MetaTimeoutSignal{}:
+          MetaFailedState{MetaTimeout{}}
     case MetaChallengeState{c}:
       match signal:
         case MetaPrompt{}:
@@ -1842,6 +1848,8 @@ def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> Meta
           MetaFailedState{MetaUnsupported{}}
         case MetaOffline{}:
           MetaFailedState{MetaNetwork{}}
+        case MetaTimeoutSignal{}:
+          MetaFailedState{MetaTimeout{}}
     case MetaFailedState{f}:
       match signal:
         case MetaPrompt{}:
@@ -1856,6 +1864,8 @@ def meta_login_transition(curr: MetaLoginState, signal: MetaLoginSignal) -> Meta
           MetaConnectedState{}
         case MetaOffline{}:
           MetaFailedState{MetaNetwork{}}
+        case MetaTimeoutSignal{}:
+          MetaFailedState{MetaTimeout{}}
         case _:
           curr
 
@@ -1956,6 +1966,12 @@ law meta_ok_connects_from_idle:
 law meta_cookie_rejection_fails:
   {meta_login_transition(MetaIdle{}, MetaUnsupportedSignal{}) == MetaFailedState{MetaUnsupported{}} : MetaLoginState}
 
+law meta_timeout_fails:
+  {meta_login_transition(MetaSubmitting{}, MetaTimeoutSignal{}) == MetaFailedState{MetaTimeout{}} : MetaLoginState}
+
+law meta_timeout_never_connects:
+  {auth_is_connected(meta_ui_state(MetaFailedState{MetaTimeout{}})) == False{} : Bool}
+
 law meta_failure_needs_attempt:
   for signal: MetaLoginSignal
   {meta_is_failed(meta_login_transition(MetaFailedState{MetaBadCredentials{}}, signal)) ==
@@ -2035,6 +2051,79 @@ law messenger_crash_leaves_instagram:
 law messenger_crash_leaves_whatsapp:
   for s: ThreeSlots
   {three_first(crash_third(s)) == three_first(s) : AuthState}
+
+
+# ---------------------------------------------------------------------------
+# T-18 review: flow identity and in-flight submit gating
+# ---------------------------------------------------------------------------
+# Every login flow has an id. A SessionCookies or Connected event from a flow
+# that is not the supervisor's current flow is dropped, so a superseded poll
+# can never connect or overwrite the new attempt. Events without a flow id are
+# non-login lifecycle events and remain allowed.
+# Rust counterpart: provider_sidecar::flow_event_allowed, called from
+# Supervisor::send.
+
+type FlowId is Data:
+  NoFlow{}
+  Flow{id: Nat}
+
+def flow_ids_match(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def flow_event_allowed(current: FlowId, event: FlowId) -> Bool:
+  match current:
+    case NoFlow{}:
+      match event:
+        case NoFlow{}:
+          True{}
+        case Flow{_}:
+          False{}
+    case Flow{c}:
+      match event:
+        case NoFlow{}:
+          True{}
+        case Flow{e}:
+          flow_ids_match(Nat.cmp(e, c))
+
+law flow_event_current_accepted:
+  {flow_event_allowed(Flow{1n}, Flow{1n}) == True{} : Bool}
+
+law flow_event_stale_dropped:
+  {flow_event_allowed(Flow{1n}, Flow{2n}) == False{} : Bool}
+
+law flow_event_unscoped_accepted:
+  {flow_event_allowed(Flow{1n}, NoFlow{}) == True{} : Bool}
+
+law flow_event_no_current_drops:
+  {flow_event_allowed(NoFlow{}, Flow{1n}) == False{} : Bool}
+
+# A new login_start is rejected while a login or challenge is in flight.
+# Rust counterpart: provider_sidecar::meta_start_allowed, called from
+# app_ui::submit_auth and SidecarProvider::login_start.
+
+def meta_start_allowed(state: AuthState) -> Bool:
+  match state:
+    case Submitting{}:
+      False{}
+    case WaitingForPassword{}:
+      False{}
+    case WaitingForCode{}:
+      False{}
+    case _:
+      True{}
+
+law meta_start_blocked_submitting:
+  {meta_start_allowed(Submitting{}) == False{} : Bool}
+
+law meta_start_blocked_challenge:
+  {meta_start_allowed(WaitingForCode{}) == False{} : Bool}
+
+law meta_start_allowed_idle:
+  {meta_start_allowed(WaitingForUsername{}) == True{} : Bool}
 
 # ---------------------------------------------------------------------------
 # T-18: guided cookie import validation
