@@ -2,13 +2,18 @@
 //! `cargo run -p provider-slack --example slack_smoke`.
 //!
 //! Uses a fake transport, so it needs no Slack workspace, token or network. It
-//! proves the T-6 laws are the code path used by the provider, that `send_text`
-//! needs a chat-core `ConnectedToken` (L4), and that auth/rooms/send/history/
-//! Socket-Mode events all flow through the same `ProviderEvent` channel the UI
-//! already feeds into `notify_decision` and the live watermark.
+//! proves the T-6 laws are the code path used by the provider: fatal auth
+//! errors never retry, socket drops reconnect through the backoff laws, rate
+//! limits wait for the server delay without blocking incoming, and `send_text`
+//! needs a chat-core `ConnectedToken` (L4). All events use the same
+//! `ProviderEvent` channel the UI already feeds into `notify_decision` and the
+//! live watermark.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chat_core::{
@@ -16,9 +21,11 @@ use chat_core::{
     RoomId, UnifiedMessage,
 };
 use provider_slack::{
-    SlackBackoff, SlackCommand, SlackConfig, SlackMark, SlackProvider, SlackTransport,
-    resolve_token, run_with, slack_auth_transition, slack_backoff_after, slack_bump_backoff,
-    slack_history_limit, slack_initial_backoff, slack_retry_after,
+    SlackAuth, SlackBackoff, SlackCommand, SlackConfig, SlackError, SlackErrorClass,
+    SlackErrorKind, SlackMark, SlackProvider, SlackTransport, resolve_token, run_with,
+    slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_error_class,
+    slack_history_limit, slack_initial_backoff, slack_retry_after, slack_should_retry,
+    slack_socket_disconnect_state,
 };
 use tokio::sync::mpsc;
 
@@ -35,14 +42,60 @@ struct FakeTransport {
     rooms: Vec<Room>,
     history: Vec<UnifiedMessage>,
     incoming: mpsc::Receiver<UnifiedMessage>,
+    connect_calls: Arc<AtomicUsize>,
+    connect_fatal: bool,
+    next_errors: VecDeque<SlackError>,
+    send_rate_limit_once: bool,
+    send_attempts: usize,
+    send_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
+}
+
+impl FakeTransport {
+    fn new(
+        incoming: mpsc::Receiver<UnifiedMessage>,
+        connect_calls: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            rooms: vec![Room {
+                id: RoomId::new("C-FAKE"),
+                platform: Platform::Slack,
+                name: String::from("#fake"),
+            }],
+            history: Vec::new(),
+            incoming,
+            connect_calls,
+            connect_fatal: false,
+            next_errors: VecDeque::new(),
+            send_rate_limit_once: false,
+            send_attempts: 0,
+            send_times: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn history_message() -> UnifiedMessage {
+        UnifiedMessage::new(
+            Platform::Slack,
+            RoomId::new("C-FAKE"),
+            MessageId::new("1700000000.000100"),
+            1_700_000_000_000,
+            false,
+            MessageContent::Text(String::from("older history")),
+        )
+    }
 }
 
 impl SlackTransport for FakeTransport {
-    async fn connect(&mut self) -> Result<(), provider_slack::SlackError> {
+    async fn connect(&mut self) -> Result<(), SlackError> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        if self.connect_fatal {
+            return Err(SlackError::Fatal {
+                detail: String::from("invalid_auth"),
+            });
+        }
         Ok(())
     }
 
-    async fn rooms(&mut self) -> Result<Vec<Room>, provider_slack::SlackError> {
+    async fn rooms(&mut self) -> Result<Vec<Room>, SlackError> {
         Ok(self.rooms.clone())
     }
 
@@ -51,9 +104,7 @@ impl SlackTransport for FakeTransport {
         _room: &RoomId,
         _before: Option<&MessageId>,
         limit: u32,
-    ) -> Result<Vec<UnifiedMessage>, provider_slack::SlackError> {
-        // The production loop clamps before this point; echo the bound so the
-        // smoke can see the clamp was applied on the real command path.
+    ) -> Result<Vec<UnifiedMessage>, SlackError> {
         let capped = limit.min(100);
         Ok(self
             .history
@@ -67,7 +118,14 @@ impl SlackTransport for FakeTransport {
         &mut self,
         room: &RoomId,
         text: &str,
-    ) -> Result<UnifiedMessage, provider_slack::SlackError> {
+    ) -> Result<UnifiedMessage, SlackError> {
+        self.send_attempts = self.send_attempts.saturating_add(1);
+        if let Ok(mut times) = self.send_times.lock() {
+            times.push(tokio::time::Instant::now());
+        }
+        if self.send_rate_limit_once && self.send_attempts == 1 {
+            return Err(SlackError::RateLimited { retry_after: 2 });
+        }
         let mut message = UnifiedMessage::new(
             Platform::Slack,
             room.clone(),
@@ -80,9 +138,10 @@ impl SlackTransport for FakeTransport {
         Ok(message)
     }
 
-    async fn next_message(
-        &mut self,
-    ) -> Result<Option<UnifiedMessage>, provider_slack::SlackError> {
+    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
+        if let Some(error) = self.next_errors.pop_front() {
+            return Err(error);
+        }
         Ok(self.incoming.recv().await)
     }
 }
@@ -90,16 +149,20 @@ impl SlackTransport for FakeTransport {
 /// The pure law mirrors, checked directly against spec/LAWS.bend values.
 fn law_checks() -> Result<(), Box<dyn Error>> {
     check(
-        slack_auth_transition(true, true) == provider_slack::SlackAuth::Connected,
+        slack_auth_transition(true, true) == SlackAuth::Connected,
         "token + reachable transport must connect",
     )?;
     check(
-        slack_auth_transition(false, true) == provider_slack::SlackAuth::Disconnected,
+        slack_auth_transition(false, true) == SlackAuth::Disconnected,
         "no token must disconnect",
     )?;
     check(
-        slack_auth_transition(true, false) == provider_slack::SlackAuth::Error,
+        slack_auth_transition(true, false) == SlackAuth::Error,
         "token + transport failure must error",
+    )?;
+    check(
+        slack_socket_disconnect_state() == SlackAuth::Disconnected,
+        "a socket drop reports Disconnected",
     )?;
 
     check(
@@ -124,8 +187,30 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
     check(slack_retry_after(9_000) == 3_600, "Retry-After is capped")?;
 
     check(slack_history_limit(0) == 1, "history limit floor is 1")?;
-    check(slack_history_limit(50) == 50, "history limit keeps small pages")?;
+    check(
+        slack_history_limit(50) == 50,
+        "history limit keeps small pages",
+    )?;
     check(slack_history_limit(500) == 100, "history limit caps at 100")?;
+
+    check(
+        slack_error_class(SlackErrorKind::AuthFatal) == SlackErrorClass::Fatal,
+        "auth errors are fatal",
+    )?;
+    check(
+        slack_error_class(SlackErrorKind::Transport) == SlackErrorClass::Retryable,
+        "transport errors are retryable",
+    )?;
+    check(
+        slack_error_class(SlackErrorKind::RateLimit) == SlackErrorClass::RetryAfter,
+        "rate limits are retry-after",
+    )?;
+    check(
+        !slack_should_retry(SlackErrorClass::Fatal)
+            && slack_should_retry(SlackErrorClass::Retryable)
+            && slack_should_retry(SlackErrorClass::RetryAfter),
+        "retry policy matches the laws",
+    )?;
 
     let env = |key: &str| match key {
         "CHATMUX_SLACK_TOKEN" => Some(String::from("  ")),
@@ -156,7 +241,9 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
         detail: None,
     });
     check(
-        disconnected.connected::<SlackMark>(Platform::Slack).is_none(),
+        disconnected
+            .connected::<SlackMark>(Platform::Slack)
+            .is_none(),
         "disconnected Slack cannot obtain a token",
     )?;
 
@@ -171,7 +258,9 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
         .ok_or("connected Slack must yield a token")?;
     provider.send_text(&token, &room, "hello from the smoke")?;
     match command_rx.try_recv() {
-        Ok(SlackCommand::SendText { room: sent, text, .. }) => {
+        Ok(SlackCommand::SendText {
+            room: sent, text, ..
+        }) => {
             check(sent == room, "send_text keeps the room")?;
             check(text == "hello from the smoke", "send_text keeps the body")?;
         }
@@ -180,59 +269,119 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// End-to-end: the real run loop over the fake transport, all offline.
-async fn loop_checks() -> Result<(), Box<dyn Error>> {
+/// Shared setup for the async scenarios.
+fn fake(
+    incoming: mpsc::Receiver<UnifiedMessage>,
+    connect_calls: Arc<AtomicUsize>,
+) -> FakeTransport {
+    FakeTransport::new(incoming, connect_calls)
+}
+
+fn config() -> SlackConfig {
+    SlackConfig::new("xoxb-fake", None)
+}
+
+fn wake() -> provider_slack::Wake {
+    Arc::new(|| {})
+}
+
+async fn expect_auth(
+    events: &mut mpsc::Receiver<ProviderEvent>,
+    state: AuthState,
+    message: &str,
+) -> Result<(), Box<dyn Error>> {
+    let event = events
+        .recv()
+        .await
+        .ok_or("events channel closed before auth")?;
+    check(
+        matches!(
+            event,
+            ProviderEvent::AuthChanged {
+                platform: Platform::Slack,
+                state: found,
+                ..
+            } if found == state
+        ),
+        message,
+    )
+}
+
+async fn expect_room(events: &mut mpsc::Receiver<ProviderEvent>) -> Result<(), Box<dyn Error>> {
+    let event = events
+        .recv()
+        .await
+        .ok_or("events channel closed before rooms")?;
+    check(
+        matches!(event, ProviderEvent::RoomUpserted { .. }),
+        "run_with announces rooms",
+    )
+}
+
+/// (a) A socket error is surfaced, then the worker reconnects through the laws.
+async fn reconnect_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(256);
     let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
     let provider = SlackProvider::new(command_tx);
-    let room = Room {
-        id: RoomId::new("C-FAKE"),
-        platform: Platform::Slack,
-        name: String::from("#fake"),
-    };
-    let history_message = UnifiedMessage::new(
-        Platform::Slack,
-        RoomId::new("C-FAKE"),
-        MessageId::new("1700000000.000100"),
-        1_700_000_000_000,
-        false,
-        MessageContent::Text(String::from("older history")),
-    );
-    let transport = FakeTransport {
-        rooms: vec![room.clone()],
-        history: vec![history_message],
-        incoming,
-    };
-    let config = SlackConfig::new("xoxb-fake", None);
-    let wake: provider_slack::Wake = Arc::new(|| {});
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport = fake(incoming, connect_calls.clone());
+    transport.next_errors.push_back(SlackError::Retryable {
+        detail: String::from("socket closed"),
+    });
 
-    let run = run_with(config, transport, events_tx, command_rx, wake);
+    let run = run_with(config(), transport, events_tx, command_rx, wake());
     let drive = async move {
-        // Auth + room list come first from the run loop.
-        let first = events_rx
-            .recv()
-            .await
-            .ok_or("events channel closed before auth")?;
+        expect_auth(&mut events_rx, AuthState::Connected, "initial connect").await?;
+        expect_room(&mut events_rx).await?;
+        expect_auth(
+            &mut events_rx,
+            AuthState::Disconnected,
+            "a socket drop emits Disconnected",
+        )
+        .await?;
+        let dropped_at = tokio::time::Instant::now();
+        expect_auth(
+            &mut events_rx,
+            AuthState::Connected,
+            "the worker reconnects and emits Connected",
+        )
+        .await?;
         check(
-            matches!(
-                first,
-                ProviderEvent::AuthChanged {
-                    platform: Platform::Slack,
-                    state: AuthState::Connected,
-                    ..
-                }
-            ),
-            "run_with announces Slack Connected",
+            tokio::time::Instant::now() - dropped_at >= Duration::from_secs(1),
+            "the first reconnect waited slack_backoff_starts_small (1s)",
         )?;
-        let second = events_rx
-            .recv()
-            .await
-            .ok_or("events channel closed before rooms")?;
+        expect_room(&mut events_rx).await?;
         check(
-            matches!(second, ProviderEvent::RoomUpserted { .. }),
-            "run_with announces rooms",
+            connect_calls.load(Ordering::SeqCst) == 2,
+            "reconnect called connect exactly twice",
         )?;
+        drop(provider);
+        drop(incoming_tx);
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let (run_result, drive_result) = tokio::join!(run, drive);
+    drive_result?;
+    run_result?;
+    Ok(())
+}
+
+/// (b) A rate-limited send retries after the server delay, not inline.
+async fn rate_limit_checks() -> Result<(), Box<dyn Error>> {
+    let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
+    let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(256);
+    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let provider = SlackProvider::new(command_tx);
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport = fake(incoming, connect_calls);
+    transport.send_rate_limit_once = true;
+    let send_times = transport.send_times.clone();
+
+    let run = run_with(config(), transport, events_tx, command_rx, wake());
+    let drive = async move {
+        expect_auth(&mut events_rx, AuthState::Connected, "initial connect").await?;
+        expect_room(&mut events_rx).await?;
 
         let mut app = AppState::default();
         app.reduce(ProviderEvent::AuthChanged {
@@ -243,7 +392,95 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
         let token = app
             .connected::<SlackMark>(Platform::Slack)
             .ok_or("expected a connected token")?;
-        provider.send_text(&token, &room.id, "outgoing")?;
+        provider.send_text(&token, &RoomId::new("C-FAKE"), "outgoing")?;
+        let sent = events_rx
+            .recv()
+            .await
+            .ok_or("events channel closed before send retry")?;
+        check(
+            matches!(sent, ProviderEvent::MessageReceived { .. }),
+            "the rate-limited send eventually succeeds",
+        )?;
+        let times = send_times
+            .lock()
+            .map_err(|_| "send time lock poisoned")?
+            .clone();
+        check(times.len() == 2, "exactly two send attempts")?;
+        let first = times.first().ok_or("missing first send time")?;
+        let second = times.get(1).ok_or("missing second send time")?;
+        check(
+            *second - *first >= Duration::from_secs(2),
+            "the retry waited for the server Retry-After",
+        )?;
+
+        drop(provider);
+        drop(incoming_tx);
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let (run_result, drive_result) = tokio::join!(run, drive);
+    drive_result?;
+    run_result?;
+    Ok(())
+}
+
+/// (c) invalid_auth is fatal: Error emitted once, one connect, no retry loop.
+async fn fatal_checks() -> Result<(), Box<dyn Error>> {
+    let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
+    let (_command_tx, command_rx) = mpsc::channel::<SlackCommand>(256);
+    let (_incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport = fake(incoming, connect_calls.clone());
+    transport.connect_fatal = true;
+
+    let run = run_with(config(), transport, events_tx, command_rx, wake());
+    let drive = async move {
+        expect_auth(
+            &mut events_rx,
+            AuthState::Error,
+            "invalid_auth emits a fatal Error",
+        )
+        .await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (run_result, drive_result) = tokio::join!(run, drive);
+    drive_result?;
+    check(
+        run_result.is_err(),
+        "a fatal initial connect returns an error",
+    )?;
+    check(
+        connect_calls.load(Ordering::SeqCst) == 1,
+        "fatal auth never enters the retry loop",
+    )
+}
+
+/// The original happy path: auth, rooms, send, history and live socket events.
+async fn loop_checks() -> Result<(), Box<dyn Error>> {
+    let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
+    let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(256);
+    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let provider = SlackProvider::new(command_tx);
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport = fake(incoming, connect_calls);
+    transport.history.push(FakeTransport::history_message());
+    let room = RoomId::new("C-FAKE");
+
+    let run = run_with(config(), transport, events_tx, command_rx, wake());
+    let drive = async move {
+        expect_auth(&mut events_rx, AuthState::Connected, "initial connect").await?;
+        expect_room(&mut events_rx).await?;
+
+        let mut app = AppState::default();
+        app.reduce(ProviderEvent::AuthChanged {
+            platform: Platform::Slack,
+            state: AuthState::Connected,
+            detail: None,
+        });
+        let token = app
+            .connected::<SlackMark>(Platform::Slack)
+            .ok_or("expected a connected token")?;
+        provider.send_text(&token, &room, "outgoing")?;
         let sent = events_rx
             .recv()
             .await
@@ -253,7 +490,7 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
             "a successful send emits MessageReceived",
         )?;
 
-        provider.fetch_history(room.id.clone(), None, 500)?;
+        provider.fetch_history(room.clone(), None, 500)?;
         let history = events_rx
             .recv()
             .await
@@ -266,7 +503,7 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
         incoming_tx
             .send(UnifiedMessage::new(
                 Platform::Slack,
-                room.id.clone(),
+                room.clone(),
                 MessageId::new("1700000001.000200"),
                 1_700_000_001_000,
                 false,
@@ -283,7 +520,6 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
             "Socket Mode messages become MessageReceived",
         )?;
 
-        // Dropping the provider closes the command channel and ends run_with.
         drop(provider);
         drop(incoming_tx);
         Ok::<(), Box<dyn Error>>(())
@@ -301,9 +537,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        tokio::time::pause();
         tokio::time::timeout(Duration::from_secs(10), async {
             send_gate_checks().await?;
-            loop_checks().await
+            loop_checks().await?;
+            reconnect_checks().await?;
+            rate_limit_checks().await?;
+            fatal_checks().await
         })
         .await
         .map_err(|_| "slack smoke timed out")??;
@@ -311,6 +551,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     println!("slack_smoke: laws OK");
     println!("slack_smoke: offline transport OK");
+    println!("slack_smoke: reconnect/rate-limit/fatal OK");
     println!("slack_smoke: OK");
     Ok(())
 }
+

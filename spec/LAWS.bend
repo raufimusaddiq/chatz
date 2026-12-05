@@ -1232,3 +1232,70 @@ law slack_history_keeps:
 
 law slack_history_caps:
   {slack_history_limit(500n) == 100n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-6 fix: error classification and socket disconnect
+# ---------------------------------------------------------------------------
+# Not every Slack failure is retryable. Auth failures (invalid_auth,
+# token_revoked, account_inactive, not_authed) are FATAL and must surface an
+# AuthChanged Error without a retry loop. Transport/socket failures are
+# RETRYABLE with backoff, and a rate limit is RETRY_AFTER (honor the server
+# delay). Rust counterpart: provider_slack::slack_error_class, called from
+# map_error and SlackError::class, plus slack_should_retry in run_with.
+
+type SlackErrorKind is Data:
+  SEKFatalAuth{}
+  SEKTransport{}
+  SEKRateLimit{}
+
+type SlackErrorClass is Data:
+  SECFatal{}
+  SECRetry{}
+  SECRetryAfter{}
+
+def slack_error_class(kind: SlackErrorKind) -> SlackErrorClass:
+  match kind:
+    case SEKFatalAuth{}:
+      SECFatal{}
+    case SEKTransport{}:
+      SECRetry{}
+    case SEKRateLimit{}:
+      SECRetryAfter{}
+
+def slack_should_retry(class: SlackErrorClass) -> Bool:
+  match class:
+    case SECFatal{}:
+      False{}
+    case SECRetry{}:
+      True{}
+    case SECRetryAfter{}:
+      True{}
+
+law slack_auth_error_is_fatal:
+  {slack_error_class(SEKFatalAuth{}) == SECFatal{} : SlackErrorClass}
+
+law slack_transport_error_is_retryable:
+  {slack_error_class(SEKTransport{}) == SECRetry{} : SlackErrorClass}
+
+law slack_rate_limit_is_retry_after:
+  {slack_error_class(SEKRateLimit{}) == SECRetryAfter{} : SlackErrorClass}
+
+law slack_fatal_does_not_retry:
+  {slack_should_retry(SECFatal{}) == False{} : Bool}
+
+law slack_transport_retries:
+  {slack_should_retry(SECRetry{}) == True{} : Bool}
+
+law slack_rate_limit_retries:
+  {slack_should_retry(SECRetryAfter{}) == True{} : Bool}
+
+# A dropped socket moves the slot to Disconnected before the backoff/reconnect
+# path runs; the reconnect then re-emits Connected through slack_token_connects.
+# Rust counterpart: provider_slack::slack_socket_disconnect_state, called from
+# run_with when next_message returns a retryable socket error.
+
+def slack_socket_disconnect_state() -> SlackAuth:
+  SADisconnected{}
+
+law slack_socket_disconnect_emits:
+  {slack_socket_disconnect_state() == SADisconnected{} : SlackAuth}

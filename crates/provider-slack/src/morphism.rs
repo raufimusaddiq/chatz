@@ -5,6 +5,7 @@
 //! `ProviderEvent` stream as every other provider.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chat_core::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
@@ -13,17 +14,27 @@ use slack_morphism::errors::SlackClientError;
 use slack_morphism::prelude::*;
 use tokio::sync::mpsc;
 
-use crate::{CHANNEL_CAPACITY, SlackConfig, SlackError, SlackTransport};
+use crate::{
+    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackTransport,
+    slack_error_class,
+};
 
 /// Socket Mode listener type for the Hyper connector.
 type SlackSocketListener = SlackClientSocketModeListener<SlackClientHyperHttpsConnector>;
 
+/// Everything the socket layer can hand back to `run_with`.
+enum TransportSignal {
+    Message(UnifiedMessage),
+    Failed(SlackError),
+}
+
 /// Callback context stored in the listener environment.
 #[derive(Clone)]
 struct SocketContext {
-    tx: mpsc::Sender<UnifiedMessage>,
+    signals: mpsc::Sender<TransportSignal>,
     self_user: Option<String>,
     self_bot: Option<String>,
+    dropped: Arc<AtomicU64>,
 }
 
 /// Real transport. The token is held in memory only.
@@ -33,8 +44,9 @@ pub struct MorphismTransport {
     app_token: Option<SlackApiToken>,
     self_user: Option<String>,
     self_bot: Option<String>,
-    incoming_tx: mpsc::Sender<UnifiedMessage>,
-    incoming: mpsc::Receiver<UnifiedMessage>,
+    incoming_tx: mpsc::Sender<TransportSignal>,
+    incoming: mpsc::Receiver<TransportSignal>,
+    dropped: Arc<AtomicU64>,
     listener: Option<SlackSocketListener>,
 }
 
@@ -52,7 +64,9 @@ impl std::fmt::Debug for MorphismTransport {
 impl MorphismTransport {
     pub fn new(config: &SlackConfig) -> Result<Self, SlackError> {
         let connector = SlackClientHyperConnector::new()
-            .map_err(|error| SlackError::Transport(error.to_string()))?;
+            .map_err(|error| SlackError::Retryable {
+                detail: error.to_string(),
+            })?;
         let client = Arc::new(SlackClient::new(connector));
         let token = SlackApiToken::new(SlackApiTokenValue::from(config.token.clone()));
         let app_token = config
@@ -68,21 +82,20 @@ impl MorphismTransport {
             self_bot: None,
             incoming_tx,
             incoming,
+            dropped: Arc::new(AtomicU64::new(0)),
             listener: None,
         })
     }
 
     async fn start_socket(&mut self) -> Result<(), SlackError> {
-        if self.listener.is_some() {
-            return Ok(());
-        }
         let Some(app_token) = self.app_token.clone() else {
             return Ok(());
         };
         let context = SocketContext {
-            tx: self.incoming_tx.clone(),
+            signals: self.incoming_tx.clone(),
             self_user: self.self_user.clone(),
             self_bot: self.self_bot.clone(),
+            dropped: self.dropped.clone(),
         };
         let environment = SlackClientEventsListenerEnvironment::new(self.client.clone());
         environment
@@ -109,6 +122,11 @@ impl MorphismTransport {
 
 impl SlackTransport for MorphismTransport {
     async fn connect(&mut self) -> Result<(), SlackError> {
+        // Reconnect replaces the dead socket; the old listener owns background
+        // WSS tasks, so shut them down before opening a replacement.
+        if let Some(listener) = self.listener.take() {
+            listener.shutdown().await;
+        }
         let session = self.client.open_session(&self.token);
         let auth = session.auth_test().await.map_err(map_error)?;
         self.self_user = Some(auth.user_id.0.clone());
@@ -199,28 +217,64 @@ impl SlackTransport for MorphismTransport {
     }
 
     async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
-        Ok(self.incoming.recv().await)
+        match self.incoming.recv().await {
+            Some(TransportSignal::Message(message)) => Ok(Some(message)),
+            Some(TransportSignal::Failed(error)) => Err(error),
+            None => Ok(None),
+        }
     }
 }
 
 fn map_error(error: SlackClientError) -> SlackError {
-    match error {
-        SlackClientError::RateLimitError(rate) => SlackError::RateLimited {
-            retry_after: rate
-                .retry_after
-                .map(|delay| u32::try_from(delay.as_secs()).unwrap_or(u32::MAX))
-                .unwrap_or(0),
+    let kind = match &error {
+        SlackClientError::RateLimitError(_) => SlackErrorKind::RateLimit,
+        SlackClientError::ApiError(api) if fatal_code(&api.code) => SlackErrorKind::AuthFatal,
+        _ => SlackErrorKind::Transport,
+    };
+    match slack_error_class(kind) {
+        SlackErrorClass::Fatal => SlackError::Fatal {
+            detail: error.to_string(),
         },
-        other => SlackError::Transport(other.to_string()),
+        SlackErrorClass::RetryAfter => {
+            let retry_after = match &error {
+                SlackClientError::RateLimitError(rate) => rate
+                    .retry_after
+                    .map(|delay| u32::try_from(delay.as_secs()).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            SlackError::RateLimited { retry_after }
+        }
+        SlackErrorClass::Retryable => SlackError::Retryable {
+            detail: error.to_string(),
+        },
     }
+}
+
+/// Slack codes that mean the token itself is bad. These never enter a retry
+/// loop; the user must supply a new token.
+fn fatal_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_auth" | "token_revoked" | "account_inactive" | "not_authed"
+    )
 }
 
 fn socket_error(
     error: Box<dyn std::error::Error + Send + Sync>,
     _client: Arc<SlackHyperClient>,
-    _states: SlackClientEventsUserState,
+    states: SlackClientEventsUserState,
 ) -> HttpStatusCode {
     eprintln!("chatmux: slack socket error: {error}");
+    let signal = TransportSignal::Failed(SlackError::Retryable {
+        detail: format!("socket: {error}"),
+    });
+    if let Ok(guard) = states.try_read()
+        && let Some(context) = guard.get_user_state::<SocketContext>()
+        && context.signals.try_send(signal).is_err()
+    {
+        note_drop(&context.dropped, "socket error");
+    }
     HttpStatusCode::OK
 }
 
@@ -241,9 +295,18 @@ async fn push_event(
         context.self_user.as_deref(),
         context.self_bot.as_deref(),
     ) {
-        let _ = context.tx.send(message).await;
+        // Never await / block the ACK path. A full queue drops the event; the
+        // L2 upsert makes Slack's redelivery harmless.
+        if context.signals.try_send(TransportSignal::Message(message)).is_err() {
+            note_drop(&context.dropped, "event");
+        }
     }
     Ok(())
+}
+
+fn note_drop(dropped: &AtomicU64, what: &str) {
+    let total = dropped.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    eprintln!("chatmux: slack {what} dropped (queue full, total {total})");
 }
 
 fn event_message(

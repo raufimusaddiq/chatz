@@ -151,6 +151,59 @@ pub fn slack_history_limit(requested: u32) -> u32 {
     requested.clamp(1, HISTORY_PAGE_MAX)
 }
 
+/// Errors are classified before any retry decision. Mirrors
+/// `SlackErrorKind` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackErrorKind {
+    AuthFatal,
+    Transport,
+    RateLimit,
+}
+
+/// Retry policy class. Mirrors `SlackErrorClass` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackErrorClass {
+    Fatal,
+    Retryable,
+    RetryAfter,
+}
+
+/// One-to-one Rust mirror of `slack_error_class` in spec/LAWS.bend. Called by
+/// `map_error` and `SlackError::class`, so a raw Slack error cannot skip the
+/// fatal/retryable/rate-limit split.
+///
+/// LAW: slack_auth_error_is_fatal
+/// LAW: slack_transport_error_is_retryable
+/// LAW: slack_rate_limit_is_retry_after
+pub fn slack_error_class(kind: SlackErrorKind) -> SlackErrorClass {
+    match kind {
+        SlackErrorKind::AuthFatal => SlackErrorClass::Fatal,
+        SlackErrorKind::Transport => SlackErrorClass::Retryable,
+        SlackErrorKind::RateLimit => SlackErrorClass::RetryAfter,
+    }
+}
+
+/// Whether the class may enter a retry/backoff path. Fatal auth errors never
+/// retry. Mirrors `slack_should_retry` in spec/LAWS.bend.
+///
+/// LAW: slack_fatal_does_not_retry
+/// LAW: slack_transport_retries
+/// LAW: slack_rate_limit_retries
+pub fn slack_should_retry(class: SlackErrorClass) -> bool {
+    match class {
+        SlackErrorClass::Fatal => false,
+        SlackErrorClass::Retryable | SlackErrorClass::RetryAfter => true,
+    }
+}
+
+/// A dropped socket reports Disconnected before reconnect. Mirrors
+/// `slack_socket_disconnect_state` in spec/LAWS.bend.
+///
+/// LAW: slack_socket_disconnect_emits
+pub fn slack_socket_disconnect_state() -> SlackAuth {
+    SlackAuth::Disconnected
+}
+
 /// Failures inside the provider.
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
@@ -158,12 +211,28 @@ pub enum SlackError {
         "no Slack token: set CHATMUX_SLACK_TOKEN (or SLACK_BOT_TOKEN / SLACK_USER_TOKEN)"
     )]
     MissingToken,
-    #[error("slack transport: {0}")]
-    Transport(String),
+    #[error("slack auth failed: {detail}")]
+    Fatal { detail: String },
+    #[error("slack transport: {detail}")]
+    Retryable { detail: String },
     #[error("slack rate limited: retry after {retry_after}s")]
     RateLimited { retry_after: u32 },
     #[error("slack command queue is full")]
     QueueFull,
+}
+
+impl SlackError {
+    pub fn kind(&self) -> SlackErrorKind {
+        match self {
+            Self::Fatal { .. } | Self::MissingToken => SlackErrorKind::AuthFatal,
+            Self::RateLimited { .. } => SlackErrorKind::RateLimit,
+            Self::Retryable { .. } | Self::QueueFull => SlackErrorKind::Transport,
+        }
+    }
+
+    pub fn class(&self) -> SlackErrorClass {
+        slack_error_class(self.kind())
+    }
 }
 
 /// Loaded Slack credentials. Never persisted and never formatted.
@@ -340,7 +409,9 @@ pub async fn run(
 }
 
 /// Transport-agnostic loop: auth, room sync, commands, socket events and
-/// reconnect/rate-limit backoff. One-to-one with the T-6 laws.
+/// reconnect/rate-limit backoff. One-to-one with the T-6 laws. Retry waits are
+/// select-branch timers, never inline sleeps, so incoming Socket Mode events
+/// keep draining while a command or connect is waiting.
 pub async fn run_with<T: SlackTransport>(
     config: SlackConfig,
     mut transport: T,
@@ -355,36 +426,72 @@ pub async fn run_with<T: SlackTransport>(
         return Err(SlackError::MissingToken);
     }
 
+    // Initial connect: fatal auth errors stop immediately; transport and rate
+    // limit failures retry with the same capped backoff ladder as reconnects.
     let mut backoff = slack_initial_backoff();
-    match transport.connect().await {
-        Ok(()) => {
-            backoff = slack_backoff_after(true, backoff);
-            let state = slack_auth_transition(true, true);
-            let _ = emit_auth(&events, &wake, state, None).await;
-        }
-        Err(error) => {
-            let state = slack_auth_transition(true, false);
-            let detail = error.to_string();
-            let _ = emit_auth(&events, &wake, state, Some(detail)).await;
-            return Err(error);
+    loop {
+        match transport.connect().await {
+            Ok(()) => {
+                backoff = slack_backoff_after(true, backoff);
+                let state = slack_auth_transition(true, true);
+                let _ = emit_auth(&events, &wake, state, None).await;
+                break;
+            }
+            Err(error) => {
+                let state = slack_auth_transition(true, false);
+                let detail = error.to_string();
+                let _ = emit_auth(&events, &wake, state, Some(detail)).await;
+                if !slack_should_retry(error.class()) {
+                    return Err(error);
+                }
+                let seconds = retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                backoff = slack_bump_backoff(backoff);
+            }
         }
     }
     announce_rooms(&mut transport, &events, &wake).await;
 
+    let mut reconnecting = false;
+    let mut reconnect_due: Option<tokio::time::Instant> = None;
+    let mut pending: Vec<PendingSend> = Vec::new();
+
     loop {
+        let mut deadline = pending.iter().map(|send| send.due).min();
+        if let Some(due) = reconnect_due {
+            deadline = Some(deadline.map_or(due, |current| current.min(due)));
+        }
+        let timer = async {
+            match deadline {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let step = tokio::select! {
             command = commands.recv() => Step::Command(command),
-            result = transport.next_message() => Step::Message(result),
+            result = transport.next_message(), if !reconnecting => Step::Message(result),
+            _ = timer => Step::Timer,
         };
         match step {
-            Step::Command(Some(command)) => match command {
-                SlackCommand::SendText { room, text, req_id } => {
-                    match send_with_retry(&mut transport, &room, &text).await {
-                        Ok(message) => {
-                            let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message })
-                                .await;
-                        }
-                        Err(_) => {
+            Step::Command(Some(SlackCommand::SendText { room, text, req_id })) => {
+                match transport.send_text(&room, &text).await {
+                    Ok(message) => {
+                        let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                            .await;
+                    }
+                    Err(error) => {
+                        let class = error.class();
+                        if slack_should_retry(class) {
+                            let seconds =
+                                retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                            pending.push(PendingSend {
+                                room,
+                                text,
+                                req_id,
+                                due: tokio::time::Instant::now()
+                                    + Duration::from_secs(seconds),
+                            });
+                        } else {
                             let _ = emit(
                                 &events,
                                 &wake,
@@ -396,61 +503,126 @@ pub async fn run_with<T: SlackTransport>(
                                 },
                             )
                             .await;
+                            let detail = error.to_string();
+                            let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
                         }
                     }
                 }
-                SlackCommand::FetchHistory {
-                    room,
-                    before,
-                    limit,
-                } => {
-                    let limit = slack_history_limit(limit);
-                    if let Ok(messages) = transport.history(&room, before.as_ref(), limit).await {
-                        for message in messages {
-                            if !emit(
-                                &events,
-                                &wake,
-                                ProviderEvent::MessageReceived { message },
-                            )
+            }
+            Step::Command(Some(SlackCommand::FetchHistory {
+                room,
+                before,
+                limit,
+            })) => {
+                let limit = slack_history_limit(limit);
+                if let Ok(messages) = transport.history(&room, before.as_ref(), limit).await {
+                    for message in messages {
+                        if !emit(&events, &wake, ProviderEvent::MessageReceived { message })
                             .await
-                            {
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Step::Command(Some(SlackCommand::MarkRead { room })) => {
+                let _ = transport.mark_read(&room).await;
+            }
+            Step::Command(None) => break,
+            Step::Message(Ok(Some(message))) => {
+                let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
+            }
+            Step::Message(Ok(None)) => break,
+            // A dropped socket moves the slot to Disconnected, then reconnects
+            // after the current backoff. Sleep before bumping, so the first
+            // retry matches slack_backoff_starts_small (1 s).
+            Step::Message(Err(error)) => {
+                if !slack_should_retry(error.class()) {
+                    let detail = error.to_string();
+                    let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
+                    return Ok(());
+                }
+                let state = slack_socket_disconnect_state();
+                let detail = error.to_string();
+                let _ = emit_auth(&events, &wake, state, Some(detail)).await;
+                let seconds = retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                reconnect_due =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
+                backoff = slack_bump_backoff(backoff);
+                reconnecting = true;
+            }
+            Step::Timer => {
+                let now = tokio::time::Instant::now();
+                if reconnect_due.is_some_and(|due| due <= now) {
+                    reconnect_due = None;
+                    match transport.connect().await {
+                        Ok(()) => {
+                            backoff = slack_backoff_after(true, backoff);
+                            let state = slack_auth_transition(true, true);
+                            let _ = emit_auth(&events, &wake, state, None).await;
+                            announce_rooms(&mut transport, &events, &wake).await;
+                            reconnecting = false;
+                        }
+                        Err(error) => {
+                            let detail = error.to_string();
+                            let _ =
+                                emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
+                            if !slack_should_retry(error.class()) {
                                 return Ok(());
+                            }
+                            let seconds =
+                                retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                            reconnect_due = Some(
+                                tokio::time::Instant::now() + Duration::from_secs(seconds),
+                            );
+                            backoff = slack_bump_backoff(backoff);
+                        }
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if let Some(index) = pending.iter().position(|send| send.due <= now) {
+                    let send = pending.swap_remove(index);
+                    match transport.send_text(&send.room, &send.text).await {
+                        Ok(message) => {
+                            let _ =
+                                emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                                    .await;
+                        }
+                        Err(error) => {
+                            let class = error.class();
+                            if slack_should_retry(class) {
+                                let seconds =
+                                    retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                                pending.push(PendingSend {
+                                    due: tokio::time::Instant::now()
+                                        + Duration::from_secs(seconds),
+                                    ..send
+                                });
+                            } else {
+                                let _ = emit(
+                                    &events,
+                                    &wake,
+                                    ProviderEvent::MessageStatusUpdated {
+                                        platform: Platform::Slack,
+                                        room_id: send.room,
+                                        message_id: send.req_id,
+                                        status: chat_core::MessageStatus::Failed,
+                                    },
+                                )
+                                .await;
+                                let detail = error.to_string();
+                                let _ = emit_auth(
+                                    &events,
+                                    &wake,
+                                    SlackAuth::Error,
+                                    Some(detail),
+                                )
+                                .await;
                             }
                         }
                     }
                 }
-                SlackCommand::MarkRead { room } => {
-                    let _ = transport.mark_read(&room).await;
-                }
-            },
-            // A dropped socket reconnects with capped backoff; a healthy
-            // connect resets the ladder (slack_backoff_* laws).
-            Step::Message(Err(error)) => {
-                let state = slack_auth_transition(true, false);
-                let detail = error.to_string();
-                let _ = emit_auth(&events, &wake, state, Some(detail)).await;
-                backoff = slack_bump_backoff(backoff);
-                let seconds = retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
-                tokio::time::sleep(Duration::from_secs(seconds)).await;
-                match transport.connect().await {
-                    Ok(()) => {
-                        backoff = slack_backoff_after(true, backoff);
-                        let state = slack_auth_transition(true, true);
-                        let _ = emit_auth(&events, &wake, state, None).await;
-                        announce_rooms(&mut transport, &events, &wake).await;
-                    }
-                    Err(error) => {
-                        let state = slack_auth_transition(true, false);
-                        let detail = error.to_string();
-                        let _ = emit_auth(&events, &wake, state, Some(detail)).await;
-                    }
-                }
             }
-            Step::Message(Ok(Some(message))) => {
-                let _ =
-                    emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
-            }
-            Step::Message(Ok(None)) | Step::Command(None) => break,
         }
     }
     Ok(())
@@ -459,22 +631,15 @@ pub async fn run_with<T: SlackTransport>(
 enum Step {
     Command(Option<SlackCommand>),
     Message(Result<Option<UnifiedMessage>, SlackError>),
+    Timer,
 }
 
-async fn send_with_retry<T: SlackTransport>(
-    transport: &mut T,
-    room: &RoomId,
-    text: &str,
-) -> Result<UnifiedMessage, SlackError> {
-    match transport.send_text(room, text).await {
-        Ok(message) => Ok(message),
-        Err(SlackError::RateLimited { retry_after }) => {
-            let seconds = u64::from(slack_retry_after(retry_after));
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
-            transport.send_text(room, text).await
-        }
-        Err(error) => Err(error),
-    }
+/// A send that hit a retryable error, waiting for its timer branch.
+struct PendingSend {
+    room: RoomId,
+    text: String,
+    req_id: MessageId,
+    due: tokio::time::Instant,
 }
 
 fn retry_seconds(error: &SlackError) -> Option<u64> {

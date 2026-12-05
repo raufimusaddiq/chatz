@@ -587,3 +587,24 @@ def Laws.slack_history_keeps():
 
 def Laws.slack_history_caps():
   {==}
+
+def Laws.slack_auth_error_is_fatal():
+  {==}
+
+def Laws.slack_transport_error_is_retryable():
+  {==}
+
+def Laws.slack_rate_limit_is_retry_after():
+  {==}
+
+def Laws.slack_fatal_does_not_retry():
+  {==}
+
+def Laws.slack_transport_retries():
+  {==}
+
+def Laws.slack_rate_limit_retries():
+  {==}
+
+def Laws.slack_socket_disconnect_emits():
+  {==}
