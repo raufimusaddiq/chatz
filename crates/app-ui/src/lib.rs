@@ -46,7 +46,7 @@ enum UiCommand {
 }
 
 #[derive(Debug)]
-struct Ui {
+pub struct Ui {
     app: AppState,
     composer: TextEdit,
     auth_input: TextEdit,
@@ -108,9 +108,6 @@ fn headless_init() -> Ui {
         selected,
     }
 }
-
-#[derive(Debug)]
-pub struct Ui {
 
 fn setup(_s: &mut Ui, waker: Waker) {
     let _ = WAKER.set(waker);

@@ -48,25 +48,40 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), GateError> {
     let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("check") => {}
-        Some(other) => {
-            eprintln!("unknown xtask: {other}");
+    let command = match args.next().as_deref() {
+        Some(command) => command.to_owned(),
+        None => {
+            eprintln!("usage: cargo xtask check | scan");
             return Err(GateError::new("xtask", 2));
         }
-        None => {
-            eprintln!("usage: cargo xtask check");
-            return Err(GateError::new("xtask", 2));
+    };
+    let root = workspace_root();
+    match command.as_str() {
+        "check" => {
+            step_laws(&root)?;
+            step_no_tests(&root)?;
+            step_banned(&root)?;
+            step_bend(&root)?;
+            step_clippy()?;
+            step_go_vet(&root)?;
+            step_build()?;
+            step_smoke(&root)?;
+            Ok(())
+        }
+        // The source scans alone: fast, no build, so a deliberate violation in a
+        // scratch copy can be shown failing.
+        "scan" => {
+            step_laws(&root)?;
+            step_no_tests(&root)?;
+            step_banned(&root)?;
+            println!("SCAN PASSED");
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown xtask: {other}");
+            Err(GateError::new("xtask", 2))
         }
     }
-
-    let root = workspace_root();
-    step_bend(&root)?;
-    step_clippy()?;
-    step_go_vet(&root)?;
-    step_build()?;
-    step_smoke(&root)?;
-    Ok(())
 }
 
 fn workspace_root() -> PathBuf {
@@ -111,13 +126,450 @@ fn run_status(command: &mut Command, step: &str) -> Result<(), GateError> {
     }
 }
 
-// 1. Prove the laws first. Bend is required.
+// 1. Source scans. All fail closed, naming the file/line/law.
+
+struct SourceFile {
+    path: PathBuf,
+    text: String,
+    lines: Vec<String>,
+}
+
+fn read_sources(root: &Path) -> Result<Vec<SourceFile>, GateError> {
+    let mut paths = Vec::new();
+    collect_rust(&root.join("crates"), &mut paths)?;
+    paths.sort();
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in paths {
+        let text = fs::read_to_string(&path).map_err(|error| gate_io(&path.display().to_string(), error))?;
+        let lines = text.lines().map(str::to_owned).collect();
+        sources.push(SourceFile { path, text, lines });
+    }
+    Ok(sources)
+}
+
+fn collect_rust(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), GateError> {
+    for entry in read_dir(dir, "crates/")? {
+        let entry = entry.map_err(|error| gate_io("crates/", error))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust(&path, out)?;
+        } else if path.extension() == Some(OsStr::new("rs")) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn read_lines(path: &Path) -> Result<Vec<String>, GateError> {
+    let text = fs::read_to_string(path).map_err(|error| gate_io(&path.display().to_string(), error))?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+fn fail(file: &str, line: usize, message: &str) -> GateError {
+    eprintln!("{file}:{line}: {message}");
+    GateError::new(format!("{file}:{line}"), 1)
+}
+
+/// The declared function name on a `fn` line, if this line declares one.
+fn fn_name(line: &str) -> Option<String> {
+    let mut tokens = line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "fn" {
+            let next = tokens.next()?;
+            return Some(next.split('(').next().unwrap_or(next).trim().to_owned());
+        }
+    }
+    None
+}
+
+fn display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+struct Tag {
+    law: String,
+    function: String,
+    file: PathBuf,
+    line: usize,
+}
+
+fn step_laws(root: &Path) -> Result<(), GateError> {
+    let laws = read_lines(&root.join("spec/LAWS.bend"))?;
+    let proofs = read_lines(&root.join("spec/PROOF.bend"))?;
+
+    let mut law_names: Vec<(usize, String)> = Vec::new();
+    for (index, line) in laws.iter().enumerate() {
+        if let Some(rest) = line.trim().strip_prefix("law ") {
+            let name = rest.trim_end_matches(':').trim();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                law_names.push((index + 1, name.to_owned()));
+            }
+        }
+    }
+    let mut proof_names: Vec<(usize, String)> = Vec::new();
+    for (index, line) in proofs.iter().enumerate() {
+        if let Some(rest) = line.trim_start().strip_prefix("def Laws.") {
+            let name = rest.split('(').next().unwrap_or(rest).trim();
+            proof_names.push((index + 1, name.to_owned()));
+        }
+    }
+
+    for (line, name) in &law_names {
+        if !proof_names.iter().any(|(_, proof)| proof == name) {
+            return Err(fail("spec/LAWS.bend", *line, &format!("law {name} has no `def Laws.{name}` proof")));
+        }
+    }
+    for (line, name) in &proof_names {
+        if !law_names.iter().any(|(_, law)| law == name) {
+            return Err(fail("spec/PROOF.bend", *line, &format!("proof {name} has no `law {name}`")));
+        }
+    }
+
+    let sources = read_sources(root)?;
+    let mut tags = Vec::new();
+    for source in &sources {
+        let mut pending: Vec<(String, usize)> = Vec::new();
+        for (index, line) in source.lines.iter().enumerate() {
+            let text = line.trim();
+            if let Some(doc) = text.strip_prefix("///") {
+                if let Some(name) = doc.trim().strip_prefix("LAW:") {
+                    pending.push((name.trim().to_owned(), index + 1));
+                }
+                continue;
+            }
+            if text.starts_with("#[") {
+                continue;
+            }
+            if let Some(function) = fn_name(text) {
+                for (law, line) in pending.drain(..) {
+                    tags.push(Tag {
+                        law,
+                        function: function.clone(),
+                        file: source.path.clone(),
+                        line,
+                    });
+                }
+                continue;
+            }
+            pending.clear();
+        }
+        if let Some((law, line)) = pending.first() {
+            return Err(fail(
+                &display(root, &source.path),
+                *line,
+                &format!("LAW: {law} is not directly above a function"),
+            ));
+        }
+    }
+
+    for tag in &tags {
+        if !law_names.iter().any(|(_, law)| law == &tag.law) {
+            return Err(fail(
+                &display(root, &tag.file),
+                tag.line,
+                &format!("tag for unknown law {}", tag.law),
+            ));
+        }
+    }
+
+    for (line, name) in &law_names {
+        let tagged: Vec<&Tag> = tags.iter().filter(|tag| &tag.law == name).collect();
+        let Some(tag) = tagged.first() else {
+            return Err(fail(
+                "spec/LAWS.bend",
+                *line,
+                &format!("law {name} has no `/// LAW: {name}` tag on a Rust function"),
+            ));
+        };
+        if tagged.len() > 1 {
+            return Err(fail(
+                &display(root, &tag.file),
+                tag.line,
+                &format!("law {name} is tagged on more than one function"),
+            ));
+        }
+        let calls = call_sites(&sources, &tag.function);
+        let Some((call_file, call_line)) = calls.first() else {
+            return Err(fail(
+                &display(root, &tag.file),
+                tag.line,
+                &format!("law {name}: `{}` is never called outside its definition", tag.function),
+            ));
+        };
+        println!(
+            "{name} -> {} -> {}:{}",
+            tag.function,
+            display(root, call_file),
+            call_line
+        );
+    }
+    Ok(())
+}
+
+fn call_sites(sources: &[SourceFile], function: &str) -> Vec<(PathBuf, usize)> {
+    let needle = format!("{function}(");
+    let mut found = Vec::new();
+    for source in sources {
+        for (index, line) in source.lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") || line.trim_start().starts_with("///") {
+                continue;
+            }
+            if fn_name(line).is_some_and(|name| name == function) {
+                continue;
+            }
+            if contains_call(line, &needle) {
+                found.push((source.path.clone(), index + 1));
+            }
+        }
+    }
+    found
+}
+
+fn next_match(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    haystack.get(from..)?.find(needle).map(|offset| from + offset)
+}
+
+fn contains_call(line: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = next_match(line, needle, from) {
+        let before = line.get(..at).and_then(|head| head.chars().next_back());
+        if before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+fn has_word(line: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = next_match(line, word, from) {
+        let before = line.get(..at).and_then(|head| head.chars().next_back());
+        let after = line
+            .get(at + word.len()..)
+            .and_then(|tail| tail.chars().next());
+        let boundary =
+            |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if boundary(before) && boundary(after) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+/// Source with comments blanked out, one entry per input line. Strings are kept.
+fn code_only(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut chars = source.chars().peekable();
+    let mut in_block = false;
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            out.push(std::mem::take(&mut line));
+            continue;
+        }
+        if in_block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block = false;
+            }
+            line.push(' ');
+            continue;
+        }
+        if in_string {
+            if c == '\\' {
+                if chars.next().is_some() {
+                    line.push(' ');
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            line.push(' ');
+            continue;
+        }
+        if c == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    for rest in chars.by_ref() {
+                        if rest == '\n' {
+                            break;
+                        }
+                    }
+                    out.push(std::mem::take(&mut line));
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    in_block = true;
+                    line.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if c == '"' {
+            in_string = true;
+        }
+        line.push(c);
+    }
+    out.push(line);
+    out
+}
+
+fn step_no_tests(root: &Path) -> Result<(), GateError> {
+    const BANNED: [&str; 4] = [
+        concat!("#[te", "st]"),
+        concat!("#[cfg(te", "st)]"),
+        concat!("#[tokio::te", "st]"),
+        concat!("prop", "test"),
+    ];
+    for source in read_sources(root)? {
+        for (index, line) in source.lines.iter().enumerate() {
+            for pattern in BANNED {
+                if line.contains(pattern) {
+                    return Err(fail(
+                        &display(root, &source.path),
+                        index + 1,
+                        &format!("unit-test pattern `{pattern}` is banned"),
+                    ));
+                }
+            }
+        }
+    }
+    let crates = read_dir(&root.join("crates"), "crates/")?;
+    for entry in crates {
+        let entry = entry.map_err(|error| gate_io("crates/", error))?;
+        let tests = entry.path().join("tests");
+        if tests.is_dir() {
+            return Err(fail(
+                &display(root, &tests),
+                1,
+                "no `tests/` directory under crates/",
+            ));
+        }
+    }
+    let mut go_tests = Vec::new();
+    collect_named(&root.join("sidecar-go"), "_test.go", &mut go_tests)?;
+    if let Some(path) = go_tests.first() {
+        return Err(fail(&display(root, path), 1, "no Go `_test.go` files"));
+    }
+    Ok(())
+}
+
+fn collect_named(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) -> Result<(), GateError> {
+    for entry in read_dir(dir, "sidecar-go/")? {
+        let entry = entry.map_err(|error| gate_io("sidecar-go/", error))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_named(&path, suffix, out)?;
+        } else if path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.ends_with(suffix)) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn step_banned(root: &Path) -> Result<(), GateError> {
+    const BANNED: [&str; 3] = [
+        concat!("unbounded", "_channel"),
+        concat!("RefCell", "<"),
+        concat!("Arc<Mutex<", "AppState"),
+    ];
+    const ALLOW_UNSAFE: &str = concat!("#[allow(unsafe", "_code)]");
+    const CRATE_FORBID: &str = concat!("#![forbid(unsafe", "_code)]");
+    const UNSAFE_FILES: [&str; 2] = ["win32_job.rs", "linux_job.rs"];
+
+    for source in read_sources(root)? {
+        let code = code_only(&source.text);
+        let file = display(root, &source.path);
+        let file_name = source.path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let unsafe_allowed = UNSAFE_FILES.contains(&file_name);
+        for (index, line) in code.iter().enumerate() {
+            for pattern in BANNED {
+                if line.contains(pattern) {
+                    return Err(fail(&file, index + 1, &format!("banned pattern `{pattern}`")));
+                }
+            }
+            let text = line.trim_start();
+            if text.starts_with("#[") {
+                if line.contains(ALLOW_UNSAFE) && !unsafe_allowed {
+                    return Err(fail(&file, index + 1, "`#[allow(unsafe_code)]` is not allowed here"));
+                }
+                continue;
+            }
+            if !has_word(line, "unsafe") {
+                continue;
+            }
+            if !unsafe_allowed {
+                return Err(fail(&file, index + 1, "`unsafe` is only allowed in win32_job.rs/linux_job.rs"));
+            }
+            if !safety_above(&source.lines, index) {
+                return Err(fail(
+                    &file,
+                    index + 1,
+                    "every `unsafe` needs a `// SAFETY:` comment directly above it",
+                ));
+            }
+        }
+    }
+
+    let crates = read_dir(&root.join("crates"), "crates/")?;
+    for entry in crates {
+        let entry = entry.map_err(|error| gate_io("crates/", error))?;
+        let dir = entry.path();
+        let Some(package) = dir.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !dir.is_dir() || package == "provider-sidecar" {
+            continue;
+        }
+        let lib = dir.join("src/lib.rs");
+        let root_file = if lib.is_file() { lib } else { dir.join("src/main.rs") };
+        let text = fs::read_to_string(&root_file).map_err(|error| gate_io(&root_file.display().to_string(), error))?;
+        if !text.contains(CRATE_FORBID) {
+            return Err(fail(
+                &display(root, &root_file),
+                1,
+                "crate root must contain `#![forbid(unsafe_code)]`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True when the contiguous comment block directly above line `index` starts
+/// with `// SAFETY:`.
+fn safety_above(lines: &[String], index: usize) -> bool {
+    let mut cursor = index;
+    let mut top: Option<&str> = None;
+    while cursor > 0 {
+        cursor -= 1;
+        let Some(line) = lines.get(cursor) else {
+            break;
+        };
+        let text = line.trim_start();
+        if text.starts_with("//") {
+            top = Some(text);
+            continue;
+        }
+        break;
+    }
+    top.is_some_and(|text| text.starts_with("// SAFETY:"))
+}
+
+// 2. Prove the laws first. Bend is required.
+
 
 #[cfg(windows)]
 fn step_bend(root: &Path) -> Result<(), GateError> {
     let wsl_root = wsl_path(root);
     let script = format!(
-        "if command -v bend >/dev/null 2>&1; then BEND=bend;          elif [ -x \"$HOME/.bend/bin/bend\" ]; then BEND=\"$HOME/.bend/bin/bend\";          else echo 'bend not found (bend on PATH or ~/.bend/bin/bend)' >&2; exit 127; fi;          cd {} && \"$BEND\" spec/PROOF.bend",
+        "if command -v bend >/dev/null 2>&1; then BEND=bend;          elif [ -x \"$HOME/.bend/bin/bend\" ]; then BEND=\"$HOME/.bend/bin/bend\";          else echo 'bend not found (bend on PATH or ~/.bend/bin/bend)' >&2; exit 127; fi;          cd {} && \"$BEND\" spec/PROOF.bend --verdict",
         shell_quote(&wsl_root)
     );
     let output = match child("wsl").args(["-e", "bash", "-c"]).arg(script).output() {
@@ -138,7 +590,7 @@ fn step_bend(root: &Path) -> Result<(), GateError> {
     loop {
         let output = child(&program)
             .current_dir(root)
-            .arg("spec/PROOF.bend")
+            .args(["spec/PROOF.bend", "--verdict"])
             .output();
         match output {
             Ok(output) => return finish_bend(output),

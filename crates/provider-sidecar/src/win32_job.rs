@@ -67,10 +67,10 @@ impl JobObject {
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
 
+        let process: HANDLE = child.as_raw_handle();
         // SAFETY: both handles are live and owned by their respective RAII
         // owners for the duration of the call; AssignProcessToJobObject does not
         // take ownership of either.
-        let process: HANDLE = child.as_raw_handle();
         let assigned = unsafe { AssignProcessToJobObject(self.0, process) };
         if assigned == 0 {
             return Err(io::Error::last_os_error());

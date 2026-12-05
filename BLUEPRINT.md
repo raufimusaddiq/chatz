@@ -180,6 +180,8 @@ def Laws.status_read_terminal(next):
 
 ### Law index
 
+Every law is tagged in Rust with `/// LAW: <name>` directly above its mirror function; `cargo xtask check` enforces the tag and the law -> fn -> call-site trace.
+
 Smoke names below resolve to:
 
 - `store_smoke` — `crates/chat-core/examples/store_smoke.rs`
@@ -204,7 +206,7 @@ Smoke names below resolve to:
 
 | Law | Rust mirror | Smoke |
 | :--- | :--- | :--- |
-| `contains_same` | `RoomState::apply_incoming` (id -> timestamp index) | `store_smoke` |
+| `contains_same` | `RoomState::apply_incoming` via `contains_key` | `store_smoke` |
 | `upsert_idempotent_present` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
 | `upsert_idempotent_absent` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
 
@@ -212,10 +214,10 @@ Smoke names below resolve to:
 
 | Law | Rust mirror | Smoke |
 | :--- | :--- | :--- |
-| `unread_self_preserved` | `RoomState::apply_incoming` (`is_from_me` branch) | `store_smoke` |
-| `unread_incoming_increments` | `RoomState::apply_incoming` (`saturating_add(1)`) | `store_smoke` |
-| `unread_reset_is_zero` | `RoomState::reset_unread` | `store_smoke` |
-| `unread_reset_from_any` | `RoomState::reset_unread` | `store_smoke` |
+| `unread_self_preserved` | `next_unread` via `RoomState::apply_incoming` | `store_smoke` |
+| `unread_incoming_increments` | `next_unread` via `RoomState::apply_incoming` | `store_smoke` |
+| `unread_reset_is_zero` | `reset_unread` via `RoomState::reset_unread` | `store_smoke` |
+| `unread_reset_from_any` | `reset_unread` via `RoomState::reset_unread` | `store_smoke` |
 
 #### Open-room (L3/L5)
 
@@ -228,13 +230,13 @@ Smoke names below resolve to:
 
 | Law | Rust mirror | Smoke |
 | :--- | :--- | :--- |
-| `nat_cmp_refl` | `RoomState::messages` (`BTreeMap` key `Ord`) | `store_smoke` |
-| `key_cmp_refl` | `RoomState::messages` (`BTreeMap` key `Ord`) | `store_smoke` |
-| `order_singleton` | `RoomState::apply_incoming` (`BTreeMap` insert) | `store_smoke` |
-| `order_timestamp_first` | `RoomState::messages` (`(i64, MessageId)` key) | `store_smoke` |
-| `order_id_tiebreak` | `RoomState::messages` (`(i64, MessageId)` key) | `store_smoke` |
-| `order_arrival_independent` | `RoomState::messages` (`BTreeMap` insert) | `store_smoke` |
-| `order_arrival_tiebreak` | `RoomState::messages` (`BTreeMap` insert) | `store_smoke` |
+| `nat_cmp_refl` | `cmp_nat` via `key_cmp` | `store_smoke` |
+| `key_cmp_refl` | `key_cmp` | `store_smoke` |
+| `order_singleton` | `insert_message` via `RoomState::apply_incoming` | `store_smoke` |
+| `order_timestamp_first` | `key_cmp` | `store_smoke` |
+| `order_id_tiebreak` | `key_cmp` | `store_smoke` |
+| `order_arrival_independent` | `insert_message` (`BTreeMap` insert) | `store_smoke` |
+| `order_arrival_tiebreak` | `insert_message` (`BTreeMap` insert) | `store_smoke` |
 
 #### Auth flow
 
@@ -256,10 +258,10 @@ Smoke names below resolve to:
 
 | Law | Rust mirror | Smoke |
 | :--- | :--- | :--- |
-| `auth_connected_may_send` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
-| `auth_disconnected_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
-| `auth_waiting_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
-| `auth_error_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
+| `auth_connected_may_send` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
+| `auth_disconnected_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
+| `auth_waiting_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
+| `auth_error_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
 
 #### Isolation (L5)
 
