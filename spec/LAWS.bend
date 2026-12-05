@@ -1299,3 +1299,35 @@ def slack_socket_disconnect_state() -> SlackAuth:
 
 law slack_socket_disconnect_emits:
   {slack_socket_disconnect_state() == SADisconnected{} : SlackAuth}
+
+# ---------------------------------------------------------------------------
+# T-15: not every Socket Mode error is a transport failure
+# ---------------------------------------------------------------------------
+# slack-morphism's error handler also fires for a frame it could not
+# deserialize (a JSON protocol error). Slack adds new event/envelope types
+# regularly, so an unparseable event is harmless: it is IGNORED (counted,
+# logged once per type, no state change, no reconnect). Only a real
+# socket/transport failure reconnects through the backoff ladder above.
+# Rust counterpart: provider_slack::slack_socket_error_class, called from the
+# real error handler in provider-slack/src/morphism.rs (socket_error).
+
+type SlackSocketError is Data:
+  SSEParse{}
+  SSETransport{}
+
+type SlackSocketAction is Data:
+  SSAIgnore{}
+  SSAReconnect{}
+
+def slack_socket_error_class(kind: SlackSocketError) -> SlackSocketAction:
+  match kind:
+    case SSEParse{}:
+      SSAIgnore{}
+    case SSETransport{}:
+      SSAReconnect{}
+
+law slack_unknown_event_ignored:
+  {slack_socket_error_class(SSEParse{}) == SSAIgnore{} : SlackSocketAction}
+
+law slack_socket_error_reconnects:
+  {slack_socket_error_class(SSETransport{}) == SSAReconnect{} : SlackSocketAction}

@@ -19,6 +19,27 @@ Without an app-level token the provider still authenticates and serves history
 on demand, but live Socket Mode events are off. With both tokens it connects
 Socket Mode, and a dropped socket reconnects through the law-gated backoff.
 
+## Socket errors: ignore unknown events, reconnect real failures
+
+slack-morphism routes two very different things through the same error
+handler, so the provider classifies by error type (laws
+`slack_unknown_event_ignored` and `slack_socket_error_reconnects`):
+
+- **Unparseable / unknown event** (`SlackClientProtocolError`): Slack adds
+  event and envelope types all the time. The frame is ignored — counted and
+  logged once per type — with no `AuthChanged` and no reconnect.
+- **Everything else** (Socket Mode / WSS / transport errors): a real failure.
+  The slot goes `Disconnected` and reconnects through the capped backoff.
+
+**Known gap:** slack-morphism 2.34 also self-heals silently on a clean
+WebSocket `Close` and on a ping timeout (`on_disconnect -> restart_client`).
+Its public listener callbacks (`hello`, `command`, `interaction`,
+`push_events`) expose no disconnect hook, so chatmux cannot observe those
+restarts and does not emit `Disconnected`/`Connected` around them — the UI
+simply keeps the current state while the library swaps the socket. If a future
+release adds a disconnect callback, wire it through
+`slack_socket_disconnect_state` and `slack_auth_transition`.
+
 ## Required scopes
 
 Bot token scopes:
