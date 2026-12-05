@@ -1,16 +1,23 @@
 #![deny(unsafe_code)]
 
-//! ChatProvider implementation on top of the `wa-sidecar` Go process.
+//! ChatProvider implementations on top of the `wa-sidecar` Go process, which
+//! serves both WhatsApp and Instagram (BLUEPRINT 8C). The binary name predates
+//! the second platform; keeping it avoids churning the distribution paths.
 //!
-//! BLUEPRINT 8C. The sidecar is spawned lazily (the caller only calls [spawn]
-//! when the WhatsApp platform is activated), with `CREATE_NO_WINDOW` on Windows,
+//! Each platform gets its own supervisor thread and OS process ([spawn] for
+//! WhatsApp, [spawn_instagram] for Instagram), so a crash of one never touches
+//! the other (L5). The sidecar is spawned lazily (the caller only calls
+//! `spawn*` when the platform is activated), with `CREATE_NO_WINDOW` on Windows,
 //! a Job Object with `KILL_ON_JOB_CLOSE`, `PR_SET_PDEATHSIG` + its own process
 //! group on Linux, and the Go stdin-EOF watchdog on every OS.
 //!
 //! If the process exits, the supervisor emits
 //! `ProviderEvent::SidecarCrashed { platform }` and restarts it with a capped
-//! exponential backoff. chat-core's L5 reducer then moves only the WhatsApp auth
-//! slot to `Disconnected`; Telegram and the UI are untouched.
+//! exponential backoff. chat-core's L5 reducer then moves only that platform's
+//! auth slot to `Disconnected`; the other providers and the UI are untouched.
+//!
+//! Instagram logs in with pasted session cookies (no QR). They are persisted by
+//! [`cookies`] with the shared `session-crypto` at-rest scheme before `Start`.
 //!
 //! Distribution: the Go binary is **not** embedded with `include_bytes!`. It is
 //! looked up in this order: `CHATMUX_SIDECAR`, next to the running executable,
@@ -27,6 +34,7 @@ mod win32_job;
 
 use std::ffi::OsString;
 use std::io::BufReader;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -35,13 +43,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chat_core::{
-    AuthState, ChatProvider, ConnectedToken, CoreError, MessageId, Platform, ProviderEvent, RoomId,
-    SidecarCommand,
+    AuthState, ChatProvider, ConnectedToken, CookieJar, CoreError, MessageId, Platform,
+    ProviderEvent, RoomId, SidecarCommand,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use ipc::IpcReader;
+
+mod cookies;
 
 /// Bounded UI <- supervisor and UI -> supervisor channel depth (BLUEPRINT 7D).
 pub const CHANNEL_CAPACITY: usize = 256;
@@ -52,6 +62,24 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// Marker for the WhatsApp platform capability token.
 #[derive(Debug, Clone, Copy)]
 pub struct WhatsAppMark;
+
+/// Marker for the Instagram platform capability token.
+#[derive(Debug, Clone, Copy)]
+pub struct InstagramMark;
+
+/// One supervised OS process per platform (L5). The mark picks the
+/// `ConnectedToken` capability and the wire platform name.
+pub trait PlatformMark: 'static + Clone + std::fmt::Debug {
+    const PLATFORM: Platform;
+}
+
+impl PlatformMark for WhatsAppMark {
+    const PLATFORM: Platform = Platform::WhatsApp;
+}
+
+impl PlatformMark for InstagramMark {
+    const PLATFORM: Platform = Platform::Instagram;
+}
 
 /// Mirrors `SidecarPhase` in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +105,8 @@ pub enum SidecarSignal {
 /// LAW: restart_returns_running
 /// LAW: stop_from_running_is_terminal
 /// LAW: stop_from_backoff_is_terminal
+/// LAW: ig_restart_returns_running
+/// LAW: ig_stop_is_terminal
 pub fn phase_transition(phase: SidecarPhase, signal: SidecarSignal) -> SidecarPhase {
     match phase {
         SidecarPhase::Stopped => SidecarPhase::Stopped,
@@ -109,6 +139,16 @@ pub fn should_attach(phase: Option<SidecarPhase>) -> bool {
     }
 }
 
+/// L5: a supervisor owns exactly one platform, so an event tagged with any
+/// other platform is dropped instead of being mapped through the wrong auth
+/// transition. Mirrors `event_platform_allowed` in `spec/LAWS.bend`.
+///
+/// LAW: sidecar_event_platform_scoped
+/// LAW: sidecar_event_platform_matches
+pub fn event_platform_allowed(owner: Platform, event: Platform) -> bool {
+    owner == event
+}
+
 /// Mirrors `WaAuthSignal` in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhatsAppAuthSignal {
@@ -137,6 +177,34 @@ pub fn whatsapp_auth_transition(_prev: AuthState, signal: WhatsAppAuthSignal) ->
         WhatsAppAuthSignal::PairOk | WhatsAppAuthSignal::RestoredOk => AuthState::Connected,
         WhatsAppAuthSignal::WaError => AuthState::Error,
         WhatsAppAuthSignal::WaOffline => AuthState::Disconnected,
+    }
+}
+
+/// Mirrors `IgAuthSignal` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstagramAuthSignal {
+    NoCookies,
+    CookiesOk,
+    Rejected,
+    Offline,
+}
+
+/// Mirrors `ig_auth_transition` in `spec/LAWS.bend`. Instagram logs in with
+/// pasted cookies: no cookies waits, a confirmed cookie login is the only path
+/// to Connected, a rejected set is Error, and a crash is Disconnected.
+///
+/// LAW: ig_no_cookies_waits
+/// LAW: ig_no_cookies_never_connect
+/// LAW: ig_cookies_connect
+/// LAW: ig_rejected_blocks_send
+/// LAW: ig_crash_disconnects
+/// LAW: ig_crash_blocks_send
+pub fn instagram_auth_transition(_prev: AuthState, signal: InstagramAuthSignal) -> AuthState {
+    match signal {
+        InstagramAuthSignal::NoCookies => AuthState::WaitingForCookies,
+        InstagramAuthSignal::CookiesOk => AuthState::Connected,
+        InstagramAuthSignal::Rejected => AuthState::Error,
+        InstagramAuthSignal::Offline => AuthState::Disconnected,
     }
 }
 
@@ -206,6 +274,8 @@ pub enum SidecarError {
     Io(String),
     #[error("wa-sidecar command queue is full")]
     QueueFull,
+    #[error("cookie store: {0}")]
+    Cookie(String),
     #[error("sidecar state lock is poisoned")]
     Lock,
 }
@@ -287,17 +357,26 @@ fn phase_from_u8(value: u8) -> SidecarPhase {
 }
 
 /// UI-side handle. Cheap to clone; every call enqueues on a bounded channel.
+/// One instance owns exactly one OS process, so an Instagram crash cannot touch
+/// the WhatsApp supervisor (L5).
 #[derive(Debug, Clone)]
-pub struct WhatsAppProvider {
+pub struct SidecarProvider<M: PlatformMark> {
     commands: mpsc::Sender<SidecarCommand>,
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     start: Arc<Mutex<Option<SidecarCommand>>>,
     phase: Arc<AtomicU8>,
+    data_dir: PathBuf,
+    _mark: PhantomData<fn() -> M>,
 }
 
-impl WhatsAppProvider {
+/// WhatsApp's sidecar handle.
+pub type WhatsAppProvider = SidecarProvider<WhatsAppMark>;
+/// Instagram's sidecar handle.
+pub type InstagramProvider = SidecarProvider<InstagramMark>;
+
+impl<M: PlatformMark> SidecarProvider<M> {
     /// Sends an arbitrary protocol command (used by the smoke test).
     pub fn send(&self, command: SidecarCommand) -> Result<(), SidecarError> {
         self.commands
@@ -305,12 +384,46 @@ impl WhatsAppProvider {
             .map_err(|_| SidecarError::QueueFull)
     }
 
-    /// Lazy activation: the caller invokes this only when WhatsApp is selected.
-    /// The command is remembered so a respawned child receives it again.
+    /// Lazy activation: the caller invokes this only when the platform is
+    /// selected. The command is remembered so a respawned child receives it.
     pub fn start(&self, data_dir: &Path) -> Result<(), SidecarError> {
+        self.remember_start(data_dir, None)
+    }
+
+    /// Instagram only: start with the pasted cookie string already in hand.
+    pub fn start_with_cookies(&self, cookies: &str) -> Result<(), SidecarError> {
+        self.remember_start(&self.data_dir, Some(CookieJar::new(cookies)))
+    }
+
+    /// Instagram only: persist the cookies encrypted, then start the backend.
+    /// The plaintext never reaches a log: `CookieJar` has a redacted Debug.
+    pub fn login(&self, cookies: &str) -> Result<(), SidecarError> {
+        cookies::save_cookies(&self.cookie_path(), cookies)
+            .map_err(|error| SidecarError::Cookie(error.to_string()))?;
+        self.start_with_cookies(cookies)
+    }
+
+    /// Instagram only: replay the encrypted cookie file if one exists, else
+    /// start empty and let the sidecar ask the user for cookies.
+    pub fn start_from_store(&self) -> Result<(), SidecarError> {
+        let stored = cookies::load_cookies(&self.cookie_path())
+            .map_err(|error| SidecarError::Cookie(error.to_string()))?;
+        self.remember_start(&self.data_dir, stored.map(CookieJar::new))
+    }
+
+    fn cookie_path(&self) -> PathBuf {
+        self.data_dir.join("instagram.cookies")
+    }
+
+    fn remember_start(
+        &self,
+        data_dir: &Path,
+        cookies: Option<CookieJar>,
+    ) -> Result<(), SidecarError> {
         let command = SidecarCommand::Start {
-            platform: Platform::WhatsApp,
+            platform: M::PLATFORM,
             data_dir: data_dir.to_string_lossy().into_owned(),
+            cookies,
         };
         if let Ok(mut guard) = self.start.lock() {
             *guard = Some(command.clone());
@@ -332,7 +445,7 @@ impl WhatsAppProvider {
         limit: u32,
     ) -> Result<(), SidecarError> {
         self.send(SidecarCommand::FetchHistory {
-            req_id: String::from("wa-history"),
+            req_id: format!("{}-history", M::PLATFORM.as_str()),
             room_id: room,
             before_id,
             limit,
@@ -360,8 +473,8 @@ impl WhatsAppProvider {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Current supervisor phase, used by `ensure_whatsapp` to decide whether a
-    /// fresh supervisor is needed after Stop or a terminal failure.
+    /// Current supervisor phase, used by `ensure_*` to decide whether a fresh
+    /// supervisor is needed after Stop or a terminal failure.
     pub fn phase(&self) -> SidecarPhase {
         phase_from_u8(self.phase.load(Ordering::Relaxed))
     }
@@ -375,8 +488,8 @@ impl WhatsAppProvider {
 static SEND_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// L4: sending is impossible without a `ConnectedToken` issued by chat-core.
-impl ChatProvider for WhatsAppProvider {
-    type Platform = WhatsAppMark;
+impl<M: PlatformMark> ChatProvider for SidecarProvider<M> {
+    type Platform = M;
 
     fn send_text(
         &self,
@@ -384,10 +497,14 @@ impl ChatProvider for WhatsAppProvider {
         room: &RoomId,
         text: &str,
     ) -> Result<(), CoreError> {
-        if token.platform() != Platform::WhatsApp {
+        if token.platform() != M::PLATFORM {
             return Err(CoreError::NotConnected(token.platform()));
         }
-        let req_id = format!("wa-{}", SEND_SEQ.fetch_add(1, Ordering::Relaxed));
+        let req_id = format!(
+            "{}-{}",
+            M::PLATFORM.as_str(),
+            SEND_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         self.commands
             .try_send(SidecarCommand::SendText {
                 req_id,
@@ -395,19 +512,49 @@ impl ChatProvider for WhatsAppProvider {
                 text: text.to_owned(),
                 reply_to: None,
             })
-            .map_err(|_| CoreError::Provider(String::from("wa-sidecar command queue is full")))
+            .map_err(|_| {
+                CoreError::Provider(format!(
+                    "{} sidecar command queue is full",
+                    M::PLATFORM.as_str()
+                ))
+            })
     }
 }
 
-/// Starts the supervisor thread. Returns as soon as the thread owns the process.
+/// Starts the WhatsApp supervisor thread. Returns as soon as the thread owns
+/// the process.
 pub fn spawn(
     config: SidecarConfig,
     events: mpsc::Sender<ProviderEvent>,
     wake: Wake,
 ) -> Result<WhatsAppProvider, SidecarError> {
+    let mut config = config;
+    config.platform = Platform::WhatsApp;
+    spawn_for(config, events, wake)
+}
+
+/// Starts the Instagram supervisor thread. A separate process from WhatsApp, so
+/// a crash on one platform never touches the other (L5).
+pub fn spawn_instagram(
+    config: SidecarConfig,
+    events: mpsc::Sender<ProviderEvent>,
+    wake: Wake,
+) -> Result<InstagramProvider, SidecarError> {
+    let mut config = config;
+    config.platform = Platform::Instagram;
+    spawn_for(config, events, wake)
+}
+
+/// Starts one supervisor thread for the platform selected by `M`.
+pub fn spawn_for<M: PlatformMark>(
+    config: SidecarConfig,
+    events: mpsc::Sender<ProviderEvent>,
+    wake: Wake,
+) -> Result<SidecarProvider<M>, SidecarError> {
     if !config.binary.is_file() {
         return Err(SidecarError::BinaryNotFound);
     }
+    let data_dir = config.data_dir.clone();
     let (commands, command_rx) = mpsc::channel::<SidecarCommand>(CHANNEL_CAPACITY);
     let child = Arc::new(Mutex::new(None));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -428,17 +575,19 @@ pub fn spawn(
         phase: phase.clone(),
     };
     thread::Builder::new()
-        .name(String::from("wa-sidecar-supervisor"))
+        .name(format!("{}-sidecar-supervisor", M::PLATFORM.as_str()))
         .spawn(move || supervisor.run(command_rx))
         .map_err(|error| SidecarError::Io(error.to_string()))?;
 
-    Ok(WhatsAppProvider {
+    Ok(SidecarProvider {
         commands,
         child,
         stopping,
         dropped,
         start,
         phase,
+        data_dir,
+        _mark: PhantomData,
     })
 }
 
@@ -676,42 +825,41 @@ impl Supervisor {
     }
 
     fn send(&mut self, auth: &mut AuthState, event: ProviderEvent) -> bool {
+        // L5: drop any event the sidecar tagged with another platform before it
+        // can reach this platform's auth transition or the core reducer.
+        let source = event.platform();
+        if !event_platform_allowed(self.config.platform, source) {
+            eprintln!(
+                "provider-sidecar: dropped {} event from the {} supervisor",
+                source.as_str(),
+                self.config.platform.as_str()
+            );
+            return true;
+        }
         let event = match event {
             ProviderEvent::AuthChanged {
-                platform: Platform::WhatsApp,
+                platform,
                 state,
                 detail,
-            } => {
-                let signal = match state {
-                    AuthState::WaitingForQr => Some(WhatsAppAuthSignal::QrWait),
-                    AuthState::Connected => match detail.as_deref() {
-                        Some("pair_success") => Some(WhatsAppAuthSignal::PairOk),
-                        Some("restored_session") => Some(WhatsAppAuthSignal::RestoredOk),
-                        // A bare Connected without a sidecar signal is not
-                        // allowed to issue a ConnectedToken (L4).
-                        _ => None,
-                    },
-                    AuthState::Error => Some(WhatsAppAuthSignal::WaError),
-                    AuthState::Disconnected => Some(WhatsAppAuthSignal::WaOffline),
-                    _ => None,
-                };
-                match signal {
-                    Some(signal) => {
-                        *auth = whatsapp_auth_transition(*auth, signal);
-                        ProviderEvent::AuthChanged {
-                            platform: Platform::WhatsApp,
-                            state: *auth,
-                            detail,
-                        }
-                    }
-                    None => {
-                        eprintln!(
-                            "provider-sidecar: dropped WhatsApp Connected without pair/restored signal"
-                        );
-                        return true;
+            } => match self.next_auth(*auth, state, detail.as_deref()) {
+                Some(next) => {
+                    *auth = next;
+                    ProviderEvent::AuthChanged {
+                        platform,
+                        state: *auth,
+                        detail,
                     }
                 }
-            }
+                None => {
+                    // L4: a bare Connected without a sidecar signal is not
+                    // allowed to issue a ConnectedToken.
+                    eprintln!(
+                        "provider-sidecar: dropped {} Connected without its signal",
+                        platform.as_str()
+                    );
+                    return true;
+                }
+            },
             other => other,
         };
         if self.events.blocking_send(event).is_err() {
@@ -721,25 +869,60 @@ impl Supervisor {
         true
     }
 
-    fn emit_auth_signal(
-        &mut self,
-        auth: &mut AuthState,
-        signal: WhatsAppAuthSignal,
-        detail: Option<String>,
-    ) {
-        *auth = whatsapp_auth_transition(*auth, signal);
-        let _ = self.events.blocking_send(ProviderEvent::AuthChanged {
-            platform: self.config.platform,
-            state: *auth,
-            detail,
-        });
-        (self.wake)();
+    /// Map one sidecar AuthChanged onto the platform's pure transition. Only
+    /// signals the Go sidecar actually emits are accepted.
+    fn next_auth(
+        &self,
+        prev: AuthState,
+        state: AuthState,
+        detail: Option<&str>,
+    ) -> Option<AuthState> {
+        match self.config.platform {
+            Platform::WhatsApp => {
+                let signal = match state {
+                    AuthState::WaitingForQr => Some(WhatsAppAuthSignal::QrWait),
+                    AuthState::Connected => match detail {
+                        Some("pair_success") => Some(WhatsAppAuthSignal::PairOk),
+                        Some("restored_session") => Some(WhatsAppAuthSignal::RestoredOk),
+                        _ => None,
+                    },
+                    AuthState::Error => Some(WhatsAppAuthSignal::WaError),
+                    AuthState::Disconnected => Some(WhatsAppAuthSignal::WaOffline),
+                    _ => None,
+                };
+                signal.map(|signal| whatsapp_auth_transition(prev, signal))
+            }
+            Platform::Instagram => {
+                let signal = match state {
+                    AuthState::WaitingForCookies => Some(InstagramAuthSignal::NoCookies),
+                    AuthState::Connected => match detail {
+                        Some("cookie_login") => Some(InstagramAuthSignal::CookiesOk),
+                        _ => None,
+                    },
+                    AuthState::Error => Some(InstagramAuthSignal::Rejected),
+                    AuthState::Disconnected => Some(InstagramAuthSignal::Offline),
+                    _ => None,
+                };
+                signal.map(|signal| instagram_auth_transition(prev, signal))
+            }
+            _ => None,
+        }
     }
 
     fn emit_crash(&mut self, auth: &mut AuthState) {
-        // The auth transition mirrors `wa_crash_disconnects`; SidecarCrashed is
-        // the L5 fault signal the core reducer handles.
-        self.emit_auth_signal(auth, WhatsAppAuthSignal::WaOffline, None);
+        // The auth transition mirrors `wa_crash_disconnects` /
+        // `ig_crash_disconnects`; SidecarCrashed is the L5 fault signal the core
+        // reducer handles.
+        *auth = match self.config.platform {
+            Platform::WhatsApp => whatsapp_auth_transition(*auth, WhatsAppAuthSignal::WaOffline),
+            Platform::Instagram => instagram_auth_transition(*auth, InstagramAuthSignal::Offline),
+            _ => AuthState::Disconnected,
+        };
+        let _ = self.events.blocking_send(ProviderEvent::AuthChanged {
+            platform: self.config.platform,
+            state: *auth,
+            detail: None,
+        });
         let _ = self.events.blocking_send(ProviderEvent::SidecarCrashed {
             platform: self.config.platform,
         });

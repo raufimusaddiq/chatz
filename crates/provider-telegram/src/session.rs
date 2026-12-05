@@ -17,7 +17,6 @@
 //! Writes are atomic (sibling temp file + `sync_all` + rename) and no key
 //! material is ever formatted.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -26,6 +25,7 @@ use grammers_client::session::types::{
 };
 use grammers_client::session::{BoxFuture, Session, SessionData};
 use serde::{Deserialize, Serialize};
+use session_crypto::AtRestError;
 
 /// Marks an encrypted session and lets a legacy plaintext JSON file be detected
 /// unambiguously.
@@ -33,20 +33,10 @@ const MAGIC: &[u8] = b"CHMXTGS1";
 
 /// Backend marker written after [`MAGIC`]. A file from another OS store gets a
 /// clear error instead of being misread.
-#[cfg(windows)]
-const BACKEND: u8 = b'D';
-#[cfg(not(windows))]
-const BACKEND: u8 = b'K';
+const BACKEND: u8 = session_crypto::BACKEND;
 
 /// Keychain entry used on Linux/macOS. The value is a 32-byte key as hex.
-#[cfg(not(windows))]
-const KEYRING_SERVICE: &str = "ChatMux";
-#[cfg(not(windows))]
 const KEYRING_USER: &str = "telegram-session";
-
-/// Nonce length for XChaCha20-Poly1305.
-#[cfg(not(windows))]
-const NONCE_LEN: usize = 24;
 
 /// Errors from the encrypted session file. No variant carries key material.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +53,17 @@ pub enum SessionFileError {
     Crypto(String),
     #[error("session key store: {0}")]
     KeyStore(String),
+}
+
+impl From<AtRestError> for SessionFileError {
+    fn from(error: AtRestError) -> Self {
+        match error {
+            AtRestError::Io(message) => Self::Io(message),
+            AtRestError::Format(message) => Self::Format(message),
+            AtRestError::Crypto(message) => Self::Crypto(message),
+            AtRestError::KeyStore(message) => Self::KeyStore(message),
+        }
+    }
 }
 
 /// Serializable snapshot of everything grammers needs to resume a login.
@@ -157,9 +158,7 @@ pub(crate) fn next_session_file(
 /// `session_load_fails_keeps_file`: a failed load/decrypt must leave the stored
 /// state exactly as observed. Returns that state only when it equals `observed`;
 /// otherwise a state-machine error, so a failure can never silently rewrite it.
-fn failed_load_state(
-    observed: SessionFileState,
-) -> Result<SessionFileState, SessionFileError> {
+fn failed_load_state(observed: SessionFileState) -> Result<SessionFileState, SessionFileError> {
     let failed = next_session_file(observed, SessionFileEvent::LoadFails);
     if failed == observed {
         Ok(failed)
@@ -312,11 +311,11 @@ impl Session for FileSession {
 /// Mirrors `session_save_encrypts` in `spec/LAWS.bend`: the result is always
 /// `SessionFileState::Encrypted`, never plaintext.
 pub fn save_session(path: &Path, plaintext: &[u8]) -> Result<(), SessionFileError> {
-    let mut file_bytes = Vec::with_capacity(MAGIC.len().saturating_add(plaintext.len() + 64));
-    file_bytes.extend_from_slice(MAGIC);
-    file_bytes.push(BACKEND);
-    file_bytes.extend_from_slice(&encrypt(plaintext)?);
-    write_atomic(path, &file_bytes)
+    let header = aad();
+    let mut file_bytes = Vec::with_capacity(header.len().saturating_add(plaintext.len() + 64));
+    file_bytes.extend_from_slice(&header);
+    file_bytes.extend_from_slice(&session_crypto::encrypt(plaintext, KEYRING_USER, &header)?);
+    session_crypto::write_atomic(path, &file_bytes).map_err(SessionFileError::from)
 }
 
 /// Read and decrypt a session. Returns `None` only when the file does not
@@ -341,7 +340,8 @@ pub fn load_session(path: &Path) -> Result<Option<Vec<u8>>, SessionFileError> {
 
     let observed = if bytes.strip_prefix(MAGIC).is_some() {
         SessionFileState::Encrypted
-    } else if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| value.is_object())
+    } else if serde_json::from_slice::<serde_json::Value>(&bytes)
+        .is_ok_and(|value| value.is_object())
     {
         SessionFileState::Plain
     } else {
@@ -359,13 +359,13 @@ pub fn load_session(path: &Path) -> Result<Option<Vec<u8>>, SessionFileError> {
                 let payload = bytes.strip_prefix(MAGIC).ok_or_else(|| {
                     SessionFileError::Format(String::from("encrypted session is truncated"))
                 })?;
-                match decrypt(payload) {
+                match session_crypto::decrypt(payload, KEYRING_USER, &aad()) {
                     Ok(plain) => Ok(Some(plain)),
                     Err(error) => {
                         // `session_load_fails_keeps_file`: observe the same
                         // state and write nothing.
                         failed_load_state(observed)?;
-                        Err(error)
+                        Err(error.into())
                     }
                 }
             }
@@ -399,188 +399,11 @@ pub fn load_session(path: &Path) -> Result<Option<Vec<u8>>, SessionFileError> {
     }
 }
 
-#[cfg(windows)]
-fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    windows_dpapi::encrypt_data(plaintext, windows_dpapi::Scope::User, None)
-        .map_err(|error| SessionFileError::Crypto(format!("DPAPI encrypt failed: {error}")))
-}
-
-#[cfg(windows)]
-fn decrypt(payload: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    let (backend, protected) = payload
-        .split_first()
-        .ok_or_else(|| SessionFileError::Format(String::from("encrypted session is truncated")))?;
-    if *backend != BACKEND {
-        return Err(SessionFileError::Format(String::from(
-            "session was encrypted with a different OS key store; refusing to overwrite it",
-        )));
-    }
-    windows_dpapi::decrypt_data(protected, windows_dpapi::Scope::User, None).map_err(|error| {
-        SessionFileError::Crypto(format!(
-            "DPAPI decrypt failed (wrong Windows user/machine or corrupted file): {error}"
-        ))
-    })
-}
-
 /// Header bytes authenticated as AEAD associated data, so tampering with the
 /// magic or backend byte makes decryption fail instead of being accepted.
-#[cfg(not(windows))]
 fn aad() -> Vec<u8> {
     let mut header = Vec::with_capacity(MAGIC.len().saturating_add(1));
     header.extend_from_slice(MAGIC);
     header.push(BACKEND);
     header
-}
-
-#[cfg(not(windows))]
-fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    use chacha20poly1305::aead::{Aead, Payload};
-    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-
-    let key = keyring_key()?;
-    let cipher = XChaCha20Poly1305::new(&key.into());
-    let mut nonce = [0_u8; NONCE_LEN];
-    getrandom::getrandom(&mut nonce)
-        .map_err(|error| SessionFileError::Crypto(format!("session nonce: {error}")))?;
-    let header = aad();
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: &header,
-            },
-        )
-        .map_err(|_| SessionFileError::Crypto(String::from("session encryption failed")))?;
-
-    let mut payload = Vec::with_capacity(NONCE_LEN.saturating_add(ciphertext.len()));
-    payload.extend_from_slice(&nonce);
-    payload.extend_from_slice(&ciphertext);
-    Ok(payload)
-}
-
-#[cfg(not(windows))]
-fn decrypt(payload: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    use chacha20poly1305::aead::{Aead, Payload};
-    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-
-    let (backend, rest) = payload
-        .split_first()
-        .ok_or_else(|| SessionFileError::Format(String::from("encrypted session is truncated")))?;
-    if *backend != BACKEND {
-        return Err(SessionFileError::Format(String::from(
-            "session was encrypted with a different OS key store; refusing to overwrite it",
-        )));
-    }
-    let nonce = rest
-        .get(..NONCE_LEN)
-        .ok_or_else(|| SessionFileError::Format(String::from("encrypted session is truncated")))?;
-    let ciphertext = rest
-        .get(NONCE_LEN..)
-        .ok_or_else(|| SessionFileError::Format(String::from("encrypted session is truncated")))?;
-    let key = keyring_key()?;
-    let cipher = XChaCha20Poly1305::new(&key.into());
-    let header = aad();
-    cipher
-        .decrypt(
-            XNonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad: &header,
-            },
-        )
-        .map_err(|_| {
-            SessionFileError::Crypto(String::from(
-                "session decrypt failed (wrong OS keychain key or corrupted file); refusing to overwrite it",
-            ))
-        })
-}
-
-#[cfg(not(windows))]
-fn keyring_key() -> Result<[u8; 32], SessionFileError> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|error| SessionFileError::KeyStore(format!("open OS keychain: {error}")))?;
-    match entry.get_password() {
-        Ok(hex) => decode_key(&hex),
-        Err(keyring::Error::NoEntry) => {
-            let mut key = [0_u8; 32];
-            getrandom::getrandom(&mut key)
-                .map_err(|error| SessionFileError::KeyStore(format!("session key: {error}")))?;
-            entry
-                .set_password(&encode_hex(&key))
-                .map_err(|error| {
-                    SessionFileError::KeyStore(format!("store session key: {error}"))
-                })?;
-            Ok(key)
-        }
-        Err(error) => Err(SessionFileError::KeyStore(format!(
-            "read OS keychain key: {error}"
-        ))),
-    }
-}
-
-#[cfg(not(windows))]
-fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn decode_key(hex: &str) -> Result<[u8; 32], SessionFileError> {
-    let raw = hex.as_bytes();
-    if raw.len() != 64 {
-        return Err(SessionFileError::KeyStore(String::from(
-            "OS keychain key is not 32 bytes",
-        )));
-    }
-    let mut key = Vec::with_capacity(32);
-    for pair in raw.chunks(2) {
-        let (high, low) = match pair {
-            [high, low] => (*high, *low),
-            _ => {
-                return Err(SessionFileError::KeyStore(String::from(
-                    "OS keychain key is malformed",
-                )));
-            }
-        };
-        key.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
-    }
-    key.try_into()
-        .map_err(|_| SessionFileError::KeyStore(String::from("OS keychain key is not 32 bytes")))
-}
-
-#[cfg(not(windows))]
-fn hex_nibble(byte: u8) -> Result<u8, SessionFileError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(SessionFileError::KeyStore(String::from(
-            "OS keychain key is not hex",
-        ))),
-    }
-}
-
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), SessionFileError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| SessionFileError::Io(error.to_string()))?;
-    }
-    let tmp = path.with_extension("session.tmp");
-    {
-        let mut file =
-            std::fs::File::create(&tmp).map_err(|error| SessionFileError::Io(error.to_string()))?;
-        file.write_all(data)
-            .map_err(|error| SessionFileError::Io(error.to_string()))?;
-        file.sync_all()
-            .map_err(|error| SessionFileError::Io(error.to_string()))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|error| SessionFileError::Io(error.to_string()))
 }

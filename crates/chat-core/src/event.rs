@@ -3,6 +3,7 @@
 //! the JSON shapes in BLUEPRINT section 8B.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 
@@ -27,6 +28,7 @@ pub enum AuthState {
     WaitingForPhone,
     WaitingForCode,
     WaitingForPassword,
+    WaitingForCookies,
     Connected,
     Error,
 }
@@ -84,6 +86,22 @@ pub enum ProviderEvent {
     },
 }
 
+impl ProviderEvent {
+    /// The platform this event belongs to. L5: a supervisor accepts only its
+    /// own platform's events, so this is the scope key it checks.
+    pub fn platform(&self) -> Platform {
+        match self {
+            Self::AuthChanged { platform, .. }
+            | Self::MessageStatusUpdated { platform, .. }
+            | Self::Typing { platform, .. }
+            | Self::HistoryFetchDone { platform, .. }
+            | Self::SidecarCrashed { platform } => *platform,
+            Self::RoomUpserted { room } => room.platform,
+            Self::MessageReceived { message } => message.platform(),
+        }
+    }
+}
+
 /// Every input to the single-owner reducer: provider events plus UI-side
 /// actions. Keeping one enum means `AppState` has exactly one mutation entry
 /// point, so the UI can never reach a setter directly.
@@ -127,6 +145,29 @@ impl From<ProviderEvent> for AppAction {
     }
 }
 
+/// Instagram session cookies in the wire format the sidecar parses
+/// (`name=value; name=value`). The inner string is private and Debug is
+/// redacted, so cookies cannot leak through a log or a panic message.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CookieJar(String);
+
+impl CookieJar {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CookieJar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CookieJar(<redacted>)")
+    }
+}
+
 /// Commands written by core to the Go sidecar's stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -134,6 +175,10 @@ pub enum SidecarCommand {
     Start {
         platform: Platform,
         data_dir: String,
+        /// Instagram session cookies, pasted by the user. Redacted Debug so a
+        /// stray log line can never print them; serialized as a plain string.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cookies: Option<CookieJar>,
     },
     SendText {
         req_id: String,

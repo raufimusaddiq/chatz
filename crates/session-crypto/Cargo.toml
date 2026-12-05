@@ -1,0 +1,22 @@
+[package]
+name = "session-crypto"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2"
+
+# Windows: OS-managed DPAPI user-scope encryption via a safe wrapper (no FFI
+# here; the crate hides the unsafe Win32 calls).
+[target.'cfg(windows)'.dependencies]
+windows-dpapi = "0.2"
+
+# Linux/macOS: the OS keychain stores the symmetric key; XChaCha20-Poly1305
+# encrypts the file. Both crates are safe Rust.
+[target.'cfg(not(windows))'.dependencies]
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "sync-secret-service", "crypto-rust"] }

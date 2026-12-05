@@ -208,6 +208,14 @@ def Laws.auth_input_connected_only_if_connected(curr, input):
           {==}
         case Laws.Password{}:
           {==}
+    case Laws.WaitingForCookies{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
     case Laws.Connected{}:
       match input:
         case Laws.Phone{}:
@@ -272,6 +280,11 @@ def Laws.isolation_crashed_disconnects(s):
 def Laws.isolation_other_untouched(s):
   match s:
     case Laws.MkSlots{a, +b}:
+      {==}
+
+def Laws.ig_crash_leaves_whatsapp(s):
+  match s:
+    case Laws.MkSlots{a, b}:
       {==}
 
 # ---------------------------------------------------------------------------
@@ -529,6 +542,38 @@ def Laws.wa_crash_blocks_send():
   {==}
 
 def Laws.wa_connected_not_from_qr():
+  {==}
+
+# T-14: Instagram cookie login and lifecycle.
+def Laws.ig_no_cookies_waits():
+  {==}
+
+def Laws.ig_no_cookies_never_connect():
+  {==}
+
+def Laws.ig_cookies_connect():
+  {==}
+
+def Laws.ig_rejected_blocks_send():
+  {==}
+
+def Laws.ig_crash_disconnects():
+  {==}
+
+def Laws.ig_crash_blocks_send():
+  {==}
+
+def Laws.ig_restart_returns_running():
+  {==}
+
+def Laws.ig_stop_is_terminal():
+  {==}
+
+# T-14 fix: a supervisor drops events tagged with another platform.
+def Laws.sidecar_event_platform_scoped():
+  {==}
+
+def Laws.sidecar_event_platform_matches():
   {==}
 
 # Bounded NDJSON reader (kept from the original Phase 3 section).
