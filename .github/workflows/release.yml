@@ -7,9 +7,19 @@ name: release
 # Dry run: Actions -> Run workflow with publish=false. It builds and packages
 # everything and uploads workflow artifacts, but creates no Release. On a fork
 # the secrets are absent, so it builds unbaked and warns.
+#
+# pull_request is a packaging dry run before a release change reaches main: it
+# builds and packages on every OS with NO secrets (unbaked on purpose), uploads
+# the artifacts, and never publishes.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/installer/**"
+      - "crates/app-ui/build.rs"
+      - "crates/provider-sidecar/src/binary.rs"
   workflow_dispatch:
     inputs:
       publish:
@@ -49,6 +59,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    # PR runs are a packaging dry run: never read secrets there. On tag and
+    # workflow_dispatch runs the release secrets are baked at compile time.
+    env:
+      CHATZ_TG_API_ID: ${{ github.event_name != 'pull_request' && secrets.CHATZ_TG_API_ID || '' }}
+      CHATZ_TG_API_HASH: ${{ github.event_name != 'pull_request' && secrets.CHATZ_TG_API_HASH || '' }}
+      CHATZ_SLACK_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_CLIENT_ID || '' }}
+      CHATZ_SLACK_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_CLIENT_SECRET || '' }}
+      CHATZ_SLACK_APP_TOKEN: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_APP_TOKEN || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,26 +139,19 @@ jobs:
       # unbaked, with a loud warning so a real release is obviously wrong.
       - name: Warn when credentials are missing
         shell: bash
-        env:
-          TG_ID: ${{ secrets.CHATZ_TG_API_ID }}
-          TG_HASH: ${{ secrets.CHATZ_TG_API_HASH }}
-          SLACK_ID: ${{ secrets.CHATZ_SLACK_CLIENT_ID }}
-          SLACK_SECRET: ${{ secrets.CHATZ_SLACK_CLIENT_SECRET }}
         run: |
-          if [ -z "$TG_ID" ] || [ -z "$TG_HASH" ]; then
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "::notice::pull_request packaging dry run: building unbaked on purpose (no secrets)"
+          fi
+          if [ -z "$CHATZ_TG_API_ID" ] || [ -z "$CHATZ_TG_API_HASH" ]; then
             echo "::warning::CHATZ_TG_API_ID/CHATZ_TG_API_HASH not set: this build has NO baked Telegram credentials"
           fi
-          if [ -z "$SLACK_ID" ] || [ -z "$SLACK_SECRET" ]; then
-            echo "::warning::CHATZ_SLACK_CLIENT_ID/CHATZ_SLACK_CLIENT_SECRET not set: this build has NO baked Slack app credentials"
+          if [ -z "$CHATZ_SLACK_CLIENT_ID" ] || [ -z "$CHATZ_SLACK_CLIENT_SECRET" ] || [ -z "$CHATZ_SLACK_APP_TOKEN" ]; then
+            echo "::warning::CHATZ_SLACK_CLIENT_ID/CHATZ_SLACK_CLIENT_SECRET/CHATZ_SLACK_APP_TOKEN not set: this build has NO baked Slack app credentials"
           fi
 
       - name: Build (release, embedded sidecar + baked keys)
         shell: bash
-        env:
-          CHATZ_TG_API_ID: ${{ secrets.CHATZ_TG_API_ID }}
-          CHATZ_TG_API_HASH: ${{ secrets.CHATZ_TG_API_HASH }}
-          CHATZ_SLACK_CLIENT_ID: ${{ secrets.CHATZ_SLACK_CLIENT_ID }}
-          CHATZ_SLACK_CLIENT_SECRET: ${{ secrets.CHATZ_SLACK_CLIENT_SECRET }}
         run: cargo build --release -p app-ui
 
       - name: Package (Windows installer)
@@ -215,12 +226,14 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
   release:
     needs: build
     # A tag push publishes; workflow_dispatch only when publish=true. A dry run
-    # stops here, with the packaged artifacts left on the run.
-    if: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || inputs.publish }}
+    # (including every pull_request) stops here, with the packaged artifacts
+    # left on the run.
+    if: ${{ github.event_name != 'pull_request' && ((github.event_name == 'push' && github.ref_type == 'tag') || inputs.publish) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

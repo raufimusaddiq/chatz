@@ -74,8 +74,21 @@ Resolution order is runtime env `TG_API_ID`/`TG_API_HASH`, then
 `%APPDATA%\ChatMux\telegram.json`, then the baked pair; the first two are
 developer overrides. A build without baked values still works for developers,
 and its Telegram panel says the build has no app credentials. See
-[provider-telegram](crates/provider-telegram/README.md). GitHub Actions secrets
-can set the same two variables later.
+[provider-telegram](crates/provider-telegram/README.md).
+
+### Release secrets
+
+`.github/workflows/release.yml` bakes these from GitHub Actions secrets (never
+echoed, never committed). A build with any of them missing still works and says
+so loudly in the log; only official releases carry all five:
+
+| Secret | Purpose |
+|---|---|
+| `CHATZ_TG_API_ID` | Telegram app id (from https://my.telegram.org) |
+| `CHATZ_TG_API_HASH` | Telegram app hash |
+| `CHATZ_SLACK_CLIENT_ID` | Slack OAuth app client id (T-17) |
+| `CHATZ_SLACK_CLIENT_SECRET` | Slack OAuth app client secret (T-17) |
+| `CHATZ_SLACK_APP_TOKEN` | Slack Socket Mode app-level token (T-17) |
 
 ## Instagram DM / Messenger
 
