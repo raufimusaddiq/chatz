@@ -65,10 +65,9 @@ impl RoomState {
         let key = (message.timestamp(), id.clone());
         let is_from_me = message.is_from_me();
 
-        // On an existing id, keep the stored message (and therefore its status)
-        // and refresh only payload fields. A replayed MessageReceived must not
-        // regress Read/Delivered/Sent (L1); only MessageStatusUpdated advances
-        // status, through advance_status.
+        // On an existing id, refresh only payload fields and offer the incoming
+        // status to the monotonic transition (never assign it). A replay must
+        // not regress Read/Delivered/Sent (L1); it may only move forward.
         let previous = self
             .index
             .remove(&id)
@@ -77,6 +76,9 @@ impl RoomState {
         let stored = match previous {
             Some(mut old) => {
                 old.refresh_content(message.content().clone(), key.0);
+                // L1: the incoming status is only offered to the monotonic
+                // transition, never assigned, so terminal states hold.
+                old.advance_status(message.status());
                 old
             }
             None => message,

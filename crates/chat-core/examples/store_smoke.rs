@@ -101,17 +101,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         message_id: id.clone(),
         status: MessageStatus::Read,
     });
+    let unread_before = state.unread_count(platform, &room);
     state.reduce(ProviderEvent::MessageReceived {
         message: first.clone(),
     });
-    let ram_status = state
+    let room_state = state
         .room(platform, &room)
-        .and_then(|room_state| room_state.messages().find(|stored| stored.id() == &id))
+        .ok_or_else(|| String::from("RAM reducer lost the room on replay"))?;
+    let count = room_state.messages().count();
+    if count != 1 {
+        return Err(format!("L2 RAM failed: replayed message duplicated, got {count} rows").into());
+    }
+    let ram_status = room_state
+        .messages()
+        .find(|stored| stored.id() == &id)
         .map(UnifiedMessage::status)
         .ok_or_else(|| String::from("RAM reducer dropped the replayed message"))?;
     if ram_status != MessageStatus::Read {
         return Err(format!(
             "L1 RAM failed: replayed message status is {ram_status:?}, expected Read"
+        )
+        .into());
+    }
+    let unread_after = state.unread_count(platform, &room);
+    if unread_after != unread_before {
+        return Err(format!(
+            "L3 RAM failed: replay changed unread {unread_before} -> {unread_after}"
         )
         .into());
     }
