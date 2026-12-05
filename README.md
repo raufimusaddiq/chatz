@@ -14,7 +14,7 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 | 1 | UI skeleton (rune), mock data | done |
 | 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9]) | in progress |
 | 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
-| 4 | Search, notifications, tray, Slack; Instagram DM via the same Go sidecar (T-14) | done |
+| 4 | Search, notifications, tray, Slack (one-click OAuth sign-in, T-17); Instagram DM via the same Go sidecar (T-14) | done |
 
 ## Install
 
@@ -105,6 +105,22 @@ so loudly in the log; only official releases carry all of them:
 
 Without the two `WINDOWS_CERT_*` secrets the Windows build is still signed, but
 with a per-release ephemeral self-signed certificate (public `.cer` attached).
+
+## Slack sign-in
+
+Slack is one button: **Sign in with Slack**. The app opens the system browser,
+finishes OAuth v2 on a one-shot `127.0.0.1` loopback redirect, verifies a random
+`state`, and stores the resulting tokens encrypted with the same
+`session-crypto` scheme as the Telegram session (own magic and keyring entry).
+End users do not create a Slack app and do not set env vars.
+
+The developer's Slack app identity (client id/secret and the Socket Mode
+app-level token) is baked into release builds from
+`CHATZ_SLACK_CLIENT_ID` / `CHATZ_SLACK_CLIENT_SECRET` /
+`CHATZ_SLACK_APP_TOKEN`, exactly like the Telegram credentials. The one-time
+app creation, redirect URL, scopes and secrets are documented in
+[provider-slack](crates/provider-slack/README.md). Runtime env
+(`SLACK_CLIENT_ID`, …) and `slack.json` are developer overrides only.
 
 ## Instagram DM / Messenger
 
