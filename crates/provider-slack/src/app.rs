@@ -26,8 +26,8 @@ const BAKED_CLIENT_ID: Option<&str> = option_env!("CHATZ_SLACK_CLIENT_ID");
 const BAKED_CLIENT_SECRET: Option<&str> = option_env!("CHATZ_SLACK_CLIENT_SECRET");
 const BAKED_APP_TOKEN: Option<&str> = option_env!("CHATZ_SLACK_APP_TOKEN");
 
-/// Slack's OAuth v2 authorize endpoint. The redirect is a loopback address the
-/// app listens on for exactly one request.
+/// Slack's OAuth v2 authorize endpoint. The redirect is the HTTPS relay page,
+/// which forwards to the loopback listener for exactly one request.
 pub const AUTHORIZE_URL: &str = "https://slack.com/oauth/v2/authorize";
 
 /// Failures resolving the developer app identity.
@@ -92,7 +92,8 @@ pub struct SlackAppConfig {
     pub(crate) authorize_url: String,
     /// Testing only: point the token exchange at a fake loopback server.
     pub(crate) api_base_url: Option<String>,
-    /// Relay page (release default) or direct loopback redirect.
+    /// Relay page (the default in every build) or direct loopback redirect
+    /// (explicit dev opt-in for a separate app with loopback URLs registered).
     pub(crate) redirect_mode: RedirectMode,
 }
 
@@ -134,7 +135,9 @@ impl SlackAppConfig {
         self
     }
 
-    /// Override the redirect target (developer fallback and the offline smoke).
+    /// Override the redirect target (offline smoke; a dev-only loopback opt-in
+    /// that needs a separate Slack app with loopback URLs registered). Never
+    /// the default.
     pub fn with_redirect_mode(mut self, mode: RedirectMode) -> Self {
         self.redirect_mode = mode;
         self

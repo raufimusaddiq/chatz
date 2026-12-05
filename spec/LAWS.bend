@@ -2811,6 +2811,23 @@ def redirect_pair(+relay: Bool, +port: Nat) -> RedirectPair:
 law redirect_uri_consistent:
   {redirect_pair(True{}, 53682n) == MkRedirectPair{RTRelay{}, RTRelay{}} : RedirectPair}
 
+# T-23: Slack's public app has no loopback redirect URLs registered, so the
+# relay is the only redirect every build may send. The direct loopback mode is
+# an explicit dev-only opt-in for a separate Slack app; it is never the default.
+type RedirectDefault is Data:
+  RDDefaultRelay{}
+
+def default_redirect_mode(debug: Bool) -> RedirectDefault:
+  match debug:
+    case True{}:
+      RDDefaultRelay{}
+    case False{}:
+      RDDefaultRelay{}
+
+law redirect_default_relay:
+  for debug: Bool
+  {default_redirect_mode(debug) == RDDefaultRelay{} : RedirectDefault}
+
 law slack_release_ignores_overrides:
   for env: Bool
   for file: Bool

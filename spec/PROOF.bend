@@ -1191,3 +1191,10 @@ def Laws.state_carries_bound_port():
 
 def Laws.redirect_uri_consistent():
   {==}
+
+def Laws.redirect_default_relay(debug):
+  match debug:
+    case True{}:
+      {==}
+    case False{}:
+      {==}

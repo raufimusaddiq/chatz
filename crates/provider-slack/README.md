@@ -46,16 +46,27 @@ mismatch/timeout errors, the one-shot listener, and the sign-out path.
 Do this once per Slack app; end users never see it.
 
 1. Create an app at <https://api.slack.com/apps>.
-2. **OAuth & Permissions**: register the HTTPS relay as the redirect URL:
+2. **OAuth & Permissions**: register **only** the HTTPS relay as the redirect
+   URL:
 
    ```
    https://raufimusaddiq.github.io/chatz/slack-callback/
    ```
 
-   Public distribution requires HTTPS; the loopback redirect is only Slack's
-   local exception. Keep the five loopback redirects registered for developer
-   builds (debug defaults to direct loopback). Slack matches the redirect URI
-   byte-for-byte, including the port:
+   The public app (`A0CPNPTU59T`) has public distribution active and **no**
+   loopback redirect URLs registered — Slack removed the `http://127.0.0.1`
+   exception for it. Every build, debug included, sends the relay URL to both
+   authorize and exchange; the same computed value is used, so Slack's
+   byte-for-byte match cannot drift (law `redirect_default_relay`). PKCE S256 is
+   enabled on the Slack app permanently, so leave it on.
+
+   The app tries the loopback ports in order on `127.0.0.1` only and uses the
+   first free one. If all five are busy it shows an error; close the other app
+   and retry.
+
+   **Direct loopback (dev only):** if you really want the local redirect, make a
+   **separate** dev Slack app, enable PKCE, and register the five loopback
+   redirects there (Slack matches byte-for-byte, including the port):
 
    ```
    http://127.0.0.1:53682/callback
@@ -65,10 +76,9 @@ Do this once per Slack app; end users never see it.
    http://127.0.0.1:53686/callback
    ```
 
-   The app tries the loopback ports in order on `127.0.0.1` only and uses the
-   first free one. If all five are busy it shows an error; close the other app
-   and retry. Release builds send the relay URL to both authorize and exchange;
-   the same computed value is used, so Slack's byte match cannot drift.
+   Then build with `RedirectMode::Loopback` via
+   `SlackAppConfig::with_redirect_mode`. This is not a supported production
+   path and is off by default.
 
    The relay page is `docs/slack-callback/index.html`, served by GitHub Pages
    from `main:/docs`. It is pure static HTML with an inline script, a strict CSP
