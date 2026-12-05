@@ -1988,6 +1988,20 @@ fn instagram_auth_area(s: &Ui, t: Theme) -> El {
                             .wrap(),
                     )
                     .child(
+                        row()
+                            .key("ig-tos-warning")
+                            .w_full()
+                            .padding(10.0)
+                            .radius(radius::MD)
+                            .fill(tok::accent(2, true).alpha(0.15))
+                            .child(
+                                text("Unofficial client: Meta may flag, rate-limit or ban accounts using it. Use a dedicated account.")
+                                    .font(type_::LABEL)
+                                    .color(tok::accent(2, true))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
                         el().key("ig-auth-input-shell")
                             .w_full()
                             .h(38.0)
@@ -2001,6 +2015,7 @@ fn instagram_auth_area(s: &Ui, t: Theme) -> El {
                                     .key("ig-auth-input")
                                     .w_full()
                                     .single_line()
+                                    .secure()
                                     .label("sessionid=...; csrftoken=...; ds_user_id=...")
                                     .color(t.text)
                                     .on_edit(|s: &mut Ui| &mut s.auth_input)
@@ -2524,12 +2539,12 @@ fn submit_auth(s: &mut Ui) {
         if s.instagram.is_none() {
             ensure_instagram(s);
         }
-        if let Some(instagram) = s.instagram.as_ref()
-            && instagram.login(&body).is_ok()
-        {
-            s.auth_input.text.clear();
-            s.auth_input.set_caret(0);
+        if let Some(instagram) = s.instagram.as_ref() {
+            // Success or failure: the cookie text never stays in UI state.
+            let _ = instagram.login(&body);
         }
+        s.auth_input.text.clear();
+        s.auth_input.set_caret(0);
         return;
     }
     if s.telegram.is_none() {

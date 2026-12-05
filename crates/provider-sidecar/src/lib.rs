@@ -139,6 +139,16 @@ pub fn should_attach(phase: Option<SidecarPhase>) -> bool {
     }
 }
 
+/// L5: a supervisor owns exactly one platform, so an event tagged with any
+/// other platform is dropped instead of being mapped through the wrong auth
+/// transition. Mirrors `event_platform_allowed` in `spec/LAWS.bend`.
+///
+/// LAW: sidecar_event_platform_scoped
+/// LAW: sidecar_event_platform_matches
+pub fn event_platform_allowed(owner: Platform, event: Platform) -> bool {
+    owner == event
+}
+
 /// Mirrors `WaAuthSignal` in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhatsAppAuthSignal {
@@ -815,32 +825,41 @@ impl Supervisor {
     }
 
     fn send(&mut self, auth: &mut AuthState, event: ProviderEvent) -> bool {
+        // L5: drop any event the sidecar tagged with another platform before it
+        // can reach this platform's auth transition or the core reducer.
+        let source = event.platform();
+        if !event_platform_allowed(self.config.platform, source) {
+            eprintln!(
+                "provider-sidecar: dropped {} event from the {} supervisor",
+                source.as_str(),
+                self.config.platform.as_str()
+            );
+            return true;
+        }
         let event = match event {
             ProviderEvent::AuthChanged {
                 platform,
                 state,
                 detail,
-            } if platform == self.config.platform => {
-                match self.next_auth(*auth, state, detail.as_deref()) {
-                    Some(next) => {
-                        *auth = next;
-                        ProviderEvent::AuthChanged {
-                            platform,
-                            state: *auth,
-                            detail,
-                        }
-                    }
-                    None => {
-                        // L4: a bare Connected without a sidecar signal is not
-                        // allowed to issue a ConnectedToken.
-                        eprintln!(
-                            "provider-sidecar: dropped {} Connected without its signal",
-                            platform.as_str()
-                        );
-                        return true;
+            } => match self.next_auth(*auth, state, detail.as_deref()) {
+                Some(next) => {
+                    *auth = next;
+                    ProviderEvent::AuthChanged {
+                        platform,
+                        state: *auth,
+                        detail,
                     }
                 }
-            }
+                None => {
+                    // L4: a bare Connected without a sidecar signal is not
+                    // allowed to issue a ConnectedToken.
+                    eprintln!(
+                        "provider-sidecar: dropped {} Connected without its signal",
+                        platform.as_str()
+                    );
+                    return true;
+                }
+            },
             other => other,
         };
         if self.events.blocking_send(event).is_err() {

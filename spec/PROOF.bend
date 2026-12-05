@@ -569,6 +569,13 @@ def Laws.ig_restart_returns_running():
 def Laws.ig_stop_is_terminal():
   {==}
 
+# T-14 fix: a supervisor drops events tagged with another platform.
+def Laws.sidecar_event_platform_scoped():
+  {==}
+
+def Laws.sidecar_event_platform_matches():
+  {==}
+
 # Bounded NDJSON reader (kept from the original Phase 3 section).
 def Laws.ipc_line_at_limit_fits():
   {==}

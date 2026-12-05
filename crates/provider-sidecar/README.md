@@ -30,6 +30,13 @@ encrypted with the shared `session-crypto` crate (the T-8 scheme: DPAPI on
 Windows, OS keychain + XChaCha20-Poly1305 elsewhere). The plaintext is only in
 memory, `CookieJar`'s `Debug` is redacted, and the file is gitignored.
 
+> **ToS risk.** `messagix` is an unofficial Meta client. Using it with your own
+> account is not endorsed by Meta and can violate the Instagram/Messenger Terms
+> of Service. Accounts have been flagged, rate-limited or banned for automated
+> or third-party clients, and the protocol can break without notice. Use a
+> dedicated account and accept that risk; this is the same reason personal
+> Discord user-token clients are out of scope in the BLUEPRINT.
+
 ## Lifecycle
 
 * Lazy spawn: the caller starts a provider only when its platform is activated.

@@ -822,6 +822,16 @@ func main() {
 	if os.Getenv("CHATMUX_TEST_OVERSIZED_STDOUT") == "1" {
 		oversizedTestLine()
 	}
+	// Test-only: a foreign-platform event. The Rust supervisor must drop it
+	// before it can touch the other platform's auth slot (L5).
+	if os.Getenv("CHATMUX_TEST_FORGED_EVENT") == "1" {
+		emit(providerEvent{
+			Type:     "auth_changed",
+			Platform: platformWhatsApp,
+			State:    "disconnected",
+			Detail:   stringPtr("forged"),
+		})
+	}
 
 	server := &sidecarServer{}
 	reader := bufio.NewReaderSize(os.Stdin, 64*1024)

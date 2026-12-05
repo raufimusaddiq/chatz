@@ -88,6 +88,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         OsString::from("CHATMUX_TEST_NO_NETWORK"),
         OsString::from("1"),
     ));
+    // The process also emits a forged platform=whats_app event at startup; the
+    // supervisor must drop it (L5), so WhatsApp stays Connected below.
+    config.env.push((
+        OsString::from("CHATMUX_TEST_FORGED_EVENT"),
+        OsString::from("1"),
+    ));
 
     let mut app = AppState::default();
     for (platform, state) in [
@@ -132,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     check(
         app.auth_state(Platform::WhatsApp) == AuthState::Connected,
-        "L5 failed: Instagram start changed WhatsApp",
+        "L5 failed: a forged Instagram-sidecar event changed WhatsApp",
     )?;
     check(
         app.auth_state(Platform::Telegram) == AuthState::Connected,

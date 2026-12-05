@@ -86,6 +86,22 @@ pub enum ProviderEvent {
     },
 }
 
+impl ProviderEvent {
+    /// The platform this event belongs to. L5: a supervisor accepts only its
+    /// own platform's events, so this is the scope key it checks.
+    pub fn platform(&self) -> Platform {
+        match self {
+            Self::AuthChanged { platform, .. }
+            | Self::MessageStatusUpdated { platform, .. }
+            | Self::Typing { platform, .. }
+            | Self::HistoryFetchDone { platform, .. }
+            | Self::SidecarCrashed { platform } => *platform,
+            Self::RoomUpserted { room } => room.platform,
+            Self::MessageReceived { message } => message.platform(),
+        }
+    }
+}
+
 /// Every input to the single-owner reducer: provider events plus UI-side
 /// actions. Keeping one enum means `AppState` has exactly one mutation entry
 /// point, so the UI can never reach a setter directly.

@@ -766,6 +766,47 @@ law ig_stop_is_terminal:
   {phase_transition(RunningP{}, StopSig{}) == StoppedP{} : SidecarPhase}
 
 # ---------------------------------------------------------------------------
+# T-14 fix: one supervisor applies only its own platform's events (L5)
+# ---------------------------------------------------------------------------
+# The Rust supervisor receives the sidecar's stdout on behalf of exactly one
+# platform. An event tagged with another platform (a forged/foreign event) must
+# be dropped, never mapped through the wrong auth transition. Rust counterpart:
+# provider_sidecar::event_platform_allowed, called from Supervisor::send.
+
+def event_platform_allowed(owner: Platform, event: Platform) -> Bool:
+  match owner:
+    case Telegram{}:
+      match event:
+        case Telegram{}:
+          True{}
+        case _:
+          False{}
+    case WhatsApp{}:
+      match event:
+        case WhatsApp{}:
+          True{}
+        case _:
+          False{}
+    case Instagram{}:
+      match event:
+        case Instagram{}:
+          True{}
+        case _:
+          False{}
+    case Slack{}:
+      match event:
+        case Slack{}:
+          True{}
+        case _:
+          False{}
+
+law sidecar_event_platform_scoped:
+  {event_platform_allowed(Instagram{}, WhatsApp{}) == False{} : Bool}
+
+law sidecar_event_platform_matches:
+  {event_platform_allowed(WhatsApp{}, WhatsApp{}) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
 # Bounded NDJSON reader
 # ---------------------------------------------------------------------------
 # A line is accepted only when its byte length is <= MAX_IPC_LINE_BYTES
