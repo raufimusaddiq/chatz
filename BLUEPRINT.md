@@ -1,6 +1,6 @@
 # Blueprint: Unified Native Desktop Chat App (Rust + Rune + Bend 2)
 
-A **native desktop** all-in-one chat application (Windows first, also Linux and macOS) (**zero WebView/Electron**, **zero VPS/Matrix**) built with a **Rust-first** architecture, **Laws-Driven Development (LDD)** using [Bend 2](https://github.com/bendlang/bend), **strict Memory & Borrow-Checker Safety**, and **zero unit tests**—correctness is guaranteed through formal proofs (`bend check`) and compile-time / structural enforcement in Rust's type system.
+A **native desktop** all-in-one chat application (Windows first, also Linux and macOS) (**zero WebView/Electron**, **zero VPS/Matrix**) built with a **Rust-first** architecture, **Laws-Driven Development (LDD)** using [Bend 2](https://github.com/bendlang/bend), **strict Memory & Borrow-Checker Safety**, and **zero unit tests**—correctness is guaranteed through formal proofs (`cargo xtask check` runs `bend spec/PROOF.bend`) and compile-time / structural enforcement in Rust's type system.
 
 ## 1. Core Requirements Checklist
 
@@ -35,7 +35,7 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │  LAYER 0: FORMAL LAWS (spec/LAWS.bend)                      │
-│  Mathematical verification via `bend check`:                │
+│  Mathematical verification via `cargo xtask check`:        │
 │  status monotonicity, idempotency, unread conservation,     │
 │  auth gating, fault isolation, and deterministic ordering.  │
 └──────────────────────────┬──────────────────────────────────┘
@@ -59,7 +59,7 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 ┌──────────────────────────▼──────────────────────────────────┐
 │  LAYER 3: NATIVE GPU UI (crates/app-ui - anomalyco/rune)    │
 │  #![forbid(unsafe_code)] · Pure borrow `&AppState`          │
-│  `fn view(s: &State, cx: &mut Cx) -> El` (zero mut aliasing)│
+│  `fn view(s: &Ui, cx: &mut Cx<Ui>) -> El` (borrows only)    │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -85,108 +85,263 @@ unified-chat/
 │   └── config.toml             # `cargo xtask check` alias
 ├── BLUEPRINT.md                # This document
 ├── spec/
-│   ├── LAWS.bend               # Domain type definitions + formal proofs L1–L6
-│   └── PROOF.bend              # Proof harness (run by `cargo xtask check`)
+│   ├── LAWS.bend               # Types, transition functions, law declarations
+│   └── PROOF.bend              # `def Laws.<law>` proofs (run by `cargo xtask check`)
 ├── crates/
 │   ├── chat-core/              # #![forbid(unsafe_code)]
 │   │   ├── Cargo.toml
+│   │   ├── examples/
+│   │   │   └── store_smoke.rs  # SQLite + RAM reducer runtime check
 │   │   └── src/
 │   │       ├── lib.rs
+│   │       ├── auth.rs         # next_auth: phone -> code -> password
 │   │       ├── model.rs        # Platform, MessageStatus (encapsulated), Owned IDs (Arc<str>)
 │   │       ├── event.rs        # ProviderEvent, SidecarCommand, AuthState, AuthInput
 │   │       ├── provider.rs     # ChatProvider trait, ConnectedToken (typestate), CoreError
 │   │       ├── state.rs        # Single-owner AppState, PlatformSlot, BTreeMap, pure reducer
 │   │       └── store.rs        # SQLite persistence (PRIMARY KEY constraints + FTS5)
 │   ├── provider-telegram/      # #![forbid(unsafe_code)] — Native Rust implementation (grammers)
-│   ├── provider-sidecar/       # #![deny(unsafe_code)] — Only win32_job.rs permits unsafe RAII
+│   │   ├── examples/
+│   │   │   ├── auth_flow_smoke.rs
+│   │   │   └── session_encryption_smoke.rs
 │   │   └── src/
-│   │       ├── lib.rs
+│   │       ├── lib.rs          # Provider loop, credential resolution
+│   │       └── session.rs      # Encrypted at-rest session file
+│   ├── provider-sidecar/       # #![deny(unsafe_code)] — win32_job.rs + linux_job.rs permit unsafe
+│   │   ├── examples/
+│   │   │   └── sidecar_smoke.rs
+│   │   └── src/
+│   │       ├── lib.rs          # Supervisor, restart backoff
 │   │       ├── ipc.rs          # Bounded NDJSON reader/writer (anti-OOM)
-│   │       └── win32_job.rs    # Sole FFI module: RAII JobObject + Drop
+│   │       ├── linux_job.rs    # PR_SET_PDEATHSIG + process group
+│   │       └── win32_job.rs    # RAII JobObject + CREATE_SUSPENDED
 │   ├── app-ui/                 # #![forbid(unsafe_code)] — Main anomalyco/rune binary
+│   │   └── src/
+│   │       └── main.rs
 │   └── xtask/                  # Cross-platform `cargo xtask check` gate
+│       └── src/
+│           └── main.rs
 └── sidecar-go/                 # Thin Go binary for whatsmeow (+ messagix later)
     ├── go.mod
     └── main.go
 ```
 
-## 6. Six Core Laws (`spec/LAWS.bend`) & Enforcement *By Code*
+## 6. Laws (`spec/LAWS.bend`) & Enforcement *By Code*
 
-Because **no unit tests** are used, every law proven in Bend 2 must have a **structural / compile-time counterpart** in Rust so that violating a law is impossible (fails to compile or is prevented by data structure invariants).
+Because **no unit tests** are used, every law declared in Bend 2 has a **structural / compile-time counterpart** in Rust so that violating a law is impossible (fails to compile or is prevented by data structure invariants). `spec/PROOF.bend` holds one `def Laws.<law>` per declaration; `cargo xtask check` runs the proof before compiling.
 
-| ID | Law | Formal Invariant (`LAWS.bend`) | Enforcement *By Code* in Rust (Zero Unit Tests) |
-| :--- | :--- | :--- | :--- |
-| **L1** | **Status Monotonicity** | Status only moves forward: `Sending → Sent → Delivered → Read`. Out-of-order late events are ignored. `Failed` is only reachable from `Sending` and is terminal for that send attempt. | The `status` field on `UnifiedMessage` is **private**; the sole mutator is `advance_status(next)`, mirroring the Bend transition function 1-to-1. |
-| **L2** | **Idempotent Upsert** | Applying `MessageReceived(m)` repeatedly produces the exact same state as applying it once. | Backed by `BTreeMap<MessageKey, UnifiedMessage>` in memory and `PRIMARY KEY (platform, room_id, id)` with `ON CONFLICT DO UPDATE` in SQLite. |
-| **L3** | **Unread Conservation** | Outgoing messages (`is_from_me == true`) never increment `unread_count`. `mark_read` can never produce a negative value. | `unread_count` is a private `u32` (non-negative by type); mutated exclusively via `apply_incoming` (branching on `is_from_me`) and `reset_unread`. |
-| **L4** | **Auth Gate Safety** | `send_text` is only valid when `auth_state(platform) == Connected`. | **Typestate / Capability Token:** `send_text` requires `&ConnectedToken<P>`, whose constructor is private inside `AuthState::Connected`. |
-| **L5** | **Fault Isolation** | `SidecarCrashed(p)` only transitions `auth_state(p)` to `Disconnected`, never affecting any platform `q != p`. | Auth states live in isolated per-platform slots (`PlatformSlot`); each provider supervisor only holds handles/channels scoped to its own `Platform`. |
-| **L6** | **Deterministic Ordering** | Message ordering within a room is always deterministic by `(timestamp, id)` regardless of network arrival order. | Each room stores messages in a `BTreeMap<(i64, MessageId), UnifiedMessage>`, guaranteeing order automatically by data structure invariant. |
+### Real Bend 2 syntax
 
-### `spec/LAWS.bend` Reference Skeleton
+Types use `type ... is Data:` and `Name{}` constructors. Laws use `law name: for x: T {lhs == rhs : T}`. Proofs are `def Laws.name(...)` returning `{==}` (or cases that end in `{==}`). This is the actual shape in `spec/LAWS.bend` and `spec/PROOF.bend`, not the old `type X:` / `def ... -> Equal(...)` / `finally` skeleton.
 
 ```bend
-# Message Status Type
-type MsgStatus:
-  Sending
-  Sent
-  Delivered
-  Read
-  Failed
+type MsgStatus is Data:
+  Sending{}
+  Sent{}
+  Delivered{}
+  Read{}
+  Failed{}
 
-# Monotonic & total status transition (L1):
-# - Read & Failed are terminal states
-# - Failed is only reachable from Sending
-# - Late out-of-order events (e.g., Delivered after Read) are ignored
 def transition_status(curr: MsgStatus, next: MsgStatus) -> MsgStatus:
   match curr:
-    case MsgStatus/Read:
-      MsgStatus/Read
-    case MsgStatus/Failed:
-      MsgStatus/Failed
-    case MsgStatus/Sending:
+    case Read{}:
+      Read{}
+    case Failed{}:
+      Failed{}
+    case Sending{}:
       next
-    case MsgStatus/Sent:
+    case Sent{}:
       match next:
-        case MsgStatus/Delivered: MsgStatus/Delivered
-        case MsgStatus/Read:      MsgStatus/Read
-        case _:                   MsgStatus/Sent
-    case MsgStatus/Delivered:
+        case Delivered{}:
+          Delivered{}
+        case Read{}:
+          Read{}
+        case _:
+          Sent{}
+    case Delivered{}:
       match next:
-        case MsgStatus/Read: MsgStatus/Read
-        case _:              MsgStatus/Delivered
+        case Read{}:
+          Read{}
+        case _:
+          Delivered{}
 
-# LAW 1a: Read status never regresses to any other status
-def law_read_is_terminal(next: MsgStatus) -> Equal(MsgStatus, transition_status(MsgStatus/Read, next), MsgStatus/Read):
-  finally
-
-# LAW 1b: Failed status never transitions to Sent/Delivered/Read
-def law_failed_is_terminal(next: MsgStatus) -> Equal(MsgStatus, transition_status(MsgStatus/Failed, next), MsgStatus/Failed):
-  finally
-
-# LAW 3: Outgoing messages never increment unread_count
-def next_unread(curr: Nat, is_from_me: Bool) -> Nat:
-  match is_from_me:
-    case Bool/True:  curr
-    case Bool/False: Nat/Succ(curr)
-
-def law_self_msg_preserves_unread(curr: Nat) -> Equal(Nat, next_unread(curr, Bool/True), curr):
-  finally
+law status_read_terminal:
+  for next: MsgStatus
+  {transition_status(Read{}, next) == Read{} : MsgStatus}
 ```
+
+```bend
+import Base
+import ./LAWS.bend as Laws
+
+def Laws.status_read_terminal(next):
+  {==}
+```
+
+### Law index
+
+Smoke names below resolve to:
+
+- `store_smoke` — `crates/chat-core/examples/store_smoke.rs`
+- `auth_flow_smoke` — `crates/provider-telegram/examples/auth_flow_smoke.rs`
+- `session_encryption_smoke` — `crates/provider-telegram/examples/session_encryption_smoke.rs`
+- `sidecar_smoke` — `crates/provider-sidecar/examples/sidecar_smoke.rs`
+
+#### Status (L1)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `sql_status_guard_matches` | `Store::upsert_message` (`UPSERT_SQL` CASE) | `store_smoke` |
+| `status_read_terminal` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_failed_terminal` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_sending_progresses` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_sent_no_regress` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_delivered_no_regress` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_sent_to_delivered` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+| `status_delivered_to_read` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
+
+#### Upsert (L2)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `contains_same` | `RoomState::apply_incoming` (id -> timestamp index) | `store_smoke` |
+| `upsert_idempotent_present` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
+| `upsert_idempotent_absent` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
+
+#### Unread (L3)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `unread_self_preserved` | `RoomState::apply_incoming` (`is_from_me` branch) | `store_smoke` |
+| `unread_incoming_increments` | `RoomState::apply_incoming` (`saturating_add(1)`) | `store_smoke` |
+| `unread_reset_is_zero` | `RoomState::reset_unread` | `store_smoke` |
+| `unread_reset_from_any` | `RoomState::reset_unread` | `store_smoke` |
+
+#### Open-room (L3/L5)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `open_room_clears_unread` | `AppState::mark_read` via `AppState::reduce(AppAction::RoomOpened)` | `store_smoke` |
+| `open_room_other_platform_untouched` | `AppState::mark_read` (platform-keyed `BTreeMap`) | `store_smoke` |
+
+#### Ordering (L6)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `nat_cmp_refl` | `RoomState::messages` (`BTreeMap` key `Ord`) | `store_smoke` |
+| `key_cmp_refl` | `RoomState::messages` (`BTreeMap` key `Ord`) | `store_smoke` |
+| `order_singleton` | `RoomState::apply_incoming` (`BTreeMap` insert) | `store_smoke` |
+| `order_timestamp_first` | `RoomState::messages` (`(i64, MessageId)` key) | `store_smoke` |
+| `order_id_tiebreak` | `RoomState::messages` (`(i64, MessageId)` key) | `store_smoke` |
+| `order_arrival_independent` | `RoomState::messages` (`BTreeMap` insert) | `store_smoke` |
+| `order_arrival_tiebreak` | `RoomState::messages` (`BTreeMap` insert) | `store_smoke` |
+
+#### Auth flow
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `auth_phone_requests_code` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_code_requests_password` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_password_waits` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_input_connected_only_if_connected` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_phone_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_code_ignores_phone` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_password_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_error_retries_phone` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_error_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_connected_terminal` | `auth::next_auth` | `auth_flow_smoke` |
+| `auth_disconnected_ignores` | `auth::next_auth` | `auth_flow_smoke` |
+
+#### Auth gate (L4)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `auth_connected_may_send` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
+| `auth_disconnected_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
+| `auth_waiting_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
+| `auth_error_blocks` | `AppState::connected` -> `ConnectedToken::grant` | `auth_flow_smoke` |
+
+#### Isolation (L5)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `isolation_crashed_disconnects` | `AppState::reduce` (`SidecarCrashed` arm) / `PlatformSlot` | `sidecar_smoke` |
+| `isolation_other_untouched` | `AppState::reduce` (`SidecarCrashed` arm) / `PlatformSlot` | `sidecar_smoke` |
+
+#### Session file (T-8)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `session_load_fails_keeps_file` | `session::next_session_file` / `session::load_session` | `session_encryption_smoke` |
+| `session_plain_migrates` | `session::next_session_file` / `session::load_session` | `session_encryption_smoke` |
+| `session_save_encrypts` | `session::next_session_file` / `session::save_session` / `FileSession::persist` | `session_encryption_smoke` |
+
+#### Credentials (T-9)
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `cred_env_wins` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_file_beats_baked` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_baked_last_resort` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_env_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_file_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_baked_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+| `cred_none_missing` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
+
+#### WhatsApp lifecycle / QR
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `backoff_starts_small` | `Backoff::initial` | `sidecar_smoke` |
+| `backoff_250_grows` | `Backoff::bump` | `sidecar_smoke` |
+| `backoff_500_grows` | `Backoff::bump` | `sidecar_smoke` |
+| `backoff_1000_grows` | `Backoff::bump` | `sidecar_smoke` |
+| `backoff_2000_grows` | `Backoff::bump` | `sidecar_smoke` |
+| `backoff_4000_grows` | `Backoff::bump` | `sidecar_smoke` |
+| `backoff_is_capped` | `Backoff::bump` | `sidecar_smoke` |
+| `healthy_run_resets_backoff` | `backoff_after_run` | `sidecar_smoke` |
+| `short_run_keeps_backoff` | `backoff_after_run` | `sidecar_smoke` |
+| `crash_from_running_enters_backoff` | `phase_transition` | `sidecar_smoke` |
+| `crash_after_stop_stays_stopped` | `phase_transition` | `sidecar_smoke` |
+| `restart_returns_running` | `phase_transition` | `sidecar_smoke` |
+| `stop_from_running_is_terminal` | `phase_transition` | `sidecar_smoke` |
+| `stop_from_backoff_is_terminal` | `phase_transition` | `sidecar_smoke` |
+| `stopped_cannot_spawn` | `phase_allows_spawn` | `sidecar_smoke` |
+| `backoff_may_spawn` | `phase_allows_spawn` | `sidecar_smoke` |
+| `attach_after_stop` | `should_attach` / `WhatsAppProvider::should_reattach` | `sidecar_smoke` |
+| `no_attach_while_running` | `should_attach` | `sidecar_smoke` |
+| `no_attach_while_backoff` | `should_attach` | `sidecar_smoke` |
+| `wa_pair_connects` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_restored_connects_from_disconnected` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_restored_connects_from_waiting` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_qr_waits_after_restart` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_qr_never_connects` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_error_blocks_send` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_crash_disconnects` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_crash_blocks_send` | `whatsapp_auth_transition` | `sidecar_smoke` |
+| `wa_connected_not_from_qr` | `whatsapp_auth_transition` | `sidecar_smoke` |
+
+#### IPC
+
+| Law | Rust mirror | Smoke |
+| :--- | :--- | :--- |
+| `ipc_line_at_limit_fits` | `ipc::line_fits` | `sidecar_smoke` |
+| `ipc_line_under_limit_fits` | `ipc::line_fits` | `sidecar_smoke` |
+| `ipc_line_over_limit_dropped` | `IpcReader::next_event` / `ipc::line_fits` | `sidecar_smoke` |
 
 ## 7. Memory Safety & Borrow-Checker Guardrails
 
 To ensure Rust's memory safety guarantees are never undermined by `unsafe`, runtime borrow panics, deadlocks, or unbounded allocations, the workspace enforces five pillars:
 
-### A. Strict `unsafe` Policy & Win32 RAII Isolation
+### A. Strict `unsafe` Policy
 * **Zero `unsafe` in Core, Telegram, & UI:** Enable `#![forbid(unsafe_code)]` at the crate root of `crates/chat-core`, `crates/provider-telegram`, and `crates/app-ui`.
-* **Single Isolated FFI Module:** The only `unsafe` code permitted in the entire repository is the Win32 API call for **Windows Job Object** in `crates/provider-sidecar/src/win32_job.rs` (`#![deny(unsafe_code)]` at the crate level, with `#[allow(unsafe_code)]` restricted to private wrappers accompanied by mandatory `// SAFETY:` comments).
+* **Allow-list:** The only `unsafe` code permitted in the repository is in `crates/provider-sidecar/src/win32_job.rs` (Win32 Job Object FFI) and `crates/provider-sidecar/src/linux_job.rs` (`PR_SET_PDEATHSIG`). `provider-sidecar` keeps `#![deny(unsafe_code)]` at the crate level, and each block needs `#[allow(unsafe_code)]` plus a `// SAFETY:` comment.
 * **RAII Handle Ownership:** The Win32 `HANDLE` is wrapped in a private newtype `struct JobObject(HANDLE)` implementing `Drop` (`CloseHandle`) without `Copy`/`Clone`, making handle leaks, double closes, and use-after-close impossible.
 
 ### B. Borrow-Checker Hygiene (Single-Owner, No Shared Mutable State)
 * **No `Arc<Mutex<AppState>>` & No `RefCell`:** `AppState` is exclusively owned (*single-owner*) by the `anomalyco/rune` UI thread. This eliminates cross-thread deadlocks and prevents runtime borrow panics (`BorrowMutError`) from `RefCell`.
-* **Message Passing with Owned Values:** Background Tokio threads (`provider-telegram`, `provider-sidecar`) never borrow `AppState`. All communication flows over directional channels (`mpsc`) transferring ownership of `ProviderEvent` and `UiCommand`.
-* **Pure Immutable Borrow in Render Path:** Rune's render function `fn view(s: &AppState, cx: &mut Cx) -> El` only receives `&AppState` (shared immutable borrow). State mutation happens through a single entry point: `AppState::reduce(&mut self, event: ProviderEvent)` outside the render pass.
+* **Message Passing with Owned Values:** Background Tokio threads (`provider-telegram`, `provider-sidecar`) never borrow `AppState`. All communication flows over directional channels (`mpsc`) transferring owned `ProviderEvent`s upward and `UiCommand` / `TelegramCommand` / `SidecarCommand` downward.
+* **Pure Immutable Borrow in Render Path:** Rune's render function `fn view(s: &Ui, cx: &mut Cx<Ui>) -> El` receives `&Ui` (a shared borrow of the owner of `AppState`) and only reads it. State mutation happens through a single entry point: `AppState::reduce(&mut self, action: impl Into<AppAction>)` outside the render pass.
 * **Owned Keys, Not Reference Graphs:** Avoid self-referential structs or lifetime-annotated references (`&'a UnifiedRoom`) inside `AppState`. Use immutable newtype IDs `RoomId(Arc<str>)` and `MessageId(Arc<str>)` (cheap to `clone`, zero dangling references, borrow-checker friendly).
 
 ### C. Zero-Panic & Safe Slicing (`[workspace.lints]`)
@@ -207,12 +362,12 @@ todo = "deny"
 unimplemented = "deny"
 mem_forget = "deny"
 ```
-*(Only `provider-sidecar`'s `Cargo.toml` overrides `unsafe_code = "deny"` so `win32_job.rs` remains auditable in isolation.)*
+*(Only `provider-sidecar`'s `Cargo.toml` overrides `unsafe_code = "deny"` so `crates/provider-sidecar/src/win32_job.rs` and `crates/provider-sidecar/src/linux_job.rs` remain auditable in isolation.)*
 
 ### D. Bounded Memory & Backpressure (Anti-OOM)
 The borrow checker prevents use-after-free and data races, but not unbounded memory growth (OOM). Therefore:
 * **Bounded Channels Only:** Always use `tokio::sync::mpsc::channel(256)`—`unbounded_channel` is strictly prohibited.
-* **Bounded NDJSON Reader:** The sidecar `stdout` reader in `provider-sidecar/src/ipc.rs` must cap the maximum bytes per line (e.g., `MAX_IPC_LINE_BYTES = 1 * 1024 * 1024` via `AsyncReadExt::take`) before JSON parsing so malformed sidecar payloads cannot exhaust RAM.
+* **Bounded NDJSON Reader:** `crates/provider-sidecar/src/ipc.rs` accepts a line only when `line_fits` says it is at most `MAX_IPC_LINE_BYTES` (1 MiB). `IpcReader::next_event` consumes an oversized line in fixed-size chunks, drops it, and counts it in `dropped_lines()` instead of buffering it, so malformed sidecar payloads cannot exhaust RAM.
 * **Sliding Window in RAM:** Each room in `AppState` holds only an active window (e.g., up to 200 recent messages in memory). Older messages remain safely in SQLite and are loaded on-demand when scrolling up (`fetch_history`).
 
 ### E. Cross-Runtime Memory Isolation (Rust vs Go)
@@ -228,7 +383,7 @@ By running Go as a **separate sidecar process** (rather than a CGO/FFI `.dll`), 
 * **`AuthState`**: `disconnected | waiting_for_qr | waiting_for_phone | waiting_for_code | waiting_for_password | connected | error`
 * **`AuthInput`**: `phone | code | password`
 * **`ProviderEvent`** *(flows upward from all providers to Core)*:
-  `auth_changed | room_upserted | message_received | message_status_updated | typing`
+  `auth_changed | room_upserted | message_received | message_status_updated | typing | sidecar_crashed`
 
 ### B. Sidecar NDJSON Protocol (`stdin` / `stdout`)
 The Go sidecar is intentionally kept "dumb" (no local message cache) and communicates via newline-delimited JSON:
@@ -241,22 +396,23 @@ The Go sidecar is intentionally kept "dumb" (no local message cache) and communi
   * `{"cmd": "stop"}`
 
 ### C. Sidecar Lifecycle (Single-App Feel, Windows first)
-1. **Silent Spawn:** On Windows launch `wa-sidecar.exe` with `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) so no console window flashes. Linux and macOS spawn it without an attached terminal.
-2. **Anti-Zombie Process (per OS):** Windows assigns the sidecar to a **Windows Job Object** (RAII `JobObject`) with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Linux sets `PR_SET_PDEATHSIG` (or a dedicated process group that is killed on parent exit). macOS uses a parent-watch (kqueue `NOTE_EXIT` or a pipe-close watchdog), since it has no `PDEATHSIG` equivalent. If the main app exits or crashes, the OS terminates the sidecar.
-3. **Isolated Auto-Restart:** If the sidecar crashes unexpectedly, `provider-sidecar` emits `AuthChanged { Disconnected }` scoped strictly to that platform (L5) and restarts the sidecar with exponential backoff without disrupting the UI or Telegram.
-4. **Lazy Spawn & Distribution:** The sidecar is only spawned when the user activates its platform. For single-`.exe` distribution, the Go binary can be embedded via `include_bytes!` and extracted once to `%LOCALAPPDATA%`.
+T-4 built this path; the code is `crates/provider-sidecar/src/lib.rs` with `crates/provider-sidecar/src/win32_job.rs` and `crates/provider-sidecar/src/linux_job.rs`.
+1. **Silent, suspended spawn:** Windows launches `wa-sidecar.exe` with `CREATE_NO_WINDOW | CREATE_SUSPENDED` so no console flashes and the child cannot run before the Job Object owns it. The child is assigned a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then `ResumeThread` starts it. If job creation or assignment fails, dropping `SuspendedChild` kills and reaps it, so no orphan escapes. Linux sets its own process group and `PR_SET_PDEATHSIG(SIGKILL)`.
+2. **Cross-OS watchdog:** The Go sidecar exits as soon as stdin reaches EOF, so a dead Rust parent cannot leave a live sidecar on any OS. Windows' Job Object and Linux's `PDEATHSIG` are the primary kill paths; stdin-EOF is the safety net.
+3. **Isolated restart with capped backoff:** A crash emits `ProviderEvent::SidecarCrashed` and `AuthChanged { Disconnected }` scoped to WhatsApp only (L5); `AppState::reduce` touches just that slot. The supervisor then waits `Backoff` 250 ms, 500 ms, 1 s, 2 s, 4 s, capped at 8 s. A run of at least `HEALTHY_RUN` (60 s) resets the delay; a shorter run keeps it. A remembered `Start` command is replayed to every respawned child, so it resumes from the stored session instead of sitting idle. `Stop` is terminal and leaves the supervisor `Stopped`; selecting WhatsApp again asks for a fresh supervisor.
+4. **Lazy spawn & location today:** The sidecar starts only when WhatsApp is activated. It is **not** embedded with `include_bytes!`. `find_binary` looks at `CHATMUX_SIDECAR`, next to the running executable, `sidecar-go/wa-sidecar(.exe)` in the working directory, then `target/debug/wa-sidecar(.exe)`. Session data comes from `directories::ProjectDirs` (`data_local_dir()/ChatMux`), falling back to `.chatmux`.
 
 ## 9. Laws-Driven Development Workflow (Zero Unit Tests)
 
 Every feature addition or state change must pass these 4 steps:
-1. **Prove the Law (`spec/LAWS.bend`):** Add new types and theorems, then run `bend check spec/LAWS.bend`. Do not write Rust code until the proof passes.
+1. **Prove the Law (`spec/LAWS.bend` + `spec/PROOF.bend`):** Add the law and its `def Laws.<law>` proof, then run `cargo xtask check` (it runs `bend spec/PROOF.bend`). Do not write Rust code until the proof passes.
 2. **Enforce in Rust's Type System & Borrow Checker (`crates/chat-core`):** Translate the law into by-code constraints (private fields, typestate, exhaustive `match`, `BTreeMap`, owned IDs, SQLite constraints) with zero `unsafe` and zero `unwrap`/`indexing`.
 3. **Run the Verification Gate (`cargo xtask check`):**
    ```bash
    cargo xtask check
    ```
    It runs, in order and failing on the first error: the Bend proof, `cargo clippy` with the zero-panic lints, `go vet ./...` in `sidecar-go`, `cargo build --workspace`, and every `crates/*/examples/*_smoke.rs`.
-4. **Integrate with UI (`anomalyco/rune`):** Render `&AppState` purely (`fn view(s: &State, cx: &mut Cx) -> El`) and use `anomalyco/rune`'s **headless** mode to verify UI layout and rendering.
+4. **Integrate with UI (`anomalyco/rune`):** Render the model purely (`fn view(s: &Ui, cx: &mut Cx<Ui>) -> El`, where `Ui` owns `AppState`) and use `anomalyco/rune`'s **headless** mode to verify UI layout and rendering.
 
 ## 10. Environment Prerequisites
 
@@ -276,8 +432,8 @@ Every feature addition or state change must pass these 4 steps:
 
 ## 11. Implementation Roadmap
 
-* **Phase 0 — Foundation, Formal Guardrails & Memory Safety:** Set up the Cargo workspace with strict `[workspace.lints]` (`unsafe_code = "forbid"`, zero-panic lints), complete `spec/LAWS.bend` (L1–L6), build `crates/chat-core` with typestate and `RoomId`/`MessageId` owned newtypes, and create the `crates/xtask` gate (`cargo xtask check`).
-* **Phase 1 — UI Skeleton (`anomalyco/rune`):** Verify Windows build (MinGW), build a 3-column layout (platform sidebar, room list with `El::virtual_rows`, chat area + `TextEdit` + Mica/Acrylic) backed by single-owner `AppState` and a mock provider.
-* **Phase 2 — First Native Provider (Telegram):** Implement `provider-telegram` (`#![forbid(unsafe_code)]`) using `grammers` (phone/OTP/2FA auth flow + real-time sync via bounded channel to SQLite).
-* **Phase 3 — First Go Sidecar (WhatsApp):** Implement `sidecar-go` (`whatsmeow` + NDJSON) and `provider-sidecar` (`CREATE_NO_WINDOW` + RAII `win32_job.rs` + bounded NDJSON reader + QR login rendering in Rune UI).
-* **Phase 4 — Expansion & Polish:** Add global search (SQLite FTS5), native Windows notifications + system tray, and plug in additional providers (Slack in Rust or Instagram DM in the Go sidecar) without modifying UI code.
+* **Phase 0 — Foundation, Formal Guardrails & Memory Safety: done.** Cargo workspace with strict `[workspace.lints]` (`unsafe_code = "forbid"`, zero-panic lints), `spec/LAWS.bend` types/functions/laws plus `spec/PROOF.bend`, `crates/chat-core` with typestate and `RoomId`/`MessageId` owned newtypes, and the `crates/xtask` gate (`cargo xtask check`).
+* **Phase 1 — UI Skeleton (`anomalyco/rune`): done.** Windows build (MinGW), 3-column layout (platform sidebar, room list with `El::virtual_rows`, chat area + `TextEdit` + Mica/Acrylic) backed by single-owner `AppState` and a mock provider.
+* **Phase 2 — First Native Provider (Telegram): in progress.** `provider-telegram` (`#![forbid(unsafe_code)]`) over `grammers` with phone/OTP/2FA auth, bounded-channel sync to SQLite, encrypted session files (**T-8**), and baked app credentials (**T-9**).
+* **Phase 3 — First Go Sidecar (WhatsApp): done (T-4).** `sidecar-go` (`whatsmeow` + NDJSON) and `provider-sidecar` (`CREATE_NO_WINDOW`, `CREATE_SUSPENDED` + RAII `win32_job.rs`, Linux `PR_SET_PDEATHSIG`, stdin-EOF watchdog, bounded NDJSON reader, Start replay, capped restart backoff), with QR login rendering in the Rune UI.
+* **Phase 4 — Expansion & Polish: planned.** Add global search (SQLite FTS5), native Windows notifications + system tray, and plug in additional providers (Slack in Rust or Instagram DM in the Go sidecar) without modifying UI code.
