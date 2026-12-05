@@ -155,7 +155,9 @@ fn config_child_checks() -> Result<(), Box<dyn Error>> {
             .env_remove("TG_API_ID")
             .env_remove("TG_API_HASH")
             .env("APPDATA", appdata)
-            .env("LOCALAPPDATA", appdata);
+            .env("LOCALAPPDATA", appdata)
+            // Linux resolves the config dir from XDG, not APPDATA.
+            .env("XDG_CONFIG_HOME", appdata);
         if let Some(id) = env_id {
             command.env("TG_API_ID", id);
             // Only the half mode intentionally leaves the hash unset.

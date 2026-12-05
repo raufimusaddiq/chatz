@@ -1,0 +1,6 @@
+[toolchain]
+# The exact stable release the gate is proven on. CI reads this file through
+# rustup, so a new stable cannot change the lints under a green PR unnoticed.
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

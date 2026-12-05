@@ -1,0 +1,154 @@
+name: check
+
+# The gate on every pull request and every push to main. `gate-linux` runs the
+# full proof and is the required check; `build-windows` runs the same gate with
+# `--no-proofs` because hosted Windows runners have no WSL for Bend.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate-linux:
+    name: gate-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      # rustup honours rust-toolchain.toml, so CI and local share one exact
+      # stable release (and its clippy/rustfmt components).
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      - name: System libraries for rune/wgpu (and software Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 mesa-utils gnome-keyring
+
+      # Pinned release + verified sha256, extracted as the official installer
+      # does (bin/bend, bend2/ and guide/ under ~/.bend). No curl | sh.
+      - name: Bend 2.0.40 (sha256 verified)
+        env:
+          BEND_NO_TELEMETRY: "1"
+          BEND_VERSION: "2.0.40"
+          BEND_SHA256: "c9ff8d67bd903fb6ad9a26b43d8a62c01021de82a44d55ce4a3dcd4732113d6b"
+        run: |
+          set -euo pipefail
+          name="bend-${BEND_VERSION}-linux-x64.tar.gz"
+          url="https://github.com/bendlang/bend/releases/download/v${BEND_VERSION}/${name}"
+          home="${BEND_HOME:-$HOME/.bend}"
+          mkdir -p "$home/bin"
+          tmp="$(mktemp -d "$home/tmp.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/$name" "$url"
+          echo "$BEND_SHA256  $tmp/$name" | sha256sum -c -
+          tar -xzf "$tmp/$name" -C "$tmp"
+          rm -rf "$home/app" "$home/current" "$home/id" "$home/last" \
+            "$home/rep" "$home/bad" "$home/bend2" "$home/guide"
+          mv "$tmp/bend/bend2" "$tmp/bend/guide" "$home/"
+          mv -f "$tmp/bend/bin/bend" "$home/bin/bend"
+          "$home/bin/bend" version
+
+      # `bend <file> --verdict` rechecks the file with the proven BendTT kernel,
+      # which it builds with Lean 4.34.0 the first time. Bend's installer does
+      # not ship Lean, so install the toolchain elan resolves for it.
+      - name: Lean (for the BendTT kernel)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # The Telegram session smoke uses the OS keychain. A hosted runner has no
+      # desktop session, so start a headless Secret Service: the daemon creates
+      # and unlocks a login keyring with a throwaway password.
+      - name: Headless Secret Service (gnome-keyring)
+        run: gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'chatmux-ci'
+
+      - name: Gate (proofs, scans, clippy, vet, build, smokes)
+        run: cargo xtask check
+
+  build-windows:
+    name: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      # Rune's Windows GNU build needs MSYS2 UCRT64 binutils. windows-latest
+      # ships MSYS2 at C:\msys64 (base only), so install the package from the
+      # official mirror instead of the image's mirrorlist, whose third-party
+      # hosts flake. A missing pacman or binutils fails the job, never skipped.
+      - name: MSYS2 UCRT64 binutils
+        shell: pwsh
+        run: |
+          $msys = "C:\msys64"
+          $bin = "$msys\ucrt64\bin"
+          if (-not (Test-Path "$msys\usr\bin\pacman.exe")) {
+            throw "MSYS2 pacman not found at $msys (expected on windows-latest)"
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            foreach ($repo in @("mingw32", "mingw64", "ucrt64", "clang64", "clangarm64")) {
+              Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.$repo" `
+                -Value "Server = https://mirror.msys2.org/mingw/$repo/" -Encoding ascii
+            }
+            Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.msys" `
+              -Value 'Server = https://mirror.msys2.org/msys/$arch/' -Encoding ascii
+            $env:MSYSTEM = "UCRT64"
+            $env:PATH = "$msys\usr\bin;$env:PATH"
+            & "$msys\usr\bin\pacman.exe" -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) {
+              throw "pacman failed with exit code $LASTEXITCODE"
+            }
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            throw "MSYS2 UCRT64 binutils not found at $bin after install"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # No WSL on hosted Windows runners, so Bend cannot run here; the Linux
+      # job proves the laws. `--no-proofs` still scans, lints, vets, builds and
+      # runs every smoke, and refuses to run outside CI.
+      - name: Gate (scans, clippy, vet, build, smokes; no Bend)
+        run: cargo xtask check --no-proofs
