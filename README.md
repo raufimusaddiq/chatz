@@ -19,7 +19,7 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 ## Requirements
 
 All platforms:
-- Rust (stable), Go 1.26+
+- Rust 1.100.1 (pinned by `rust-toolchain.toml`; `rustup` installs it), Go 1.26+
 - Bend 2 on `PATH` or at `~/.bend/bin/bend`: `curl -fsSL https://bend-lang.com/install.sh | sh`
 
 Windows only:
