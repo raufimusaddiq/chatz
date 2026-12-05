@@ -171,6 +171,48 @@ law unread_reset_from_any:
   {reset_unread() == Zero{} : Nat}
 
 # ---------------------------------------------------------------------------
+# L3 + L5: Opening a room clears only that platform's unread badge
+# ---------------------------------------------------------------------------
+# The same RoomId can exist on two platforms; opening one must not touch the
+# other (L5) and must floor its own counter at zero (L3).
+
+type RoomPair is Data:
+  MkRoomPair{first: Room, second: Room}
+
+def room_unread(r: Room) -> Nat:
+  match r:
+    case MkRoom{_, unread}:
+      unread
+
+def clear_room(r: Room) -> Room:
+  match r:
+    case MkRoom{+msgs, _}:
+      MkRoom{msgs, reset_unread()}
+
+def open_first(p: RoomPair) -> RoomPair:
+  match p:
+    case MkRoomPair{first, second}:
+      MkRoomPair{clear_room(first), second}
+
+def pair_first(p: RoomPair) -> Room:
+  match p:
+    case MkRoomPair{first, _}:
+      first
+
+def pair_second(p: RoomPair) -> Room:
+  match p:
+    case MkRoomPair{_, second}:
+      second
+
+law open_room_clears_unread:
+  for p: RoomPair
+  {room_unread(pair_first(open_first(p))) == Zero{} : Nat}
+
+law open_room_other_platform_untouched:
+  for p: RoomPair
+  {pair_second(open_first(p)) == pair_second(p) : Room}
+
+# ---------------------------------------------------------------------------
 # L6: Deterministic (timestamp, id) ordering
 # ---------------------------------------------------------------------------
 

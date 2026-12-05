@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, UnifiedMessage,
+    AppAction, AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform,
+    ProviderEvent, Room, RoomId, UnifiedMessage,
 };
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
@@ -34,6 +34,8 @@ enum UiCommand {
         room_id: RoomId,
         text: String,
     },
+    /// Ask the provider to publish a read receipt. The mock simply acks it.
+    MarkRead { platform: Platform, room_id: RoomId },
 }
 
 #[derive(Debug)]
@@ -79,16 +81,35 @@ fn init() -> Ui {
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
     spawn_mock(command_rx, event_tx);
 
-    let app = seed_state();
-    let selected = first_room(&app, Platform::Telegram);
-    Ui {
-        app,
+    let mut ui = Ui {
+        app: seed_state(),
         composer: TextEdit::new(""),
         events: event_rx,
         commands: command_tx,
         active: Platform::Telegram,
-        selected,
+        selected: None,
+    };
+    // The initially shown room counts as opened: clear its badge through reduce.
+    if let Some((platform, room_id)) = first_room(&ui.app, Platform::Telegram) {
+        open_room(&mut ui, platform, room_id);
     }
+    ui
+}
+
+/// Opens a room. Every mutation goes through the reducer; the provider is only
+/// notified over the bounded command channel.
+fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    s.active = platform;
+    s.selected = Some((platform, room_id.clone()));
+    s.app.reduce(AppAction::RoomOpened {
+        platform,
+        room_id: room_id.clone(),
+    });
+    // Best effort: a full channel only delays the provider's read receipt.
+    // ponytail: 256 deep is plenty ahead; add a retry queue only if it drops.
+    let _ = s
+        .commands
+        .try_send(UiCommand::MarkRead { platform, room_id });
 }
 
 fn spawn_mock(mut commands: mpsc::Receiver<UiCommand>, events: mpsc::Sender<ProviderEvent>) {
@@ -108,44 +129,52 @@ fn spawn_mock(mut commands: mpsc::Receiver<UiCommand>, events: mpsc::Sender<Prov
                 }
             }
             let mut sequence: u64 = 0;
-            while let Some(UiCommand::SendText {
-                platform,
-                room_id,
-                text,
-            }) = commands.recv().await
-            {
-                sequence = sequence.saturating_add(1);
-                let id = MessageId::new(format!("local-{}-{sequence}", platform.as_str()));
-                let message = UnifiedMessage::new(
-                    platform,
-                    room_id.clone(),
-                    id.clone(),
-                    now_ms().saturating_add(sequence as i64),
-                    true,
-                    MessageContent::Text(text),
-                );
-                if !emit(&events, ProviderEvent::MessageReceived { message }).await {
-                    return;
-                }
-                let statuses = events.clone();
-                tokio::spawn(async move {
-                    for (delay, status) in [
-                        (140u64, MessageStatus::Sent),
-                        (300, MessageStatus::Delivered),
-                        (600, MessageStatus::Read),
-                    ] {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                        let event = ProviderEvent::MessageStatusUpdated {
+            while let Some(command) = commands.recv().await {
+                match command {
+                    // Mock ack: the UI already cleared unread through reduce,
+                    // and there is no server-side read state to update here.
+                    UiCommand::MarkRead { platform, room_id } => {
+                        let _ = (platform, room_id);
+                    }
+                    UiCommand::SendText {
+                        platform,
+                        room_id,
+                        text,
+                    } => {
+                        sequence = sequence.saturating_add(1);
+                        let id = MessageId::new(format!("local-{}-{sequence}", platform.as_str()));
+                        let message = UnifiedMessage::new(
                             platform,
-                            room_id: room_id.clone(),
-                            message_id: id.clone(),
-                            status,
-                        };
-                        if !emit(&statuses, event).await {
+                            room_id.clone(),
+                            id.clone(),
+                            now_ms().saturating_add(sequence as i64),
+                            true,
+                            MessageContent::Text(text),
+                        );
+                        if !emit(&events, ProviderEvent::MessageReceived { message }).await {
                             return;
                         }
+                        let statuses = events.clone();
+                        tokio::spawn(async move {
+                            for (delay, status) in [
+                                (140u64, MessageStatus::Sent),
+                                (300, MessageStatus::Delivered),
+                                (600, MessageStatus::Read),
+                            ] {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                let event = ProviderEvent::MessageStatusUpdated {
+                                    platform,
+                                    room_id: room_id.clone(),
+                                    message_id: id.clone(),
+                                    status,
+                                };
+                                if !emit(&statuses, event).await {
+                                    return;
+                                }
+                            }
+                        });
                     }
-                });
+                }
             }
         });
     });
@@ -440,9 +469,12 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                 .radius(radius::MD)
                 .fill(if active { t.hover } else { t.card.alpha(0.0) })
                 .hover(t.hover)
-                .on_press(move |s: &mut Ui| {
-                    s.active = platform;
-                    s.selected = first_room(&s.app, platform);
+                .on_press(move |s: &mut Ui| match first_room(&s.app, platform) {
+                    Some((platform, room_id)) => open_room(s, platform, room_id),
+                    None => {
+                        s.active = platform;
+                        s.selected = None;
+                    }
                 })
                 .child(el().size(8.0, 8.0).radius(4.0).fill(auth_color(state, t)))
                 .child(
@@ -550,10 +582,7 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
         .radius(radius::MD)
         .fill(if picked { t.hover } else { t.card.alpha(0.0) })
         .hover(t.hover)
-        .on_press(move |s: &mut Ui| {
-            s.active = platform;
-            s.selected = Some((platform, room_id.clone()));
-        })
+        .on_press(move |s: &mut Ui| open_room(s, platform, room_id.clone()))
         .child(
             col()
                 .key("room-copy")
@@ -719,7 +748,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
 
 fn message_row(message: &UnifiedMessage, t: Theme) -> El {
     let from_me = message.is_from_me();
-    let bubble = col()
+    let mut bubble = col()
         .key(format!("msg-{}", message.id()))
         .padding(space::S3)
         .radius(radius::MD)
@@ -735,16 +764,16 @@ fn message_row(message: &UnifiedMessage, t: Theme) -> El {
                 .font(type_::BODY)
                 .color(t.text)
                 .wrap(),
-        )
-        .child(
-            text(if from_me {
-                format!("you - {}", status_label(message.status()))
-            } else {
-                status_label(message.status()).to_owned()
-            })
-            .font(TextStyle::new(10.0, 450.0))
-            .color(t.text_secondary),
         );
+    // Delivery status belongs to outbound messages only; incoming bubbles show
+    // none.
+    if from_me {
+        bubble = bubble.child(
+            text(format!("you - {}", status_label(message.status())))
+                .font(TextStyle::new(10.0, 450.0))
+                .color(t.text_secondary),
+        );
+    }
 
     let mut line = row().w_full().gap(space::S2);
     if from_me {

@@ -10,7 +10,7 @@ pub mod provider;
 pub mod state;
 pub mod store;
 
-pub use event::{AuthInput, AuthState, ProviderEvent, SidecarCommand};
+pub use event::{AppAction, AuthInput, AuthState, ProviderEvent, SidecarCommand};
 pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
     transition_status,

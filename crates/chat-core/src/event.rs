@@ -61,6 +61,26 @@ pub enum ProviderEvent {
     },
 }
 
+/// Every input to the single-owner reducer: provider events plus UI-side
+/// actions. Keeping one enum means `AppState` has exactly one mutation entry
+/// point, so the UI can never reach a setter directly.
+#[derive(Debug, Clone)]
+pub enum AppAction {
+    Provider(ProviderEvent),
+    /// L3/L5: the user opened this room. Clears only that platform's unread
+    /// counter; never touches the same `RoomId` on another platform.
+    RoomOpened {
+        platform: Platform,
+        room_id: RoomId,
+    },
+}
+
+impl From<ProviderEvent> for AppAction {
+    fn from(event: ProviderEvent) -> Self {
+        Self::Provider(event)
+    }
+}
+
 /// Commands written by core to the Go sidecar's stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

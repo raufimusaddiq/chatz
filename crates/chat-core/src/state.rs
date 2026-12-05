@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::event::{AuthState, ProviderEvent};
+use crate::event::{AppAction, AuthState, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
 
@@ -148,8 +148,18 @@ pub struct AppState {
 
 impl AppState {
     /// The single mutation entry point. Pure: no I/O, no time reads, no
-    /// randomness, so the same event stream always yields the same state.
-    pub fn reduce(&mut self, event: ProviderEvent) {
+    /// randomness, so the same input stream always yields the same state.
+    pub fn reduce(&mut self, action: impl Into<AppAction>) {
+        match action.into() {
+            // L3/L5: opening a room clears only that platform's unread badge.
+            AppAction::RoomOpened { platform, room_id } => {
+                self.mark_read(platform, &room_id);
+            }
+            AppAction::Provider(event) => self.reduce_event(event),
+        }
+    }
+
+    fn reduce_event(&mut self, event: ProviderEvent) {
         match event {
             ProviderEvent::AuthChanged { platform, state } => {
                 self.slot_mut(platform).auth = state;
@@ -199,8 +209,9 @@ impl AppState {
             .map_or(0, RoomState::unread_count)
     }
 
-    /// L3: user opened the room; unread drops to zero, never below.
-    pub fn mark_read(&mut self, platform: Platform, id: &RoomId) {
+    /// L3: user opened the room; unread drops to zero, never below. Not part of
+    /// the public surface: callers must go through `reduce(AppAction::RoomOpened)`.
+    pub(crate) fn mark_read(&mut self, platform: Platform, id: &RoomId) {
         if let Some(room) = self.room_states.get_mut(&(platform, id.clone())) {
             room.reset_unread();
         }

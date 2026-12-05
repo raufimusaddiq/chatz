@@ -7,8 +7,8 @@
 use std::error::Error;
 
 use chat_core::{
-    AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, RoomId, Store,
-    UnifiedMessage,
+    AppAction, AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
+    RoomId, Store, UnifiedMessage,
 };
 
 fn message(
@@ -129,6 +129,47 @@ fn main() -> Result<(), Box<dyn Error>> {
             "L3 RAM failed: replay changed unread {unread_before} -> {unread_after}"
         )
         .into());
+    }
+
+    // L3/L5: a room with unread > 0 is cleared by opening it, and the same
+    // RoomId on another platform is untouched.
+    let telegram_unread = state.unread_count(platform, &room);
+    if telegram_unread == 0 {
+        return Err(String::from("L3 setup failed: expected unread > 0 before open").into());
+    }
+    let other = Platform::WhatsApp;
+    state.reduce(ProviderEvent::RoomUpserted {
+        room: Room {
+            id: room.clone(),
+            platform: other,
+            name: String::from("Same id, other platform"),
+        },
+    });
+    state.reduce(ProviderEvent::MessageReceived {
+        message: message(
+            other,
+            &room,
+            &MessageId::new("wa-same-room"),
+            20,
+            "other network",
+        ),
+    });
+    if state.unread_count(other, &room) == 0 {
+        return Err(String::from("L5 setup failed: other platform room has no unread").into());
+    }
+    state.reduce(AppAction::RoomOpened {
+        platform,
+        room_id: room.clone(),
+    });
+    if state.unread_count(platform, &room) != 0 {
+        return Err(format!(
+            "L3 failed: opening the room left unread={}",
+            state.unread_count(platform, &room)
+        )
+        .into());
+    }
+    if state.unread_count(other, &room) == 0 {
+        return Err(String::from("L5 failed: opening a room cleared another platform's").into());
     }
 
     println!("store_smoke: OK");
