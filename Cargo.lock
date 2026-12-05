@@ -3748,11 +3748,17 @@ dependencies = [
 name = "provider-slack"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chat-core",
+ "directories",
+ "getrandom 0.2.17",
  "serde_json",
+ "session-crypto",
+ "sha2 0.10.9",
  "slack-morphism",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
