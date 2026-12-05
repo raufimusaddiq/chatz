@@ -6,15 +6,26 @@
 //! The provider owns the Socket Mode / Web API loop on a Tokio worker and
 //! reports owned `ProviderEvent`s over a bounded mpsc(256) to the UI thread,
 //! which is the only owner of `AppState` and SQLite. `send_text` is gated by
-//! chat-core's `ConnectedToken` (L4). The token comes from the process
-//! environment (`CHATMUX_SLACK_TOKEN` or `SLACK_BOT_TOKEN`/`SLACK_USER_TOKEN`)
-//! and is never written to disk by this crate, so there is no token at rest to
-//! encrypt here. Notifications use the existing `notify_decision` / live
-//! watermark path in the UI: Slack emits plain `MessageReceived` events.
+//! chat-core's `ConnectedToken` (L4). End users sign in with one click: the
+//! OAuth flow in [`oauth`] opens the system browser, verifies the loopback
+//! state, exchanges the code, and stores the tokens encrypted with
+//! `session-crypto`. Developer app credentials (client id/secret, Socket Mode
+//! app token) are baked or overridden, never committed. Notifications use the
+//! existing `notify_decision` / live watermark path in the UI: Slack emits
+//! plain `MessageReceived` events.
 
+mod app;
 mod morphism;
+mod oauth;
 
+pub use app::{SlackAppConfig, SlackAppError, SlackCredSource, slack_cred_source};
 pub use morphism::{MorphismTransport, classify_socket_error};
+pub use oauth::{
+    CALLBACK_READ_TIMEOUT, LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, StoredTokens,
+    callback_counts, delete_tokens, listener_should_stop, load_tokens, oauth_advance,
+    oauth_state_matches, open_in_browser, pick_loopback_port, pkce_challenge, pkce_method,
+    pkce_verifier_len_ok, run_flow, save_tokens,
+};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -240,9 +251,11 @@ pub fn slack_socket_error_class(kind: SlackSocketError) -> SlackSocketAction {
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
     #[error(
-        "no Slack token: set CHATMUX_SLACK_TOKEN (or SLACK_BOT_TOKEN / SLACK_USER_TOKEN)"
+        "no Slack token: sign in with Slack, or set CHATMUX_SLACK_TOKEN (or SLACK_BOT_TOKEN / SLACK_USER_TOKEN)"
     )]
     MissingToken,
+    #[error("slack app config: {0}")]
+    Config(String),
     #[error("slack auth failed: {detail}")]
     Fatal { detail: String },
     #[error("slack transport: {detail}")]
@@ -256,7 +269,7 @@ pub enum SlackError {
 impl SlackError {
     pub fn kind(&self) -> SlackErrorKind {
         match self {
-            Self::Fatal { .. } | Self::MissingToken => SlackErrorKind::AuthFatal,
+            Self::Fatal { .. } | Self::MissingToken | Self::Config(_) => SlackErrorKind::AuthFatal,
             Self::RateLimited { .. } => SlackErrorKind::RateLimit,
             Self::Retryable { .. } | Self::QueueFull => SlackErrorKind::Transport,
         }
@@ -293,18 +306,20 @@ impl SlackConfig {
         }
     }
 
-    /// Resolve the token from the environment. The token is never read from a
-    /// tracked file and never written back, so nothing sensitive is at rest.
+    /// Resolve the token for a developer run: an explicit env token wins, then
+    /// the stored OAuth result. The OAuth result is encrypted by `oauth`; no
+    /// token is ever read from a tracked file.
     pub fn load() -> Result<Self, SlackError> {
-        let token = resolve_token(|key| std::env::var(key).ok()).ok_or(SlackError::MissingToken)?;
-        let app_token = first_env(
-            |key| std::env::var(key).ok(),
-            &[
-                "CHATMUX_SLACK_APP_TOKEN",
-                "SLACK_APP_TOKEN",
-            ],
-        );
-        Ok(Self { token, app_token })
+        let app = SlackAppConfig::load().map_err(|error| SlackError::Config(error.to_string()))?;
+        let stored = load_tokens(&app.tokens_path())
+            .map_err(|error| SlackError::Config(error.to_string()))?;
+        let token = resolve_token(|key| std::env::var(key).ok())
+            .or_else(|| stored.map(|tokens| tokens.access_token))
+            .ok_or(SlackError::MissingToken)?;
+        Ok(Self {
+            token,
+            app_token: app.app_token,
+        })
     }
 }
 
@@ -343,6 +358,10 @@ pub enum SlackCommand {
     MarkRead {
         room: RoomId,
     },
+    /// Start the one-click OAuth flow (system browser + loopback listener).
+    SignIn,
+    /// Forget the stored OAuth tokens and disconnect.
+    SignOut,
 }
 
 /// UI-side handle. Cheap to clone; all calls enqueue on the bounded channel.
@@ -374,6 +393,20 @@ impl SlackProvider {
     pub fn mark_read(&self, room: RoomId) -> Result<(), SlackError> {
         self.commands
             .try_send(SlackCommand::MarkRead { room })
+            .map_err(|_| SlackError::QueueFull)
+    }
+
+    /// Opens the system browser and completes the loopback OAuth flow.
+    pub fn sign_in(&self) -> Result<(), SlackError> {
+        self.commands
+            .try_send(SlackCommand::SignIn)
+            .map_err(|_| SlackError::QueueFull)
+    }
+
+    /// Deletes the stored OAuth tokens and returns to the sign-in panel.
+    pub fn sign_out(&self) -> Result<(), SlackError> {
+        self.commands
+            .try_send(SlackCommand::SignOut)
             .map_err(|_| SlackError::QueueFull)
     }
 }
@@ -429,15 +462,111 @@ pub trait SlackTransport {
     }
 }
 
-/// Drive the provider until the UI drops its command handle.
+/// Why a connected session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The user signed out; the stored tokens are gone.
+    SignedOut,
+    /// The UI dropped its command handle.
+    Closed,
+}
+
+/// Drive the provider for the whole app lifetime: connect when a token is
+/// available, otherwise wait for the one-click OAuth sign-in. A revoked token
+/// deletes the stored result and returns to the same sign-in state.
 pub async fn run(
-    config: SlackConfig,
+    app: SlackAppConfig,
     events: mpsc::Sender<ProviderEvent>,
-    commands: mpsc::Receiver<SlackCommand>,
+    mut commands: mpsc::Receiver<SlackCommand>,
     wake: Wake,
 ) -> Result<(), SlackError> {
-    let transport = MorphismTransport::new(&config)?;
-    run_with(config, transport, events, commands, wake).await
+    let tokens_path = app.tokens_path();
+    loop {
+        let stored = match load_tokens(&tokens_path) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(error.to_string())).await;
+                None
+            }
+        };
+        let token = resolve_token(|key| std::env::var(key).ok())
+            .or_else(|| stored.map(|tokens| tokens.access_token));
+        if let Some(token) = token {
+            let config = SlackConfig {
+                token,
+                app_token: app.app_token.clone(),
+            };
+            let transport = MorphismTransport::new(&config)?;
+            match run_with(config, transport, events.clone(), &mut commands, wake.clone()).await {
+                Ok(SessionEnd::Closed) => return Ok(()),
+                Ok(SessionEnd::SignedOut) => {
+                    let _ = delete_tokens(&tokens_path);
+                }
+                Err(error) if error.class() == SlackErrorClass::Fatal => {
+                    // A revoked/expired token must not trap the user on an
+                    // error screen: drop it and go back to sign-in.
+                    let _ = delete_tokens(&tokens_path);
+                    let _ = emit_auth(
+                        &events,
+                        &wake,
+                        SlackAuth::Disconnected,
+                        Some(String::from("Slack session expired. Sign in again.")),
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let _ = emit_auth(
+                &events,
+                &wake,
+                SlackAuth::Disconnected,
+                Some(String::from("Sign in with Slack to continue.")),
+            )
+            .await;
+        }
+
+        // Disconnected: wait for the user to start (or cancel) sign-in.
+        loop {
+            match commands.recv().await {
+                None => return Ok(()),
+                Some(SlackCommand::SignIn) => {
+                    let _ = emit_auth(
+                        &events,
+                        &wake,
+                        SlackAuth::Disconnected,
+                        Some(String::from("Opening your browser…")),
+                    )
+                    .await;
+                    let opener = |url: &str| open_in_browser(url);
+                    match run_flow(&app, &tokens_path, &opener).await {
+                        Ok(_) => break,
+                        Err(error) => {
+                            let _ = emit_auth(
+                                &events,
+                                &wake,
+                                SlackAuth::Error,
+                                Some(error.to_string()),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Some(SlackCommand::SignOut) => {
+                    let _ = delete_tokens(&tokens_path);
+                    let _ = emit_auth(
+                        &events,
+                        &wake,
+                        SlackAuth::Disconnected,
+                        Some(String::from("Signed out.")),
+                    )
+                    .await;
+                }
+                // Sends, reads and history are meaningless before sign-in.
+                Some(_) => {}
+            }
+        }
+    }
 }
 
 /// Transport-agnostic loop: auth, room sync, commands, socket events and
@@ -448,9 +577,9 @@ pub async fn run_with<T: SlackTransport>(
     config: SlackConfig,
     mut transport: T,
     events: mpsc::Sender<ProviderEvent>,
-    mut commands: mpsc::Receiver<SlackCommand>,
+    commands: &mut mpsc::Receiver<SlackCommand>,
     wake: Wake,
-) -> Result<(), SlackError> {
+) -> Result<SessionEnd, SlackError> {
     let has_token = !config.token.trim().is_empty();
     if !has_token {
         let state = slack_auth_transition(false, false);
@@ -554,7 +683,7 @@ pub async fn run_with<T: SlackTransport>(
                             if !emit(&events, &wake, ProviderEvent::MessageReceived { message })
                                 .await
                             {
-                                return Ok(());
+                                return Ok(SessionEnd::Closed);
                             }
                             rows = rows.saturating_add(1);
                         }
@@ -576,11 +705,23 @@ pub async fn run_with<T: SlackTransport>(
             Step::Command(Some(SlackCommand::MarkRead { room })) => {
                 let _ = transport.mark_read(&room).await;
             }
-            Step::Command(None) => break,
+            // Already connected: a duplicate sign-in click is a no-op.
+            Step::Command(Some(SlackCommand::SignIn)) => {}
+            Step::Command(Some(SlackCommand::SignOut)) => {
+                let _ = emit_auth(
+                    &events,
+                    &wake,
+                    SlackAuth::Disconnected,
+                    Some(String::from("Signed out.")),
+                )
+                .await;
+                return Ok(SessionEnd::SignedOut);
+            }
+            Step::Command(None) => return Ok(SessionEnd::Closed),
             Step::Message(Ok(Some(message))) => {
                 let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
             }
-            Step::Message(Ok(None)) => break,
+            Step::Message(Ok(None)) => return Ok(SessionEnd::Closed),
             // A dropped socket moves the slot to Disconnected, then reconnects
             // after the current backoff. Sleep before bumping, so the first
             // retry matches slack_backoff_starts_small (1 s).
@@ -588,7 +729,7 @@ pub async fn run_with<T: SlackTransport>(
                 if !slack_should_retry(error.class()) {
                     let detail = error.to_string();
                     let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
-                    return Ok(());
+                    return Ok(SessionEnd::Closed);
                 }
                 let state = slack_socket_disconnect_state();
                 let detail = error.to_string();
@@ -616,7 +757,7 @@ pub async fn run_with<T: SlackTransport>(
                             let _ =
                                 emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
                             if !slack_should_retry(error.class()) {
-                                return Ok(());
+                                return Ok(SessionEnd::Closed);
                             }
                             let seconds =
                                 retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
@@ -673,7 +814,6 @@ pub async fn run_with<T: SlackTransport>(
             }
         }
     }
-    Ok(())
 }
 
 enum Step {

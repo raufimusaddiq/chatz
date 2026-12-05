@@ -5,4 +5,7 @@ target/
 telegram.json
 *.session
 *.cookies
+# Slack developer app identity and encrypted OAuth tokens (never commit)
+slack.json
+*.tokens
 .chatmux/
