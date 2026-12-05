@@ -164,7 +164,7 @@ fn validate_credentials(
 /// Pair presence for one credential source. Rust mirror of `CredPair` in
 /// `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CredPair {
+pub enum CredPair {
     Absent,
     Half,
     Present,
@@ -173,7 +173,7 @@ enum CredPair {
 /// Winning source (or the half/none errors). Rust mirror of `CredResolution`
 /// in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CredResolution {
+pub enum CredResolution {
     None,
     Half,
     Env,
@@ -183,6 +183,10 @@ enum CredResolution {
 
 /// One-to-one Rust mirror of `resolve_source` in `spec/LAWS.bend`.
 ///
+/// `debug` is `cfg!(debug_assertions)` at the real call site. Release builds
+/// ignore the env and file overrides completely, so only the baked identity can
+/// ever be used.
+///
 /// LAW: cred_env_wins
 /// LAW: cred_file_beats_baked
 /// LAW: cred_baked_last_resort
@@ -190,7 +194,21 @@ enum CredResolution {
 /// LAW: cred_file_half_is_error
 /// LAW: cred_baked_half_is_error
 /// LAW: cred_none_missing
-fn resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution {
+/// LAW: release_ignores_overrides
+/// LAW: release_unbaked_missing
+pub fn resolve_source(
+    debug: bool,
+    env: CredPair,
+    file: CredPair,
+    baked: CredPair,
+) -> CredResolution {
+    if !debug {
+        return match baked {
+            CredPair::Present => CredResolution::Baked,
+            CredPair::Half => CredResolution::Half,
+            CredPair::Absent => CredResolution::None,
+        };
+    }
     match env {
         CredPair::Present => CredResolution::Env,
         CredPair::Half => CredResolution::Half,
@@ -206,6 +224,7 @@ fn resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolut
     }
 }
 
+#[cfg(debug_assertions)]
 fn pair_of(id: bool, hash: bool) -> CredPair {
     match (id, hash) {
         (true, true) => CredPair::Present,
@@ -236,8 +255,9 @@ fn file_presence(raw: Option<&str>) -> CredPair {
     }
 }
 
-/// Credential order: runtime env, then the app-data file, then the values baked
-/// into the binary. Env and file are developer overrides; end users have none.
+/// Credential order in debug builds: runtime env, then the app-data file, then
+/// the values baked into the binary. Env and file are developer overrides only;
+/// a release build never reads either, so only the baked identity is used.
 ///
 /// The branch selection is `resolve_source` above, the Rust mirror of
 /// `spec/LAWS.bend`.
@@ -249,23 +269,40 @@ pub fn resolve_credentials(
     env: impl Fn(&str) -> Option<String>,
     baked: Option<(&str, &str)>,
 ) -> Result<(i32, String), TelegramError> {
-    let env_value = |key: &str| env(key).filter(|value| !value.trim().is_empty());
-    let env_id = env_value("TG_API_ID");
-    let env_hash = env_value("TG_API_HASH");
-    let env_pair = pair_of(env_id.is_some(), env_hash.is_some());
+    let debug = cfg!(debug_assertions);
 
-    // Only consult the file when env cannot win, so an env override still
-    // works even when telegram.json is missing or unreadable.
-    let file_raw = if env_pair == CredPair::Absent {
-        match std::fs::read_to_string(data_dir.join("telegram.json")) {
-            Ok(raw) => Some(raw),
-            // No override file: fall through to the build-time pair.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(TelegramError::Io(error.to_string())),
-        }
-    } else {
-        None
+    #[cfg(debug_assertions)]
+    let (env_pair, env_id, env_hash, file_raw) = {
+        let env_value = |key: &str| env(key).filter(|value| !value.trim().is_empty());
+        let env_id = env_value("TG_API_ID");
+        let env_hash = env_value("TG_API_HASH");
+        let env_pair = pair_of(env_id.is_some(), env_hash.is_some());
+        // Only consult the file when env cannot win, so an env override still
+        // works even when telegram.json is missing or unreadable.
+        let file_raw = if env_pair == CredPair::Absent {
+            match std::fs::read_to_string(data_dir.join("telegram.json")) {
+                Ok(raw) => Some(raw),
+                // No override file: fall through to the build-time pair.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(TelegramError::Io(error.to_string())),
+            }
+        } else {
+            None
+        };
+        (env_pair, env_id, env_hash, file_raw)
     };
+    // Release builds ignore the developer env and file overrides entirely.
+    #[cfg(not(debug_assertions))]
+    let (env_pair, env_id, env_hash, file_raw): (
+        CredPair,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = {
+        let _ = (data_dir, &env);
+        (CredPair::Absent, None, None, None)
+    };
+
     // A file with both keys is Present, exactly one key is Half
     // (`cred_file_half_is_error`), and a malformed file stays Present so the
     // parse in the File arm reports the real error.
@@ -276,7 +313,7 @@ pub fn resolve_credentials(
         CredPair::Absent
     };
 
-    match resolve_source(env_pair, file_pair, baked_pair) {
+    match resolve_source(debug, env_pair, file_pair, baked_pair) {
         CredResolution::Env => match (env_id, env_hash) {
             (Some(id), Some(hash)) => validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH"),
             // The Half arm below owns this case; keep a clear error if the
@@ -294,9 +331,7 @@ pub fn resolve_credentials(
             validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json")
         }
         CredResolution::Baked => match baked {
-            Some((id, hash)) => {
-                validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH")
-            }
+            Some((id, hash)) => validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH"),
             None => Err(TelegramError::MissingCredentials),
         },
         CredResolution::Half => Err(TelegramError::Config(String::from(
@@ -307,11 +342,15 @@ pub fn resolve_credentials(
 }
 
 impl TelegramConfig {
-    /// Resolve credentials (env > file > baked) and locate the app data dir.
+    /// Resolve credentials and locate the app data dir. Release builds use the
+    /// baked pair only; env and `telegram.json` are debug overrides.
     pub fn load() -> Result<Self, TelegramError> {
         let data_dir = app_data_dir();
+        #[cfg(debug_assertions)]
         let (api_id, api_hash) =
             resolve_credentials(&data_dir, |key| std::env::var(key).ok(), baked_pair())?;
+        #[cfg(not(debug_assertions))]
+        let (api_id, api_hash) = resolve_credentials(&data_dir, |_| None, baked_pair())?;
         Ok(Self {
             api_id,
             api_hash,

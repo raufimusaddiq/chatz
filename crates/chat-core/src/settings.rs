@@ -1,0 +1,124 @@
+//! User-facing app settings. Everything a user can change lives here, never in
+//! an environment variable or a hand-edited config file. Only booleans are
+//! stored: account credentials stay in the providers' encrypted session files
+//! (`provider-telegram`, `provider-sidecar`), never in this file.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// A tiny TOML-compatible JSON document written atomically to the app data dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Desktop notifications on/off.
+    pub notifications: bool,
+    /// Show the message body in a toast (sender-only when off).
+    pub previews: bool,
+    /// Launch hidden in the tray.
+    pub start_minimized: bool,
+    /// The user has passed the first-run Welcome screen (signed in or skipped).
+    pub welcome_done: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+            previews: true,
+            start_minimized: false,
+            welcome_done: false,
+        }
+    }
+}
+
+/// What to do with the settings file before parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsLoad {
+    /// No file yet: defaults, no warning.
+    Defaults,
+    /// Parsed cleanly: use it.
+    Use,
+    /// Present but corrupt: move it aside, then default.
+    Quarantine,
+}
+
+/// Corrupt settings are quarantined, never silently overwritten. Mirrors
+/// `settings_load_action` in `spec/LAWS.bend`.
+///
+/// LAW: settings_corrupt_quarantined
+/// LAW: settings_missing_defaults
+/// LAW: settings_valid_used
+pub fn settings_load_action(read_ok: bool, parsed: bool) -> SettingsLoad {
+    match (read_ok, parsed) {
+        (true, true) => SettingsLoad::Use,
+        (true, false) => SettingsLoad::Quarantine,
+        (false, _) => SettingsLoad::Defaults,
+    }
+}
+
+impl Settings {
+    /// Loads `settings.json`; a missing file is the defaults, so a first run
+    /// never needs a config file. A corrupt file is moved to
+    /// `settings.json.bad` before the defaults are used, so a later save never
+    /// silently overwrites it.
+    pub fn load(path: &Path) -> Self {
+        let raw = std::fs::read_to_string(path).ok();
+        let parsed = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        match settings_load_action(raw.is_some(), parsed.is_some()) {
+            SettingsLoad::Use => parsed.unwrap_or_default(),
+            SettingsLoad::Defaults => Self::default(),
+            SettingsLoad::Quarantine => {
+                let bad = path.with_extension("json.bad");
+                eprintln!(
+                    "chatmux: settings file {} is corrupt; moving it to {}",
+                    path.display(),
+                    bad.display()
+                );
+                if let Err(rename) = std::fs::rename(path, &bad) {
+                    eprintln!(
+                        "chatmux: cannot move corrupt settings to {}: {rename}",
+                        bad.display()
+                    );
+                }
+                Self::default()
+            }
+        }
+    }
+
+    /// Writes `settings.json` through a temp file and rename, so a crash never
+    /// leaves a half-written file.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let Some(parent) = path.parent() else {
+            return Err(String::from("settings path has no parent"));
+        };
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        let body =
+            serde_json::to_vec_pretty(self).map_err(|error| format!("settings encode: {error}"))?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, body)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        std::fs::rename(&temp, path)
+            .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+    }
+}
+
+/// Notifications off silences every toast, whatever the per-message gate said.
+///
+/// LAW: settings_notifications_off_no_toast
+/// LAW: settings_notifications_on_keeps
+pub fn notifications_allowed(enabled: bool, decided: bool) -> bool {
+    enabled && decided
+}
+
+/// Previews off keeps the sender but drops the body from a toast. Mirrors
+/// `preview_body_len`: the length is zero exactly when previews are off.
+///
+/// LAW: settings_previews_off_no_body
+/// LAW: settings_previews_on_keeps_body
+pub fn toast_body(previews: bool, body: &str) -> &str {
+    if previews { body } else { "" }
+}

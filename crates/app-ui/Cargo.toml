@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 chat-core = { path = "../chat-core" }
+directories = "6"
 provider-telegram = { path = "../provider-telegram" }
 provider-sidecar = { path = "../provider-sidecar" }
 provider-slack = { path = "../provider-slack" }

@@ -140,7 +140,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // Burst cap: at most INDIVIDUAL_TOASTS individual plus one summary.
     let eligible = INDIVIDUAL_TOASTS + 5;
-    let individual = (0..eligible).filter(|index| burst_individual(*index)).count();
+    let individual = (0..eligible)
+        .filter(|index| burst_individual(*index))
+        .count();
     if individual != INDIVIDUAL_TOASTS
         || !burst_summary(eligible)
         || burst_summary(INDIVIDUAL_TOASTS)
@@ -164,14 +166,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first_delivery = once.reduce(ProviderEvent::MessageReceived {
         message: live_once.clone(),
     });
-    let second_delivery = once.reduce(ProviderEvent::MessageReceived {
-        message: live_once,
-    });
+    let second_delivery = once.reduce(ProviderEvent::MessageReceived { message: live_once });
     if !first_delivery || second_delivery {
-        return Err(format!(
-            "idempotency failed: first={first_delivery} second={second_delivery}"
-        )
-        .into());
+        return Err(
+            format!("idempotency failed: first={first_delivery} second={second_delivery}").into(),
+        );
     }
     if !notify_decision(false, false, false, true, first_delivery)
         || notify_decision(false, false, false, true, second_delivery)
@@ -297,6 +296,119 @@ fn main() -> Result<(), Box<dyn Error>> {
             state.unread_count(other, &room)
         )
         .into());
+    }
+
+    // T-19 review: Remove data purges only that platform. SQLite deletes the
+    // rows (and the trigger clears FTS); the reducer clears only that
+    // platform's rooms/messages/unread and disconnects its slot.
+    let purge_store = Store::open_in_memory()?;
+    let tg_purge_room = RoomId::new("tg-purge-room");
+    let wa_keep_room = RoomId::new("wa-keep-room");
+    purge_store.upsert_message(&message(
+        Platform::Telegram,
+        &tg_purge_room,
+        &MessageId::new("tg-purge"),
+        40,
+        "purge-only needle",
+    ))?;
+    purge_store.upsert_message(&message(
+        Platform::WhatsApp,
+        &wa_keep_room,
+        &MessageId::new("wa-keep"),
+        41,
+        "keep-only needle",
+    ))?;
+    let removed = purge_store.purge_platform(Platform::Telegram)?;
+    if removed != 1 {
+        return Err(format!("purge removed {removed} rows, expected 1").into());
+    }
+    if purge_store.message_count(Platform::Telegram, &tg_purge_room)? != 0 {
+        return Err(String::from("purge left Telegram rows behind").into());
+    }
+    if purge_store.message_count(Platform::WhatsApp, &wa_keep_room)? != 1 {
+        return Err(String::from("purge removed another platform's rows").into());
+    }
+    if !purge_store
+        .search_page("purge-only needle", 0, 10)?
+        .hits()
+        .is_empty()
+    {
+        return Err(String::from("purge left a Telegram FTS row behind").into());
+    }
+    if purge_store
+        .search_page("keep-only needle", 0, 10)?
+        .hits()
+        .is_empty()
+    {
+        return Err(String::from("purge removed another platform's FTS row").into());
+    }
+
+    let mut purge_state = AppState::default();
+    for platform in [Platform::Telegram, Platform::WhatsApp] {
+        purge_state.reduce(ProviderEvent::AuthChanged {
+            platform,
+            state: chat_core::AuthState::Connected,
+            detail: None,
+            flow_id: None,
+        });
+    }
+    purge_state.reduce(ProviderEvent::RoomUpserted {
+        room: Room {
+            id: tg_purge_room.clone(),
+            platform: Platform::Telegram,
+            name: String::from("Telegram purge"),
+        },
+    });
+    purge_state.reduce(ProviderEvent::RoomUpserted {
+        room: Room {
+            id: wa_keep_room.clone(),
+            platform: Platform::WhatsApp,
+            name: String::from("WhatsApp keep"),
+        },
+    });
+    purge_state.reduce(AppAction::MessageArrived {
+        message: message(
+            Platform::Telegram,
+            &tg_purge_room,
+            &MessageId::new("tg-purge"),
+            40,
+            "purge-only needle",
+        ),
+        is_new_row: true,
+    });
+    purge_state.reduce(AppAction::MessageArrived {
+        message: message(
+            Platform::WhatsApp,
+            &wa_keep_room,
+            &MessageId::new("wa-keep"),
+            41,
+            "keep-only needle",
+        ),
+        is_new_row: true,
+    });
+    purge_state.reduce(AppAction::PlatformPurged {
+        platform: Platform::Telegram,
+    });
+    if purge_state
+        .room(Platform::Telegram, &tg_purge_room)
+        .is_some()
+    {
+        return Err(String::from("purge left the Telegram room in AppState").into());
+    }
+    if purge_state
+        .room(Platform::WhatsApp, &wa_keep_room)
+        .is_none()
+    {
+        return Err(String::from("purge removed the WhatsApp room").into());
+    }
+    if purge_state.unread_count(Platform::WhatsApp, &wa_keep_room) == 0 {
+        return Err(String::from("purge cleared another platform's unread").into());
+    }
+    if purge_state.auth_state(Platform::Telegram) != chat_core::AuthState::Disconnected {
+        return Err(String::from("purge did not disconnect the purged platform").into());
+    }
+    if purge_state.auth_state(Platform::WhatsApp) != chat_core::AuthState::Connected {
+        return Err(String::from("purge disconnected another platform").into());
     }
 
     println!("store_smoke: OK");

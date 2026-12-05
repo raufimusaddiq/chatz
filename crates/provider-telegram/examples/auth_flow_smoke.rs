@@ -14,8 +14,8 @@ use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, Platform, ProviderEvent, RoomId,
 };
 use provider_telegram::{
-    TelegramCommand, TelegramConfig, TelegramError, TelegramMark, TelegramProvider,
-    has_baked_credentials, resolve_credentials,
+    CredPair, CredResolution, TelegramCommand, TelegramConfig, TelegramError, TelegramMark,
+    TelegramProvider, has_baked_credentials, resolve_credentials, resolve_source,
 };
 
 /// Fake values only. The real developer credentials are never read here.
@@ -131,6 +131,36 @@ fn config_order_checks() -> Result<(), Box<dyn Error>> {
             return Err(format!("half telegram.json must be a config error, got {other:?}").into());
         }
     }
+
+    // 9. Release builds ignore env and file overrides: baked wins, no baked is
+    //    missing.
+    check(
+        resolve_source(
+            false,
+            CredPair::Present,
+            CredPair::Present,
+            CredPair::Present,
+        ) == CredResolution::Baked,
+        "release must ignore env and file overrides",
+    )?;
+    check(
+        resolve_source(
+            false,
+            CredPair::Present,
+            CredPair::Present,
+            CredPair::Absent,
+        ) == CredResolution::None,
+        "release without baked values is missing",
+    )?;
+    check(
+        resolve_source(
+            true,
+            CredPair::Present,
+            CredPair::Present,
+            CredPair::Present,
+        ) == CredResolution::Env,
+        "debug keeps env > file > baked",
+    )?;
 
     Ok(())
 }
@@ -248,7 +278,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         state: AuthState::WaitingForPhone,
         detail: None,
         flow_id: None,
-});
+    });
 
     // A code on the phone screen is a no-op (mismatch law).
     app.reduce(AppAction::AuthInput {
@@ -303,7 +333,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         state: AuthState::Connected,
         detail: None,
         flow_id: None,
-});
+    });
     check(
         app.auth_state(Platform::Telegram) == AuthState::Connected,
         "provider confirmation must connect",
@@ -332,7 +362,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         state: AuthState::Error,
         detail: None,
         flow_id: None,
-});
+    });
     retry.reduce(AppAction::AuthInput {
         platform: Platform::Telegram,
         input: AuthInput::Phone(String::from("+15551234567")),
