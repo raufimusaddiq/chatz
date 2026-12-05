@@ -49,6 +49,10 @@ struct Ui {
     commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
     store: Option<Store>,
+    /// Last persistence failure, rendered as a visible notice.
+    store_error: Option<String>,
+    /// Last auth failure text from the provider, shown in the auth panel.
+    auth_error: Option<String>,
     active: Platform,
     selected: Option<(Platform, RoomId)>,
 }
@@ -76,11 +80,23 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
-        // so SQLite and RAM apply the same idempotent upsert.
+        // so SQLite and RAM apply the same idempotent upsert. A failure must be
+        // visible: never discard it and never log message bodies.
         if let ProviderEvent::MessageReceived { message } = &event
             && let Some(store) = s.store.as_ref()
+            && let Err(error) = store.upsert_message(message)
         {
-            let _ = store.upsert_message(message);
+            let text = format!("store upsert failed: {error}");
+            eprintln!("chatmux: {text}");
+            s.store_error = Some(text);
+        }
+        if let ProviderEvent::AuthChanged {
+            state: AuthState::Error,
+            detail: Some(text),
+            ..
+        } = &event
+        {
+            s.auth_error = Some(text.clone());
         }
         s.app.reduce(event);
         changed = true;
@@ -92,16 +108,15 @@ fn init() -> Ui {
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
     spawn_mock(command_rx, event_tx.clone());
-    let telegram = spawn_telegram(event_tx);
-
-    let mut app = seed_state();
-    if telegram.is_none() {
-        // Missing api_id/api_hash. The auth screen explains how to set them.
-        app.reduce(ProviderEvent::AuthChanged {
-            platform: Platform::Telegram,
-            state: AuthState::Error,
-        });
-    }
+    let (telegram, auth_error) = spawn_telegram(event_tx);
+    let app = seed_state();
+    let (store, store_error) = match open_store() {
+        Ok(store) => (Some(store), None),
+        Err(error) => {
+            eprintln!("chatmux: {error}");
+            (None, Some(error))
+        }
+    };
 
     let mut ui = Ui {
         app,
@@ -110,7 +125,9 @@ fn init() -> Ui {
         events: event_rx,
         commands: command_tx,
         telegram,
-        store: open_store(),
+        store,
+        store_error,
+        auth_error,
         active: Platform::Telegram,
         selected: None,
     };
@@ -225,8 +242,24 @@ async fn emit(events: &mpsc::Sender<ProviderEvent>, event: ProviderEvent) -> boo
     true
 }
 
-fn spawn_telegram(events: mpsc::Sender<ProviderEvent>) -> Option<TelegramProvider> {
-    let config = TelegramConfig::load().ok()?;
+/// Starts the Telegram worker. On a config or runtime error the failure is
+/// reported as an `AuthChanged(Error)` event (with detail) so the UI can show
+/// it instead of silently sitting on Disconnected.
+fn spawn_telegram(
+    events: mpsc::Sender<ProviderEvent>,
+) -> (Option<TelegramProvider>, Option<String>) {
+    let config = match TelegramConfig::load() {
+        Ok(config) => config,
+        Err(error) => {
+            let text = format!("telegram setup failed: {error}");
+            let _ = events.try_send(ProviderEvent::AuthChanged {
+                platform: Platform::Telegram,
+                state: AuthState::Error,
+                detail: Some(text.clone()),
+            });
+            return (None, Some(text));
+        }
+    };
     let (command_tx, command_rx) =
         mpsc::channel::<TelegramCommand>(provider_telegram::CHANNEL_CAPACITY);
     let provider = TelegramProvider::new(command_tx);
@@ -235,32 +268,54 @@ fn spawn_telegram(events: mpsc::Sender<ProviderEvent>) -> Option<TelegramProvide
             waker();
         }
     });
+    let report_events = events.clone();
+    let report_wake = wake.clone();
     let _handle = std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
             Ok(runtime) => runtime,
-            Err(_) => return,
+            Err(error) => {
+                let text = format!("telegram runtime could not start: {error}");
+                let _ = report_events.try_send(ProviderEvent::AuthChanged {
+                    platform: Platform::Telegram,
+                    state: AuthState::Error,
+                    detail: Some(text),
+                });
+                return;
+            }
         };
         runtime.block_on(async move {
-            let _ = provider_telegram::run(config, events, command_rx, wake).await;
+            if let Err(error) = provider_telegram::run(config, events, command_rx, wake).await {
+                let text = format!("telegram provider stopped: {error}");
+                eprintln!("chatmux: {text}");
+                let _ = report_events
+                    .send(ProviderEvent::AuthChanged {
+                        platform: Platform::Telegram,
+                        state: AuthState::Error,
+                        detail: Some(text),
+                    })
+                    .await;
+                report_wake();
+            }
         });
     });
-    Some(provider)
+    (Some(provider), None)
 }
 
-fn open_store() -> Option<Store> {
+/// Opens the SQLite store. No silent in-memory fallback: a failure is returned
+/// so the UI can show it.
+fn open_store() -> Result<Store, String> {
     let dir = std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(".chatmux"))
         .join("ChatMux");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return Store::open_in_memory().ok();
-    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     Store::open(dir.join("chatmux.sqlite"))
-        .or_else(|_| Store::open_in_memory())
-        .ok()
+        .map_err(|error| format!("cannot open chatmux.sqlite: {error}"))
 }
 
 fn now_ms() -> i64 {
@@ -423,14 +478,11 @@ fn auth_for(platform: Platform) -> AuthState {
 
 fn seed_events() -> Vec<ProviderEvent> {
     let mut events = Vec::new();
-    for platform in [
-        Platform::WhatsApp,
-        Platform::Instagram,
-        Platform::Slack,
-    ] {
+    for platform in [Platform::WhatsApp, Platform::Instagram, Platform::Slack] {
         events.push(ProviderEvent::AuthChanged {
             platform,
             state: auth_for(platform),
+            detail: None,
         });
     }
     let mut index: i64 = 0;
@@ -493,21 +545,40 @@ fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> 
 
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let t = tok::theme(cx.system_dark());
-    el().key("root")
+    let mut root = col()
+        .key("root")
         .w_full()
         .h_full()
         .system_material(SystemMaterial::Glass)
-        .fill(t.bg.alpha(0.94))
-        .child(
+        .fill(t.bg.alpha(0.94));
+    // Persistence failure notice: visible, never a silent downgrade.
+    if let Some(error) = s.store_error.as_ref() {
+        root = root.child(
             row()
+                .key("store-error")
                 .w_full()
-                .h_full()
-                .child(platform_sidebar(s, t))
-                .child(el().w(1.0).h_full().fill(t.separator))
-                .child(room_list(s, t))
-                .child(el().w(1.0).h_full().fill(t.separator))
-                .child(chat_area(s, t)),
-        )
+                .h(30.0)
+                .px(12.0)
+                .center_y()
+                .fill(t.card)
+                .child(
+                    text(format!("Storage error: {error}"))
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .truncate(),
+                ),
+        );
+    }
+    root.child(
+        row()
+            .w_full()
+            .h_full()
+            .child(platform_sidebar(s, t))
+            .child(el().w(1.0).h_full().fill(t.separator))
+            .child(room_list(s, t))
+            .child(el().w(1.0).h_full().fill(t.separator))
+            .child(chat_area(s, t)),
+    )
 }
 
 fn platform_sidebar(s: &Ui, t: Theme) -> El {
@@ -699,6 +770,11 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
 fn telegram_auth_area(s: &Ui, t: Theme) -> El {
     let state = s.app.auth_state(Platform::Telegram);
     let (title, hint) = auth_copy(state);
+    let hint = if state == AuthState::Error {
+        s.auth_error.as_deref().unwrap_or(hint)
+    } else {
+        hint
+    };
     let field = auth_field_label(state);
     col()
         .key("chat")
@@ -736,8 +812,7 @@ fn telegram_auth_area(s: &Ui, t: Theme) -> El {
                             .wrap(),
                     )
                     .child(
-                        el()
-                            .key("auth-input-shell")
+                        el().key("auth-input-shell")
                             .w_full()
                             .h(38.0)
                             .px(space::S3)
@@ -799,10 +874,9 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
             "Telegram disconnected",
             "Enter your phone number to reconnect.",
         ),
-        AuthState::WaitingForQr | AuthState::Connected => (
-            "Telegram",
-            "Not waiting for auth input.",
-        ),
+        AuthState::WaitingForQr | AuthState::Connected => {
+            ("Telegram", "Not waiting for auth input.")
+        }
     }
 }
 
@@ -816,7 +890,8 @@ fn auth_field_label(state: AuthState) -> &'static str {
 }
 
 fn chat_area(s: &Ui, t: Theme) -> El {
-    if s.active == Platform::Telegram && s.app.auth_state(Platform::Telegram) != AuthState::Connected
+    if s.active == Platform::Telegram
+        && s.app.auth_state(Platform::Telegram) != AuthState::Connected
     {
         return telegram_auth_area(s, t);
     }
@@ -1037,9 +1112,7 @@ fn submit_auth(s: &mut Ui) {
         AuthState::WaitingForPhone | AuthState::Error => AuthInput::Phone(body),
         AuthState::WaitingForCode => AuthInput::Code(body),
         AuthState::WaitingForPassword => AuthInput::Password(body),
-        AuthState::Disconnected
-        | AuthState::WaitingForQr
-        | AuthState::Connected => return,
+        AuthState::Disconnected | AuthState::WaitingForQr | AuthState::Connected => return,
     };
     // One mutation path: next_auth lives in chat-core and mirrors the Bend law.
     s.app.reduce(AppAction::AuthInput {

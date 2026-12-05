@@ -388,9 +388,12 @@ def next_auth(curr: AuthState, input: AuthInput) -> AuthState:
         case _:
           curr
     case WaitingForPassword{}:
+      # L4: the user's password input only records the attempt. Only a
+      # provider-confirmed AuthChanged(Connected) may move the slot to
+      # Connected, so no ConnectedToken can exist before Telegram agrees.
       match input:
         case Password{}:
-          Connected{}
+          WaitingForPassword{}
         case _:
           curr
     case Error{}:
@@ -408,8 +411,33 @@ law auth_phone_requests_code:
 law auth_code_requests_password:
   {next_auth(WaitingForCode{}, Code{}) == WaitingForPassword{} : AuthState}
 
-law auth_password_connects:
-  {next_auth(WaitingForPassword{}, Password{}) == Connected{} : AuthState}
+law auth_password_waits:
+  {next_auth(WaitingForPassword{}, Password{}) == WaitingForPassword{} : AuthState}
+
+# L4: no user AuthInput can produce Connected. Only a provider event
+# (AuthChanged(Connected)) can, and this law pins that the reducer path is
+# incapable of it: connected output implies the state was already Connected.
+def auth_is_connected(state: AuthState) -> Bool:
+  match state:
+    case Connected{}:
+      True{}
+    case _:
+      False{}
+
+def auth_input_connects(curr: AuthState, input: AuthInput) -> Bool:
+  auth_is_connected(next_auth(curr, input))
+
+def auth_was_connected(curr: AuthState) -> Bool:
+  match curr:
+    case Connected{}:
+      True{}
+    case _:
+      False{}
+
+law auth_input_connected_only_if_connected:
+  for curr: AuthState
+  for input: AuthInput
+  {auth_input_connects(curr, input) == auth_was_connected(curr) : Bool}
 
 law auth_phone_ignores_code:
   {next_auth(WaitingForPhone{}, Code{}) == WaitingForPhone{} : AuthState}

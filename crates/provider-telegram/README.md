@@ -17,8 +17,11 @@ tools). Provide them in either way:
 ```
 
 Both the config and the MTProto session (`%APPDATA%\ChatMux\telegram.session`)
-are gitignored. The session file contains the login authorization key, so treat
-it as a secret too. Delete it to force a fresh login.
+are gitignored. **The session file is plaintext and equals full account access**
+(it holds the MTProto authorization key). Anyone who can read it can act as the
+account, so protect it like a password. Delete it to force a fresh login.
+Encryption at rest (DPAPI/keychain) is follow-up ticket **T-8**; the file is
+written atomically (temp + fsync + rename) so a crash cannot corrupt it.
 
 ## Login flow
 
@@ -28,7 +31,9 @@ it as a secret too. Delete it to force a fresh login.
 3. `AuthInput::Phone` -> `request_login_code` -> `WaitingForCode`.
 4. `AuthInput::Code` -> `sign_in`; if Telegram asks for 2FA ->
    `WaitingForPassword`.
-5. `AuthInput::Password` -> `check_password` -> `Connected`.
+5. `AuthInput::Password` -> `check_password`; the input itself does **not**
+   connect. Only the provider's confirmed `AuthChanged(Connected)` moves the
+   slot, so no `ConnectedToken` exists before Telegram accepts the password.
 
 Every transition is a `chat_core::AppAction::AuthInput` through
 `AppState::reduce`, which calls `chat_core::auth::next_auth`. That function is
@@ -38,7 +43,8 @@ one-to-one with the Bend law in `spec/LAWS.bend`:
 | --- | --- |
 | `auth_phone_requests_code` | `auth::next_auth(WaitingForPhone, Phone)` |
 | `auth_code_requests_password` | `auth::next_auth(WaitingForCode, Code)` |
-| `auth_password_connects` | `auth::next_auth(WaitingForPassword, Password)` |
+| `auth_password_waits` | `auth::next_auth(WaitingForPassword, Password)` (stays waiting) |
+| `auth_input_connected_only_if_connected` | every `AuthInput` arm: no input reaches `Connected` |
 | `auth_phone_ignores_code` / `auth_code_ignores_phone` / `auth_password_ignores_code` | mismatch arms of `next_auth` |
 | `auth_error_retries_phone` | `AuthState::Error` arm of `next_auth` |
 | `auth_connected_terminal` / `auth_disconnected_ignores` | terminal arms of `next_auth` |
@@ -60,7 +66,9 @@ one-to-one with the Bend law in `spec/LAWS.bend`:
 
 `FileSession` implements `grammers_session::Session` over a JSON snapshot of
 `SessionData` (home DC, DC options, cached peers, update state). It is written
-after every mutation and read on start. This avoids linking a second bundled
+after every mutation via a sibling temp file + `sync_all` + atomic rename, and
+read on start (only a missing file starts empty; any other read error aborts
+rather than overwriting the real login). This avoids linking a second bundled
 SQLite (`libsql`) next to chat-core's rusqlite; the two define the same C
 symbols and fail at link time on Windows.
 

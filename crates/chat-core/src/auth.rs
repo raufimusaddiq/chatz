@@ -9,7 +9,9 @@ use crate::event::{AuthInput, AuthState};
 /// Total transition for the phone -> code -> password -> connected flow.
 ///
 /// Mirrors the Bend laws `auth_phone_requests_code`, `auth_code_requests_password`,
-/// `auth_password_connects`, the mismatch no-ops, and `auth_error_retries_phone`.
+/// `auth_password_waits`, the mismatch no-ops, and `auth_error_retries_phone`.
+/// L4: no user input can yield `Connected`; only the provider's confirmed
+/// `AuthChanged(Connected)` (applied by `reduce_event`) does.
 pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
     match current {
         AuthState::WaitingForPhone => match input {
@@ -21,7 +23,10 @@ pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
             AuthInput::Phone(_) | AuthInput::Password(_) => current,
         },
         AuthState::WaitingForPassword => match input {
-            AuthInput::Password(_) => AuthState::Connected,
+            // L4: record the attempt only. The provider's AuthChanged(Connected)
+            // is the sole way into Connected, so no token exists before Telegram
+            // confirms the password.
+            AuthInput::Password(_) => current,
             AuthInput::Phone(_) | AuthInput::Code(_) => current,
         },
         // A failed attempt restarts at the phone screen; anything else is inert.
@@ -29,8 +34,6 @@ pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
             AuthInput::Phone(_) => AuthState::WaitingForPhone,
             AuthInput::Code(_) | AuthInput::Password(_) => current,
         },
-        AuthState::Disconnected
-        | AuthState::WaitingForQr
-        | AuthState::Connected => current,
+        AuthState::Disconnected | AuthState::WaitingForQr | AuthState::Connected => current,
     }
 }

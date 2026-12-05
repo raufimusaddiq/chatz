@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     app.reduce(ProviderEvent::AuthChanged {
         platform: Platform::Telegram,
         state: AuthState::WaitingForPhone,
+        detail: None,
     });
 
     // A code on the phone screen is a no-op (mismatch law).
@@ -67,9 +68,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         platform: Platform::Telegram,
         input: AuthInput::Password(String::from("hunter2")),
     });
+    // L4: the password input only records the attempt. It must NOT produce
+    // Connected or a token before the provider confirms.
+    check(
+        app.auth_state(Platform::Telegram) == AuthState::WaitingForPassword,
+        "password input must not connect on its own",
+    )?;
+    check(
+        app.connected::<TelegramMark>(Platform::Telegram).is_none(),
+        "L4: password input must not issue a token",
+    )?;
+
+    // Only the provider's confirmed event moves the slot to Connected.
+    app.reduce(ProviderEvent::AuthChanged {
+        platform: Platform::Telegram,
+        state: AuthState::Connected,
+        detail: None,
+    });
     check(
         app.auth_state(Platform::Telegram) == AuthState::Connected,
-        "password must connect",
+        "provider confirmation must connect",
     )?;
     let token = app
         .connected::<TelegramMark>(Platform::Telegram)
@@ -81,7 +99,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let provider = TelegramProvider::new(command_tx);
     provider.send_text(&token, &RoomId::new("smoke-room"), "hello")?;
     match command_rx.try_recv()? {
-        TelegramCommand::SendText { room, text } => {
+        TelegramCommand::SendText { room, text, .. } => {
             check(room.as_str() == "smoke-room", "room id must round-trip")?;
             check(text == "hello", "text must round-trip")?;
         }
@@ -93,6 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     retry.reduce(ProviderEvent::AuthChanged {
         platform: Platform::Telegram,
         state: AuthState::Error,
+        detail: None,
     });
     retry.reduce(AppAction::AuthInput {
         platform: Platform::Telegram,

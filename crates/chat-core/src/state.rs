@@ -167,7 +167,11 @@ impl AppState {
 
     fn reduce_event(&mut self, event: ProviderEvent) {
         match event {
-            ProviderEvent::AuthChanged { platform, state } => {
+            ProviderEvent::AuthChanged {
+                platform,
+                state,
+                detail: _,
+            } => {
                 self.slot_mut(platform).auth = state;
             }
             // L5: only the crashed platform's slot is touched.

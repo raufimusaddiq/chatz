@@ -9,8 +9,10 @@
 //! directory, never in the repository.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chat_core::{
     AuthInput, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId, MessageStatus,
@@ -33,6 +35,17 @@ use tokio::sync::mpsc;
 /// Bounded provider -> UI channel and UI -> provider command channel.
 pub const CHANNEL_CAPACITY: usize = 256;
 
+/// Local send sequence: every outgoing command gets a non-empty request id so a
+/// failure can be reported before the server assigns a message id.
+static SEND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_req_id() -> MessageId {
+    MessageId::new(format!(
+        "tg-req-{}",
+        SEND_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 /// Wakes the rune event loop after an event is queued.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -44,15 +57,29 @@ pub struct TelegramMark;
 #[derive(Debug)]
 pub enum TelegramCommand {
     AuthInput(AuthInput),
-    SendText { room: RoomId, text: String },
-    FetchHistory { room: RoomId, before: Option<MessageId>, limit: u32 },
-    MarkRead { room: RoomId },
+    SendText {
+        room: RoomId,
+        text: String,
+        /// Local request id used to report a failure before the server assigns
+        /// a message id. Never empty.
+        req_id: MessageId,
+    },
+    FetchHistory {
+        room: RoomId,
+        before: Option<MessageId>,
+        limit: u32,
+    },
+    MarkRead {
+        room: RoomId,
+    },
 }
 
 /// Failures inside the provider (distinct from chat-core's \`CoreError\`).
 #[derive(Debug, thiserror::Error)]
 pub enum TelegramError {
-    #[error("telegram credentials missing: set TG_API_ID/TG_API_HASH or create telegram.json in the app data dir")]
+    #[error(
+        "telegram credentials missing: set TG_API_ID/TG_API_HASH or create telegram.json in the app data dir"
+    )]
     MissingCredentials,
     #[error("telegram config is invalid: {0}")]
     Config(String),
@@ -67,7 +94,7 @@ pub enum TelegramError {
 }
 
 /// Loaded credentials + app data location.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelegramConfig {
     pub api_id: i32,
     pub api_hash: String,
@@ -78,6 +105,17 @@ pub struct TelegramConfig {
 struct FileConfig {
     api_id: i32,
     api_hash: String,
+}
+
+// Never format the api_hash: keep it out of logs and panic messages.
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("api_id", &self.api_id)
+            .field("api_hash", &"<redacted>")
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
 }
 
 impl TelegramConfig {
@@ -107,8 +145,8 @@ impl TelegramConfig {
 
         let path = data_dir.join("telegram.json");
         let raw = std::fs::read_to_string(&path).map_err(|_| TelegramError::MissingCredentials)?;
-        let file: FileConfig = serde_json::from_str(&raw)
-            .map_err(|error| TelegramError::Config(error.to_string()))?;
+        let file: FileConfig =
+            serde_json::from_str(&raw).map_err(|error| TelegramError::Config(error.to_string()))?;
         if file.api_id <= 0 || file.api_hash.trim().is_empty() {
             return Err(TelegramError::Config(String::from(
                 "api_id must be positive and api_hash non-empty",
@@ -192,6 +230,7 @@ impl ChatProvider for TelegramProvider {
             .try_send(TelegramCommand::SendText {
                 room: room.clone(),
                 text: text.to_owned(),
+                req_id: next_req_id(),
             })
             .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))
     }
@@ -216,12 +255,23 @@ pub enum SessionFileError {
 }
 
 /// Serializable snapshot of everything grammers needs to resume a login.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SessionSnapshot {
     home_dc: i32,
     dc_options: Vec<DcOption>,
     peer_infos: Vec<PeerInfo>,
     updates_state: UpdatesState,
+}
+
+// DcOption carries the MTProto auth key. Never expose it through Debug.
+impl std::fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("home_dc", &self.home_dc)
+            .field("dc_options", &"<redacted>")
+            .field("peer_infos", &self.peer_infos.len())
+            .finish()
+    }
 }
 
 impl Default for SessionSnapshot {
@@ -256,7 +306,14 @@ impl FileSession {
         let data = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str(&raw)
                 .map_err(|error| SessionFileError::Json(error.to_string()))?,
-            Err(_) => SessionSnapshot::default(),
+            // A missing file is a fresh login. Any other read error (locked,
+            // permission denied, ...) must fail loudly: treating it as empty
+            // would let the next persist overwrite the real session and lose
+            // the login.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SessionSnapshot::default()
+            }
+            Err(error) => return Err(SessionFileError::Io(error.to_string())),
         };
         Ok(Self {
             path,
@@ -264,10 +321,22 @@ impl FileSession {
         })
     }
 
+    /// Crash-safe replace: write a sibling temp file, fsync it, then rename
+    /// over the target. rename replaces atomically on Windows, so a crash
+    /// leaves either the old session or the new one, never a truncated key.
     fn persist(&self, data: &SessionSnapshot) -> Result<(), SessionFileError> {
-        let raw = serde_json::to_vec(data)
-            .map_err(|error| SessionFileError::Json(error.to_string()))?;
-        std::fs::write(&self.path, raw).map_err(|error| SessionFileError::Io(error.to_string()))
+        let raw =
+            serde_json::to_vec(data).map_err(|error| SessionFileError::Json(error.to_string()))?;
+        let tmp = self.path.with_extension("session.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|error| SessionFileError::Io(error.to_string()))?;
+            file.write_all(&raw)
+                .map_err(|error| SessionFileError::Io(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| SessionFileError::Io(error.to_string()))?;
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|error| SessionFileError::Io(error.to_string()))
     }
 }
 
@@ -371,8 +440,7 @@ pub async fn run(
     wake: Wake,
 ) -> Result<(), TelegramError> {
     if let Some(parent) = config.session_path().parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| TelegramError::Io(error.to_string()))?;
+        std::fs::create_dir_all(parent).map_err(|error| TelegramError::Io(error.to_string()))?;
     }
 
     let session = FileSession::open(config.session_path())
@@ -403,6 +471,7 @@ pub async fn run(
                 ProviderEvent::AuthChanged {
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::Connected,
+                    detail: None,
                 },
             )
             .await
@@ -418,17 +487,19 @@ pub async fn run(
                 ProviderEvent::AuthChanged {
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::WaitingForPhone,
+                    detail: None,
                 },
             )
             .await;
         }
-        Err(_) => {
+        Err(error) => {
             let _ = emit(
                 &events,
                 &wake,
                 ProviderEvent::AuthChanged {
                     platform: Platform::Telegram,
                     state: chat_core::AuthState::Error,
+                    detail: Some(format!("authorization check failed: {error}")),
                 },
             )
             .await;
@@ -452,8 +523,8 @@ pub async fn run(
                     TelegramCommand::AuthInput(input) => {
                         handle_auth(&client, &config, input, &events, &wake, &mut auth).await;
                     }
-                    TelegramCommand::SendText { room, text } => {
-                        send_text(&client, &events, &wake, &peers, &room, &text).await;
+                    TelegramCommand::SendText { room, text, req_id } => {
+                        send_text(&client, &events, &wake, &peers, &room, &text, req_id).await;
                     }
                     TelegramCommand::FetchHistory { room, before, limit } => {
                         fetch_history(&client, &events, &wake, &peers, &room, before, limit).await;
@@ -487,11 +558,7 @@ pub async fn run(
     Ok(())
 }
 
-async fn emit(
-    events: &mpsc::Sender<ProviderEvent>,
-    wake: &Wake,
-    event: ProviderEvent,
-) -> bool {
+async fn emit(events: &mpsc::Sender<ProviderEvent>, wake: &Wake, event: ProviderEvent) -> bool {
     if events.send(event).await.is_err() {
         return false;
     }
@@ -501,7 +568,9 @@ async fn emit(
 
 async fn ensure_stream(
     client: &Client,
-    updates: &mut Option<tokio::sync::mpsc::Receiver<grammers_client::session::updates::UpdatesLike>>,
+    updates: &mut Option<
+        tokio::sync::mpsc::Receiver<grammers_client::session::updates::UpdatesLike>,
+    >,
     stream: &mut Option<UpdateStream>,
 ) {
     if stream.is_some() {
@@ -586,12 +655,7 @@ async fn handle_update(
                         user_id: typing.user_id,
                     },
                 ));
-                let _ = emit(
-                    events,
-                    wake,
-                    typing_event(peer, typing.action),
-                )
-                .await;
+                let _ = emit(events, wake, typing_event(peer, typing.action)).await;
             }
             grammers_client::tl::enums::Update::ChatUserTyping(typing) => {
                 let peer = PeerId::from(grammers_client::tl::enums::Peer::Chat(
@@ -599,12 +663,7 @@ async fn handle_update(
                         chat_id: typing.chat_id,
                     },
                 ));
-                let _ = emit(
-                    events,
-                    wake,
-                    typing_event(peer, typing.action),
-                )
-                .await;
+                let _ = emit(events, wake, typing_event(peer, typing.action)).await;
             }
             grammers_client::tl::enums::Update::ChannelUserTyping(typing) => {
                 let peer = PeerId::from(grammers_client::tl::enums::Peer::Channel(
@@ -612,12 +671,7 @@ async fn handle_update(
                         channel_id: typing.channel_id,
                     },
                 ));
-                let _ = emit(
-                    events,
-                    wake,
-                    typing_event(peer, typing.action),
-                )
-                .await;
+                let _ = emit(events, wake, typing_event(peer, typing.action)).await;
             }
             // Receipt that the remote side read our messages up to max_id.
             grammers_client::tl::enums::Update::ReadHistoryOutbox(read) => {
@@ -640,7 +694,10 @@ async fn handle_update(
     }
 }
 
-fn typing_event(peer: PeerId, action: grammers_client::tl::enums::SendMessageAction) -> ProviderEvent {
+fn typing_event(
+    peer: PeerId,
+    action: grammers_client::tl::enums::SendMessageAction,
+) -> ProviderEvent {
     let is_typing = !matches!(
         action,
         grammers_client::tl::enums::SendMessageAction::SendMessageCancelAction
@@ -698,14 +755,26 @@ async fn handle_auth(
                     auth.password = None;
                     let _ = emit_auth(events, wake, chat_core::AuthState::WaitingForCode).await;
                 }
-                Err(_) => {
-                    let _ = emit_auth(events, wake, chat_core::AuthState::Error).await;
+                Err(error) => {
+                    let _ = emit_auth_detail(
+                        events,
+                        wake,
+                        chat_core::AuthState::Error,
+                        Some(format!("request_login_code failed: {error}")),
+                    )
+                    .await;
                 }
             }
         }
         AuthInput::Code(code) => {
             let Some(token) = auth.login.as_ref() else {
-                let _ = emit_auth(events, wake, chat_core::AuthState::Error).await;
+                let _ = emit_auth_detail(
+                    events,
+                    wake,
+                    chat_core::AuthState::Error,
+                    Some(String::from("no login token; request a code first")),
+                )
+                .await;
                 return;
             };
             match client.sign_in(token, &code).await {
@@ -716,25 +785,35 @@ async fn handle_auth(
                 }
                 Err(SignInError::PasswordRequired(token)) => {
                     auth.password = Some(token);
-                    let _ =
-                        emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
+                    let _ = emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
                 }
                 Err(SignInError::InvalidCode) => {
                     let _ = emit_auth(events, wake, chat_core::AuthState::WaitingForCode).await;
                 }
                 Err(SignInError::InvalidPassword(token)) => {
                     auth.password = Some(token);
-                    let _ =
-                        emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
+                    let _ = emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
                 }
                 Err(SignInError::SignUpRequired | SignInError::Other(_)) => {
-                    let _ = emit_auth(events, wake, chat_core::AuthState::Error).await;
+                    let _ = emit_auth_detail(
+                        events,
+                        wake,
+                        chat_core::AuthState::Error,
+                        Some(String::from("telegram refused the sign-in code")),
+                    )
+                    .await;
                 }
             }
         }
         AuthInput::Password(attempt) => {
             let Some(token) = auth.password.take() else {
-                let _ = emit_auth(events, wake, chat_core::AuthState::Error).await;
+                let _ = emit_auth_detail(
+                    events,
+                    wake,
+                    chat_core::AuthState::Error,
+                    Some(String::from("no password challenge; enter the code first")),
+                )
+                .await;
                 return;
             };
             match client.check_password(token, attempt.as_bytes()).await {
@@ -744,11 +823,16 @@ async fn handle_auth(
                 }
                 Err(SignInError::InvalidPassword(token)) => {
                     auth.password = Some(token);
-                    let _ =
-                        emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
+                    let _ = emit_auth(events, wake, chat_core::AuthState::WaitingForPassword).await;
                 }
-                Err(_) => {
-                    let _ = emit_auth(events, wake, chat_core::AuthState::Error).await;
+                Err(error) => {
+                    let _ = emit_auth_detail(
+                        events,
+                        wake,
+                        chat_core::AuthState::Error,
+                        Some(format!("check_password failed: {error}")),
+                    )
+                    .await;
                 }
             }
         }
@@ -760,12 +844,22 @@ async fn emit_auth(
     wake: &Wake,
     state: chat_core::AuthState,
 ) -> bool {
+    emit_auth_detail(events, wake, state, None).await
+}
+
+async fn emit_auth_detail(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    state: chat_core::AuthState,
+    detail: Option<String>,
+) -> bool {
     emit(
         events,
         wake,
         ProviderEvent::AuthChanged {
             platform: Platform::Telegram,
             state,
+            detail,
         },
     )
     .await
@@ -778,8 +872,22 @@ async fn send_text(
     peers: &BTreeMap<RoomId, PeerRef>,
     room: &RoomId,
     text: &str,
+    req_id: MessageId,
 ) {
     let Some(peer) = peers.get(room).copied() else {
+        // Unknown peer: report a visible failure against the real local id
+        // instead of dropping the send silently.
+        let _ = emit(
+            events,
+            wake,
+            ProviderEvent::MessageStatusUpdated {
+                platform: Platform::Telegram,
+                room_id: room.clone(),
+                message_id: req_id,
+                status: MessageStatus::Failed,
+            },
+        )
+        .await;
         return;
     };
     match client.send_message(peer, text).await {
@@ -795,7 +903,7 @@ async fn send_text(
                 ProviderEvent::MessageStatusUpdated {
                     platform: Platform::Telegram,
                     room_id: room.clone(),
-                    message_id: MessageId::new(""),
+                    message_id: req_id,
                     status: MessageStatus::Failed,
                 },
             )
