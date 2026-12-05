@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,7 +78,7 @@ pub enum TelegramCommand {
 #[derive(Debug, thiserror::Error)]
 pub enum TelegramError {
     #[error(
-        "telegram credentials missing: set TG_API_ID/TG_API_HASH or create telegram.json in the app data dir"
+        "this build has no Telegram app credentials: set CHATZ_TG_API_ID/CHATZ_TG_API_HASH when building, or override with TG_API_ID/TG_API_HASH or telegram.json in the app data dir"
     )]
     MissingCredentials,
     #[error("telegram config is invalid: {0}")]
@@ -118,43 +118,101 @@ impl std::fmt::Debug for TelegramConfig {
     }
 }
 
-impl TelegramConfig {
-    /// Environment wins over the config file. Never reads a committed file:
-    /// only the app data directory (\`%APPDATA%\\ChatMux\\telegram.json\`).
-    pub fn load() -> Result<Self, TelegramError> {
-        let data_dir = app_data_dir();
-        let env_id = std::env::var("TG_API_ID").ok();
-        let env_hash = std::env::var("TG_API_HASH").ok();
+/// Compile-time developer credentials, baked by release builds. option_env!
+/// reads the build environment only, so nothing lands in a tracked file.
+pub const BAKED_API_ID: Option<&str> = option_env!("CHATZ_TG_API_ID");
+pub const BAKED_API_HASH: Option<&str> = option_env!("CHATZ_TG_API_HASH");
 
-        if let (Some(id), Some(hash)) = (env_id, env_hash) {
-            let api_id = id
-                .trim()
-                .parse::<i32>()
-                .map_err(|error| TelegramError::Config(error.to_string()))?;
-            if api_id <= 0 || hash.trim().is_empty() {
-                return Err(TelegramError::Config(String::from(
-                    "TG_API_ID must be positive and TG_API_HASH non-empty",
-                )));
-            }
-            return Ok(Self {
-                api_id,
-                api_hash: hash,
-                data_dir,
-            });
+/// True when this binary carries a valid baked pair, i.e. end users only need
+/// phone + code. The UI uses it to hide the developer-only credentials hint.
+pub fn has_baked_credentials() -> bool {
+    baked_pair().is_some_and(|(id, hash)| {
+        validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH").is_ok()
+    })
+}
+
+fn baked_pair() -> Option<(&'static str, &'static str)> {
+    match (BAKED_API_ID, BAKED_API_HASH) {
+        (Some(id), Some(hash)) => Some((id, hash)),
+        _ => None,
+    }
+}
+
+/// Parse and validate one credential source. Never panics; the hash itself
+/// never appears in an error, only its source name.
+fn validate_credentials(
+    id: &str,
+    hash: &str,
+    source: &str,
+) -> Result<(i32, String), TelegramError> {
+    let api_id = id
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| TelegramError::Config(format!("{source}: api id is not a number")))?;
+    if api_id <= 0 {
+        return Err(TelegramError::Config(format!(
+            "{source}: api id must be positive"
+        )));
+    }
+    let hash = hash.trim();
+    if hash.is_empty() {
+        return Err(TelegramError::Config(format!(
+            "{source}: api hash is empty"
+        )));
+    }
+    Ok((api_id, hash.to_owned()))
+}
+
+/// Credential order: runtime env, then the app-data file, then the values baked
+/// into the binary. Env and file are developer overrides; end users have none.
+///
+/// Inputs are explicit so the smoke can prove the order with fake values
+/// without mutating the process environment.
+pub fn resolve_credentials(
+    data_dir: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    baked: Option<(&str, &str)>,
+) -> Result<(i32, String), TelegramError> {
+    let env_value = |key: &str| env(key).filter(|value| !value.trim().is_empty());
+    match (env_value("TG_API_ID"), env_value("TG_API_HASH")) {
+        (Some(id), Some(hash)) => {
+            return validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH");
         }
-
-        let path = data_dir.join("telegram.json");
-        let raw = std::fs::read_to_string(&path).map_err(|_| TelegramError::MissingCredentials)?;
-        let file: FileConfig =
-            serde_json::from_str(&raw).map_err(|error| TelegramError::Config(error.to_string()))?;
-        if file.api_id <= 0 || file.api_hash.trim().is_empty() {
+        (None, None) => {}
+        _ => {
             return Err(TelegramError::Config(String::from(
-                "api_id must be positive and api_hash non-empty",
+                "set both TG_API_ID and TG_API_HASH, or neither",
             )));
         }
+    }
+
+    let path = data_dir.join("telegram.json");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let file: FileConfig = serde_json::from_str(&raw)
+                .map_err(|error| TelegramError::Config(format!("telegram.json: {error}")))?;
+            return validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json");
+        }
+        // No override file: fall through to the build-time pair.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(TelegramError::Io(error.to_string())),
+    }
+
+    match baked {
+        Some((id, hash)) => validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH"),
+        None => Err(TelegramError::MissingCredentials),
+    }
+}
+
+impl TelegramConfig {
+    /// Resolve credentials (env > file > baked) and locate the app data dir.
+    pub fn load() -> Result<Self, TelegramError> {
+        let data_dir = app_data_dir();
+        let (api_id, api_hash) =
+            resolve_credentials(&data_dir, |key| std::env::var(key).ok(), baked_pair())?;
         Ok(Self {
-            api_id: file.api_id,
-            api_hash: file.api_hash,
+            api_id,
+            api_hash,
             data_dir,
         })
     }
@@ -165,10 +223,20 @@ impl TelegramConfig {
     }
 }
 
+/// OS config dir: %APPDATA% on Windows, XDG_CONFIG_HOME or ~/.config elsewhere.
 fn app_data_dir() -> PathBuf {
-    for key in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(dir) = std::env::var_os(key) {
+    if cfg!(windows) {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(dir) = std::env::var_os(key) {
+                return PathBuf::from(dir).join("ChatMux");
+            }
+        }
+    } else {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(dir).join("ChatMux");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("ChatMux");
         }
     }
     PathBuf::from(".chatmux")
