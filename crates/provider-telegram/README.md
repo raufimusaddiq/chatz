@@ -18,11 +18,16 @@ cargo build --release -p app-ui
 
 `TelegramConfig::load` resolves in this order and validates without panicking:
 
-1. Runtime env `TG_API_ID` / `TG_API_HASH` (developer override).
+1. Runtime env `TG_API_ID` / `TG_API_HASH` (debug-only developer override).
 2. `%APPDATA%\ChatMux\telegram.json` (`$XDG_CONFIG_HOME/ChatMux` or
-   `~/.config/ChatMux` elsewhere): `{ "api_id": 123456, "api_hash": "..." }`.
+   `~/.config/ChatMux` elsewhere): `{ "api_id": 123456, "api_hash": "..." }`
+   (debug-only).
 3. Compile-time `option_env!("CHATZ_TG_API_ID") / option_env!("CHATZ_TG_API_HASH")`,
    baked into the binary.
+
+A release build skips 1 and 2 entirely: only the baked pair is read, so a stray
+env var or file cannot replace the release identity. The smoke proves both
+modes through the pure `resolve_source` resolver.
 
 If a source is invalid (non-numeric or non-positive id, empty hash) the error
 names the source and never prints the hash. With nothing configured the error

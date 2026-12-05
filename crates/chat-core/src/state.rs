@@ -524,6 +524,11 @@ impl AppState {
                     .apply_history(messages, shift, at_latest);
                 false
             }
+            // L5: Remove data drops only that platform's model.
+            AppAction::PlatformPurged { platform } => {
+                self.purge_platform(platform);
+                false
+            }
             AppAction::Provider(event) => self.reduce_event(event),
         }
     }
@@ -618,6 +623,17 @@ impl AppState {
     /// LAW: messenger_crash_leaves_instagram
     /// LAW: messenger_crash_leaves_whatsapp
     fn crash_platform(&mut self, platform: Platform) {
+        self.slot_mut(platform).auth = AuthState::Disconnected;
+    }
+
+    /// L5: Remove data clears only that platform's rooms, messages and unread,
+    /// and disconnects its slot. Every other platform is untouched.
+    ///
+    /// LAW: purge_clears_platform
+    /// LAW: purge_leaves_other
+    fn purge_platform(&mut self, platform: Platform) {
+        self.rooms.retain(|(p, _), _| *p != platform);
+        self.room_states.retain(|(p, _), _| *p != platform);
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }
 
