@@ -1172,6 +1172,44 @@ law burst_summary_over_cap:
   {burst_summary(4n) == True{} : Bool}
 
 # ---------------------------------------------------------------------------
+# T-19: Settings-driven notification rules
+# ---------------------------------------------------------------------------
+# The Settings screen owns the global notification and preview switches. A
+# toast still has to pass the per-message gate first; settings can only silence
+# it, never invent one. With previews off the body is empty, so a toast shows
+# the sender only. Rust counterparts: chat_core::settings::{notifications_allowed,
+# toast_body}, called from app_ui::poll and app_ui::notify_incoming.
+
+def notifications_allowed(enabled: Bool, decided: Bool) -> Bool:
+  match enabled:
+    case True{}:
+      decided
+    case False{}:
+      False{}
+
+law settings_notifications_off_no_toast:
+  for decided: Bool
+  {notifications_allowed(False{}, decided) == False{} : Bool}
+
+law settings_notifications_on_keeps:
+  {notifications_allowed(True{}, True{}) == True{} : Bool}
+
+def preview_body_len(previews: Bool, len: Nat) -> Nat:
+  match previews:
+    case True{}:
+      len
+    case False{}:
+      0n
+
+law settings_previews_off_no_body:
+  for len: Nat
+  {preview_body_len(False{}, len) == 0n : Nat}
+
+law settings_previews_on_keeps_body:
+  for len: Nat
+  {preview_body_len(True{}, len) == len : Nat}
+
+# ---------------------------------------------------------------------------
 # T-5: Tray unread totals
 # ---------------------------------------------------------------------------
 # The tray tooltip and taskbar badge show one number: the sum of every room's

@@ -457,6 +457,20 @@ def Laws.burst_no_summary_at_cap():
 def Laws.burst_summary_over_cap():
   {==}
 
+# T-19: Settings-driven notification rules
+
+def Laws.settings_notifications_off_no_toast(decided):
+  {==}
+
+def Laws.settings_notifications_on_keeps():
+  {==}
+
+def Laws.settings_previews_off_no_body(len):
+  {==}
+
+def Laws.settings_previews_on_keeps_body(len):
+  {==}
+
 # ---------------------------------------------------------------------------
 # T-5: Tray unread totals
 # ---------------------------------------------------------------------------

@@ -1,15 +1,119 @@
-//! Headless render of the real main view: seeded state, no window.
+//! Headless render of the main, Welcome and Settings screens: seeded state, no
+//! window. Also asks the same example (as a child process) to write a PNG of
+//! the Welcome and Settings screens under `target/screens/` when the headless
+//! GPU renderer is available.
 //!
-//! Fails when the frame is empty (no element with a positive size) or the
-//! platform sidebar did not lay out. A render panic exits non-zero on its own.
+//! Fails when a frame is empty, a screen key did not lay out, or the Welcome
+//! screen is missing one of the five platform sign-in actions.
 
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{Command, ExitCode};
 
-use app_ui::headless_spec;
+use app_ui::{Screen, headless_spec_for};
+use chat_core::Settings;
 use rune::{App, Env};
 
 fn main() -> ExitCode {
-    let mut runtime = App::new(headless_spec()).headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
+    if let Some(screen) = snapshot_screen() {
+        return snap(screen);
+    }
+    for (screen, key) in [
+        (Screen::Main, "platforms"),
+        (Screen::Welcome, "welcome-screen"),
+        (Screen::Settings, "settings-screen"),
+    ] {
+        if let Err(reason) = layout_check(screen, key) {
+            eprintln!("ui_smoke: {reason}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(reason) = settings_roundtrip() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    screenshots();
+    println!("ui_smoke: main, welcome and settings OK");
+    ExitCode::SUCCESS
+}
+
+/// Settings must survive an atomic save/load without a config file existing.
+fn settings_roundtrip() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("chatmux-settings-{}", std::process::id()));
+    let path = dir.join("settings.json");
+    let saved = Settings {
+        notifications: false,
+        previews: false,
+        start_minimized: true,
+    };
+    saved.save(&path)?;
+    let loaded = Settings::load(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    if loaded != saved {
+        return Err(format!("settings roundtrip: {loaded:?} != {saved:?}"));
+    }
+    Ok(())
+}
+
+/// The child mode: `--snap-screen main|welcome|settings` plus Rune's own args
+/// (`--snap path`, `--size`, `--scale`, ...). Kept in this example so the gate's
+/// normal `cargo run` needs no separate binary.
+fn snapshot_screen() -> Option<Screen> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--snap-screen" {
+            return match args.next().as_deref() {
+                Some("main") => Some(Screen::Main),
+                Some("welcome") => Some(Screen::Welcome),
+                Some("settings") => Some(Screen::Settings),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn snap(screen: Screen) -> ExitCode {
+    let args = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .split_off_snapshot_flag();
+    let mut parsed = rune::tooling::Args::parse_from(args);
+    if parsed.snap.is_none() {
+        eprintln!("ui_smoke: --snap-screen needs --snap PATH");
+        return ExitCode::FAILURE;
+    }
+    // A dark, 1x still keeps the PNG small and matches the windowed default.
+    parsed.scale = Some(1.0);
+    rune::tooling::headless(App::new(headless_spec_for(screen)), parsed);
+    ExitCode::SUCCESS
+}
+
+trait StripSnapshotFlag {
+    fn split_off_snapshot_flag(self) -> Vec<String>;
+}
+
+impl StripSnapshotFlag for Vec<String> {
+    fn split_off_snapshot_flag(self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut skip = false;
+        for arg in self {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg == "--snap-screen" {
+                skip = true;
+                continue;
+            }
+            out.push(arg);
+        }
+        out
+    }
+}
+
+fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
+    let mut runtime =
+        App::new(headless_spec_for(screen)).headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime.frame(0.0);
 
@@ -19,14 +123,68 @@ fn main() -> ExitCode {
         .filter(|element| element.rect[2] > 0.0 && element.rect[3] > 0.0)
         .count();
     if elements.is_empty() || drawn == 0 {
-        eprintln!("ui_smoke: empty frame ({} elements, {drawn} drawn)", elements.len());
-        return ExitCode::FAILURE;
+        return Err(format!(
+            "{key}: empty frame ({} elements, {drawn} drawn)",
+            elements.len()
+        ));
     }
-    if runtime.find("platforms").is_none() {
-        eprintln!("ui_smoke: the platform sidebar did not render");
-        return ExitCode::FAILURE;
+    if runtime.find(key).is_none() {
+        return Err(format!("{key}: screen did not lay out"));
     }
-    println!("ui_smoke: {} elements, {drawn} drawn", elements.len());
-    println!("ui_smoke: OK");
-    ExitCode::SUCCESS
+    if screen == Screen::Welcome {
+        for platform in ["telegram", "whats_app", "slack", "instagram", "messenger"] {
+            let action = format!("welcome-signin-{platform}");
+            if runtime.find(&action).is_none() {
+                return Err(format!("{action}: missing sign-in action"));
+            }
+        }
+    }
+    if screen == Screen::Settings {
+        for key in [
+            "settings-toggle-notifications",
+            "settings-toggle-previews",
+            "settings-toggle-start-minimized",
+            "settings-open-folder",
+            "settings-laws",
+        ] {
+            if runtime.find(key).is_none() {
+                return Err(format!("{key}: missing settings control"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Best effort: a machine without a headless GPU renderer still passes the
+/// layout checks above; the PNGs are for the ticket report.
+fn screenshots() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let dir = Path::new("target").join("screens");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for name in ["welcome", "settings"] {
+        let path = dir.join(format!("{name}.png"));
+        let status = Command::new(&exe)
+            .arg("--snap-screen")
+            .arg(name)
+            .arg("--snap")
+            .arg(&path)
+            .arg("--size")
+            .arg("1280x800")
+            .arg("--theme")
+            .arg("dark")
+            .status();
+        match status {
+            Ok(status) if status.success() => {
+                println!("ui_smoke: wrote {}", path.display());
+            }
+            _ => eprintln!(
+                "ui_smoke: screenshot {} skipped (headless GPU unavailable)",
+                path.display()
+            ),
+        }
+    }
 }

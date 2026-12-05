@@ -11,16 +11,17 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId,
-    SEARCH_PAGE_MAX, Store, UnifiedMessage, WindowState, burst_individual, burst_summary,
+    SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual, burst_summary,
     exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, is_live_message,
-    notify_decision, notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
+    notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
+    toast_body, toast_preview, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -66,8 +67,22 @@ enum UiCommand {
     MarkRead { platform: Platform, room_id: RoomId },
 }
 
+/// The screen drawn this frame. The Welcome screen opens when no account is
+/// connected; Settings is reachable from the sidebar and the welcome card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Main,
+    Welcome,
+    Settings,
+}
+
 pub struct Ui {
     app: AppState,
+    screen: Screen,
+    /// User settings loaded from `settings.json` in the app data dir.
+    settings: Settings,
+    data_dir: PathBuf,
+    settings_path: PathBuf,
     composer: TextEdit,
     /// Code / cookie paste for the Meta panels.
     auth_input: TextEdit,
@@ -175,7 +190,13 @@ pub fn run() {
     let ready = app_handle.clone();
     let app = app.on_ready(move |window: &WindowHandle| {
         let owned = window.clone();
-        ready.update(move |s, _| s.window = Some(owned));
+        ready.update(move |s, _| {
+            s.window = Some(owned.clone());
+            // Settings: "start minimized to tray" hides before the first paint.
+            if s.settings.start_minimized {
+                owned.hide();
+            }
+        });
         let tray_handle = app_handle.clone();
         ready.update(move |s, _| {
             if s.tray.is_none() {
@@ -249,6 +270,27 @@ pub fn headless_spec() -> AppSpec<Ui> {
     AppSpec::new("ChatMux", (1280.0, 800.0), headless_init, view)
 }
 
+/// The main, Welcome or Settings screen for the headless smoke and snapshots.
+pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
+    match screen {
+        Screen::Main => headless_spec(),
+        Screen::Welcome => AppSpec::new("ChatMux", (1280.0, 800.0), headless_welcome_init, view),
+        Screen::Settings => AppSpec::new("ChatMux", (1280.0, 800.0), headless_settings_init, view),
+    }
+}
+
+fn headless_welcome_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Welcome;
+    ui
+}
+
+fn headless_settings_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Settings;
+    ui
+}
+
 fn headless_init() -> Ui {
     let (events_tx, events) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (commands, _command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
@@ -256,6 +298,10 @@ fn headless_init() -> Ui {
     let selected = first_room(&app, Platform::Telegram);
     Ui {
         app,
+        screen: Screen::Main,
+        settings: Settings::default(),
+        data_dir: PathBuf::from(".chatmux"),
+        settings_path: PathBuf::from(".chatmux").join("settings.json"),
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
@@ -423,6 +469,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                 AuthState::Connected => {
                     s.auth_error = None;
                     s.slack_auth_detail = None;
+                    // A saved session may connect right after launch.
+                    if s.screen == Screen::Welcome {
+                        s.screen = Screen::Main;
+                    }
                 }
                 _ => {
                     s.auth_error = None;
@@ -496,7 +546,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         }
         if let Some((active, live, message)) = incoming
             && notify_on_new_row(
-                notify_decision(message.is_from_me(), active, s.muted, live, is_new),
+                notifications_allowed(
+                    s.settings.notifications,
+                    notify_decision(message.is_from_me(), active, s.muted, live, is_new),
+                ),
                 is_new,
             )
         {
@@ -513,18 +566,18 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         load_newer(s, platform, room_id);
         changed = true;
     }
-    show_notifications(&s.app, &eligible);
+    show_notifications(&s.app, s.settings, &eligible);
     publish_unread(s);
     changed
 }
 
 /// Shows at most `INDIVIDUAL_TOASTS` individual toasts and collapses the rest
 /// into one summary, so a poll produces `TOAST_BUDGET` toasts at most.
-fn show_notifications(app: &AppState, messages: &[UnifiedMessage]) {
+fn show_notifications(app: &AppState, settings: Settings, messages: &[UnifiedMessage]) {
     let mut shown = 0_usize;
     for (index, message) in messages.iter().enumerate() {
         if burst_individual(index) {
-            notify_incoming(app, message);
+            notify_incoming(app, settings, message);
             shown = shown.saturating_add(1);
         }
     }
@@ -563,7 +616,7 @@ fn publish_badge(window: Option<&WindowHandle>, total: u32) {
 
 /// Shows one native toast for a message the gate already allowed. Failures are
 /// visible on the console but never log message bodies.
-fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
+fn notify_incoming(app: &AppState, settings: Settings, message: &UnifiedMessage) {
     let sender = app
         .rooms()
         .find(|room| {
@@ -579,10 +632,12 @@ fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
     // Only the sender and a stripped, capped preview ever reach the toast.
     let sender = toast_preview(&sender);
     let body = toast_preview(&body);
+    // Settings: previews off keeps the sender and sends an empty body.
+    let body = toast_body(settings.previews, &body);
     if let Err(error) = notify_rust::Notification::new()
         .appname("ChatMux")
         .summary(&sender)
-        .body(&body)
+        .body(body)
         .show()
     {
         eprintln!("chatmux: notification failed: {error}");
@@ -612,7 +667,10 @@ fn init() -> Ui {
     let (telegram, auth_error) = spawn_telegram(event_tx.clone());
     let slack = spawn_slack(event_tx.clone());
     let app = seed_state();
-    let (store, store_error) = match open_store() {
+    let data_dir = app_data_dir();
+    let settings_path = data_dir.join("settings.json");
+    let settings = Settings::load(&settings_path);
+    let (store, store_error) = match open_store(&data_dir) {
         Ok(store) => (Some(store), None),
         Err(error) => {
             eprintln!("chatmux: {error}");
@@ -622,6 +680,10 @@ fn init() -> Ui {
 
     let mut ui = Ui {
         app,
+        screen: Screen::Welcome,
+        settings,
+        data_dir,
+        settings_path,
         composer: TextEdit::new(""),
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
@@ -1275,16 +1337,28 @@ fn sign_out_slack(s: &mut Ui) {
 
 /// Opens the SQLite store. No silent in-memory fallback: a failure is returned
 /// so the UI can show it.
-fn open_store() -> Result<Store, String> {
-    let dir = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(".chatmux"))
-        .join("ChatMux");
-    std::fs::create_dir_all(&dir)
+fn open_store(dir: &Path) -> Result<Store, String> {
+    std::fs::create_dir_all(dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     Store::open(dir.join("chatmux.sqlite"))
         .map_err(|error| format!("cannot open chatmux.sqlite: {error}"))
+}
+
+/// `%APPDATA%\ChatMux` (or the OS equivalent), where the store, settings and
+/// the Telegram session live. OS-provided, never a file the user must edit.
+fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(".chatmux"))
+        .join("ChatMux")
+}
+
+/// The sidecar's data dir, matching `provider-sidecar`'s `directories` choice.
+fn sidecar_data_dir() -> PathBuf {
+    directories::ProjectDirs::from("", "", "ChatMux")
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+        .unwrap_or_else(app_data_dir)
 }
 
 fn now_ms() -> i64 {
@@ -1539,6 +1613,14 @@ fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> 
 
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let t = tok::theme(cx.system_dark());
+    match s.screen {
+        Screen::Main => main_view(s, t),
+        Screen::Welcome => welcome_view(s, t),
+        Screen::Settings => settings_view(s, t),
+    }
+}
+
+fn main_view(s: &Ui, t: Theme) -> El {
     let mut root = col()
         .key("root")
         .w_full()
@@ -1573,6 +1655,566 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             .child(el().w(1.0).h_full().fill(t.separator))
             .child(chat_area(s, t)),
     )
+}
+
+const ALL_PLATFORMS: [Platform; 5] = [
+    Platform::Telegram,
+    Platform::WhatsApp,
+    Platform::Slack,
+    Platform::Instagram,
+    Platform::Messenger,
+];
+
+fn welcome_view(_s: &Ui, t: Theme) -> El {
+    let mut list = col().key("welcome-list").w(620.0).gap(space::S2);
+    for platform in ALL_PLATFORMS {
+        let action = sign_in_action_label(platform);
+        list = list.child(
+            row()
+                .key(format!("welcome-{}", platform.as_str()))
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .gap(space::S3)
+                .center_y()
+                .radius(radius::LG)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    col()
+                        .key(format!("welcome-name-{}", platform.as_str()))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(platform_label(platform))
+                                .font(type_::BODY)
+                                .color(t.text),
+                        )
+                        .child(
+                            text(platform_hint(platform))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("welcome-signin-{}", platform.as_str()))
+                        .role("button")
+                        .label(action)
+                        .h(34.0)
+                        .px(14.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(tok::accent(0, true))
+                        .hover(t.hover)
+                        .on_press(move |s: &mut Ui| begin_sign_in(s, platform))
+                        .child(text(action).font(type_::LABEL).color(rune::Color::WHITE)),
+                ),
+        );
+    }
+    col()
+        .key("welcome-screen")
+        .w_full()
+        .h_full()
+        .system_material(SystemMaterial::Glass)
+        .fill(t.bg.alpha(0.94))
+        .center()
+        .child(
+            col()
+                .key("welcome-card")
+                .w(680.0)
+                .padding(28.0)
+                .gap(space::S3)
+                .radius(radius::LG)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(text("Welcome to ChatMux").font(type_::TITLE).color(t.text))
+                .child(
+                    text("Sign in to one or more services. Messages stay on this device.")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(list)
+                .child(
+                    row()
+                        .key("welcome-actions")
+                        .w_full()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("welcome-settings")
+                                .role("button")
+                                .label("Settings")
+                                .h(32.0)
+                                .px(12.0)
+                                .center()
+                                .radius(radius::MD)
+                                .fill(t.bg)
+                                .border(1.0, t.card_border)
+                                .hover(t.hover)
+                                .on_press(|s: &mut Ui| s.screen = Screen::Settings)
+                                .child(text("Settings").font(type_::LABEL).color(t.text_secondary)),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            row()
+                                .key("welcome-skip")
+                                .role("button")
+                                .label("Skip for now")
+                                .h(32.0)
+                                .px(12.0)
+                                .center()
+                                .radius(radius::MD)
+                                .hover(t.hover)
+                                .on_press(|s: &mut Ui| s.screen = Screen::Main)
+                                .child(
+                                    text("Skip for now")
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn settings_view(s: &Ui, t: Theme) -> El {
+    let mut body = col()
+        .key("settings-body")
+        .w(720.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(space::S2)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    let mut accounts = col()
+        .key("settings-accounts")
+        .w_full()
+        .padding(12.0)
+        .gap(space::S2)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text("Accounts").font(type_::TITLE).color(t.text));
+    for platform in ALL_PLATFORMS {
+        let connected = s.app.auth_state(platform) == AuthState::Connected;
+        let status = if connected {
+            "Signed in on this device"
+        } else {
+            "Not signed in"
+        };
+        accounts = accounts.child(
+            row()
+                .key(format!("settings-account-{}", platform.as_str()))
+                .w_full()
+                .h(38.0)
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(platform_label(platform))
+                                .font(type_::BODY)
+                                .color(t.text),
+                        )
+                        .child(
+                            text(status.to_owned())
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("settings-action-{}", platform.as_str()))
+                        .role("button")
+                        .label(if connected { "Sign out" } else { "Sign in" })
+                        .h(30.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(if connected {
+                            t.bg
+                        } else {
+                            tok::accent(0, true)
+                        })
+                        .hover(t.hover)
+                        .on_press(move |s: &mut Ui| {
+                            if s.app.auth_state(platform) == AuthState::Connected {
+                                sign_out_platform(s, platform);
+                            } else {
+                                begin_sign_in(s, platform);
+                            }
+                        })
+                        .child(
+                            text(if connected { "Sign out" } else { "Sign in" })
+                                .font(type_::LABEL)
+                                .color(if connected {
+                                    t.text_secondary
+                                } else {
+                                    rune::Color::WHITE
+                                }),
+                        ),
+                ),
+        );
+    }
+    body = body.child(accounts);
+
+    let mut notifications = col()
+        .key("settings-notifications")
+        .w_full()
+        .padding(12.0)
+        .gap(space::S2)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text("Notifications").font(type_::TITLE).color(t.text));
+    notifications = notifications
+        .child(setting_toggle(
+            "settings-toggle-notifications",
+            "Desktop notifications",
+            "Show a native toast for new messages.",
+            s.settings.notifications,
+            t,
+            toggle_notifications,
+        ))
+        .child(setting_toggle(
+            "settings-toggle-previews",
+            "Message previews",
+            "Off shows the sender only, never the message body.",
+            s.settings.previews,
+            t,
+            toggle_previews,
+        ));
+    body = body.child(notifications);
+
+    body = body.child(
+        col()
+            .key("settings-general")
+            .w_full()
+            .padding(12.0)
+            .gap(space::S2)
+            .radius(radius::LG)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(text("General").font(type_::TITLE).color(t.text))
+            .child(setting_toggle(
+                "settings-toggle-start-minimized",
+                "Start minimized to tray",
+                "Open without a window; use the tray icon to show ChatMux.",
+                s.settings.start_minimized,
+                t,
+                toggle_start_minimized,
+            )),
+    );
+
+    body = body.child(
+        col()
+            .key("settings-data")
+            .w_full()
+            .padding(12.0)
+            .gap(space::S2)
+            .radius(radius::LG)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(text("Data location").font(type_::TITLE).color(t.text))
+            .child(
+                text(s.data_dir.display().to_string())
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .key("settings-open-folder")
+                    .role("button")
+                    .label("Open folder")
+                    .h(30.0)
+                    .px(12.0)
+                    .center()
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .hover(t.hover)
+                    .on_press(open_data_folder)
+                    .child(
+                        text("Open folder")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    ),
+            ),
+    );
+
+    body = body.child(
+        col()
+            .key("settings-about")
+            .w_full()
+            .padding(12.0)
+            .gap(2.0)
+            .radius(radius::LG)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(text("About").font(type_::TITLE).color(t.text))
+            .child(
+                text(format!("ChatMux {}", env!("CARGO_PKG_VERSION")))
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .key("settings-version"),
+            )
+            .child(
+                text(format!("Laws proven: {}", laws_proven()))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .key("settings-laws"),
+            ),
+    );
+
+    col()
+        .key("settings-screen")
+        .w_full()
+        .h_full()
+        .system_material(SystemMaterial::Glass)
+        .fill(t.bg.alpha(0.94))
+        .child(
+            row()
+                .key("settings-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .gap(space::S2)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(
+                    row()
+                        .key("settings-back")
+                        .role("button")
+                        .label("Back")
+                        .h(30.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .hover(t.hover)
+                        .on_press(|s: &mut Ui| s.screen = Screen::Main)
+                        .child(text("Back").font(type_::LABEL).color(t.text_secondary)),
+                )
+                .child(text("Settings").font(type_::TITLE).color(t.text)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            row()
+                .key("settings-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(col().grow(1.0).h_full())
+                .child(body)
+                .child(col().grow(1.0).h_full()),
+        )
+}
+
+fn setting_toggle(
+    key: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    value: bool,
+    t: Theme,
+    action: fn(&mut Ui),
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(44.0)
+        .gap(space::S2)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(title).font(type_::BODY).color(t.text))
+                .child(
+                    text(hint.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("{key}-value"))
+                .role("button")
+                .label(if value { "On" } else { "Off" })
+                .h(28.0)
+                .px(12.0)
+                .center()
+                .radius(radius::MD)
+                .fill(if value { tok::accent(0, true) } else { t.bg })
+                .border(1.0, t.card_border)
+                .hover(t.hover)
+                .on_press(action)
+                .child(
+                    text(if value { "On" } else { "Off" })
+                        .font(type_::LABEL)
+                        .color(if value {
+                            rune::Color::WHITE
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+        )
+}
+
+fn platform_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Telegram => "Phone number and login code",
+        Platform::WhatsApp => "Scan a QR code with your phone",
+        Platform::Slack => "One click in your browser",
+        Platform::Instagram => "Password or browser cookies",
+        Platform::Messenger => "Password or browser cookies",
+    }
+}
+
+fn sign_in_action_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Telegram => "Sign in with phone",
+        Platform::WhatsApp => "Link with QR code",
+        Platform::Slack => "Sign in with Slack",
+        Platform::Instagram => "Sign in to Instagram",
+        Platform::Messenger => "Sign in to Messenger",
+    }
+}
+
+fn begin_sign_in(s: &mut Ui, platform: Platform) {
+    s.screen = Screen::Main;
+    s.active = platform;
+    s.selected = None;
+    match platform {
+        Platform::Telegram => {}
+        Platform::WhatsApp => ensure_whatsapp(s),
+        Platform::Instagram => ensure_instagram(s),
+        Platform::Messenger => ensure_messenger(s),
+        Platform::Slack => {
+            ensure_slack(s);
+            if let Some(slack) = s.slack.as_ref() {
+                let _ = slack.sign_in();
+            }
+        }
+    }
+}
+
+fn sign_out_platform(s: &mut Ui, platform: Platform) {
+    match platform {
+        Platform::Telegram => {
+            s.telegram = None;
+            remove_file(&s.data_dir.join("telegram.session"));
+        }
+        Platform::WhatsApp => {
+            if let Some(provider) = s.whatsapp.take() {
+                provider.stop();
+            }
+            let dir = sidecar_data_dir();
+            for name in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
+                remove_file(&dir.join(name));
+            }
+        }
+        Platform::Instagram => {
+            if let Some(provider) = s.instagram.take() {
+                provider.stop();
+            }
+            remove_file(&sidecar_data_dir().join("instagram.cookies"));
+        }
+        Platform::Messenger => {
+            if let Some(provider) = s.messenger.take() {
+                provider.stop();
+            }
+            remove_file(&sidecar_data_dir().join("messenger.cookies"));
+        }
+        // Slack deletes its encrypted token file and stops the worker.
+        Platform::Slack => sign_out_slack(s),
+    }
+    s.live_since.remove(&platform);
+    s.app.reduce(ProviderEvent::AuthChanged {
+        platform,
+        state: AuthState::Disconnected,
+        detail: None,
+        flow_id: None,
+    });
+    s.screen = if any_connected(&s.app) {
+        Screen::Main
+    } else {
+        Screen::Welcome
+    };
+}
+
+fn any_connected(app: &AppState) -> bool {
+    ALL_PLATFORMS
+        .iter()
+        .any(|platform| app.auth_state(*platform) == AuthState::Connected)
+}
+
+fn remove_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("chatmux: cannot remove {}: {error}", path.display()),
+    }
+}
+
+fn save_settings(s: &mut Ui) {
+    if let Err(error) = s.settings.save(&s.settings_path) {
+        s.store_error = Some(format!("settings save failed: {error}"));
+    }
+}
+
+fn toggle_notifications(s: &mut Ui) {
+    s.settings.notifications = !s.settings.notifications;
+    save_settings(s);
+}
+
+fn toggle_previews(s: &mut Ui) {
+    s.settings.previews = !s.settings.previews;
+    save_settings(s);
+}
+
+fn toggle_start_minimized(s: &mut Ui) {
+    s.settings.start_minimized = !s.settings.start_minimized;
+    save_settings(s);
+}
+
+fn open_data_folder(s: &mut Ui) {
+    let path = s.data_dir.clone();
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        s.store_error = Some(format!("cannot create {}: {error}", path.display()));
+        return;
+    }
+    let _ = open_path(&path);
+}
+
+fn open_path(path: &Path) -> std::io::Result<()> {
+    let mut command = if cfg!(windows) {
+        std::process::Command::new("explorer")
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command.arg(path).spawn().map(|_| ())
+}
+
+/// Number of declared laws, read from the spec at build time. Every one has a
+/// proof in `spec/PROOF.bend`; the gate fails if any is missing.
+fn laws_proven() -> usize {
+    include_str!("../../../spec/LAWS.bend")
+        .lines()
+        .filter(|line| line.trim_start().starts_with("law "))
+        .count()
 }
 
 fn platform_sidebar(s: &Ui, t: Theme) -> El {
@@ -1615,6 +2257,7 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                     None => {
                         s.active = platform;
                         s.selected = None;
+                        s.screen = Screen::Main;
                         if platform == Platform::WhatsApp {
                             ensure_whatsapp(s);
                         }
@@ -1634,7 +2277,21 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                 ),
         );
     }
-    sidebar
+    sidebar = sidebar.child(el().grow(1.0));
+    sidebar.child(
+        row()
+            .key("open-settings")
+            .role("button")
+            .label("Settings")
+            .h(34.0)
+            .px(space::S2)
+            .gap(space::S2)
+            .center_y()
+            .radius(radius::MD)
+            .hover(t.hover)
+            .on_press(|s: &mut Ui| s.screen = Screen::Settings)
+            .child(text("Settings").font(type_::LABEL).color(t.text_secondary)),
+    )
 }
 
 fn room_list(s: &Ui, t: Theme) -> El {
@@ -2470,7 +3127,9 @@ fn slack_auth_area(s: &Ui, t: Theme) -> El {
         ),
         _ => (
             "Slack",
-            s.slack_auth_detail.as_deref().unwrap_or("Waiting for Slack."),
+            s.slack_auth_detail
+                .as_deref()
+                .unwrap_or("Waiting for Slack."),
         ),
     };
     col()
@@ -2748,11 +3407,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                     .fill(t.card)
                     .hover(t.hover)
                     .on_press(sign_out_slack)
-                    .child(
-                        text("Sign out")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    )
+                    .child(text("Sign out").font(type_::LABEL).color(t.text_secondary))
             } else {
                 el()
             }),

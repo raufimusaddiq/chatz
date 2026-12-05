@@ -186,6 +186,29 @@ password never appearing in files or logs, and Messenger crash isolation.
 > dedicated account and accept that risk; this is the same reason personal
 > Discord user-token clients are out of scope in the BLUEPRINT.
 
+## Settings and first run
+
+A first launch with nothing signed in opens a Welcome screen listing all five
+services, each with one sign-in action: Telegram (phone), WhatsApp (QR), Slack
+(browser OAuth), Instagram and Messenger (password/2FA with cookie fallback).
+The same actions live on the Settings screen, which also has:
+
+- per-platform accounts: signed-in state and **Sign out** (deletes that
+  platform's encrypted session or cookie file; cached messages are local);
+- notifications on/off and message previews on/off (previews off shows the
+  sender only);
+- **Start minimized to tray**;
+- the local data folder, read-only, with **Open folder**;
+- the version and **laws proven: N**.
+
+Settings are a small `settings.json` written atomically under
+`%APPDATA%\ChatMux` (the OS data directory). It holds only booleans; account
+secrets stay in the providers' encrypted files. End users never set an
+environment variable or edit a config file. Build-time `CHATZ_*` values are
+baked into release binaries; runtime env vars and `telegram.json` / `slack.json`
+are developer overrides only. `cargo xtask check` renders the Welcome and
+Settings screens headlessly (`ui_smoke`) and writes PNGs under `target/screens`.
+
 ## Check
 
 ```bash
