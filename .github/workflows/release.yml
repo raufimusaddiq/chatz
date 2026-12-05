@@ -370,6 +370,7 @@ jobs:
       - name: Go (sidecar-go/go.mod)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
+          cache: false
           go-version-file: sidecar-go/go.mod
           cache-dependency-path: sidecar-go/go.sum
 
