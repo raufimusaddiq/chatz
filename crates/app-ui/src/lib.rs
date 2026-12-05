@@ -16,15 +16,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
-    MessageStatus, Platform, ProviderEvent, Room, RoomId, Store, UnifiedMessage,
+    MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
+    should_notify,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, TextEdit, TextStyle, Tx, Waker, col,
-    el, row, text, text_input,
+    AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, Taskbar, TextEdit, TextStyle, Tray,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
+    text_input,
 };
 use tokio::sync::mpsc;
 
@@ -45,7 +47,6 @@ enum UiCommand {
     MarkRead { platform: Platform, room_id: RoomId },
 }
 
-#[derive(Debug)]
 pub struct Ui {
     app: AppState,
     composer: TextEdit,
@@ -64,6 +65,34 @@ pub struct Ui {
     auth_error: Option<String>,
     active: Platform,
     selected: Option<(Platform, RoomId)>,
+    /// Global search box and the page it last loaded.
+    search: TextEdit,
+    search_query: String,
+    search_hits: Vec<UnifiedMessage>,
+    search_offset: u32,
+    search_done: bool,
+    search_error: Option<String>,
+    /// Muted rooms are silent; the tray can flip this while the window is away.
+    muted: bool,
+    /// Native window handle, used for the taskbar unread badge.
+    window: Option<WindowHandle>,
+    /// Owns the tray icon/thread for the app's lifetime.
+    tray: Option<Tray>,
+    /// Last total pushed to the tray tooltip and taskbar badge.
+    last_unread: u32,
+    /// Message a search result jumped to, highlighted in the chat.
+    highlight: Option<MessageId>,
+}
+
+impl std::fmt::Debug for Ui {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ui")
+            .field("active", &self.active)
+            .field("selected", &self.selected)
+            .field("muted", &self.muted)
+            .field("unread", &self.app.total_unread())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The windowed app: real providers plus the mock seed.
@@ -76,8 +105,88 @@ pub fn app_spec() -> AppSpec<Ui> {
 }
 
 /// Runs the real app on this machine's window server.
+///
+/// Closing the window keeps the process alive and hides to the tray; Quit from
+/// the tray (or the menu) ends the loop, which drops the supervisors so the
+/// sidecar's job object kills it (BLUEPRINT 8C).
 pub fn run() {
-    rune::App::new(app_spec()).run();
+    let app = rune::App::new(app_spec())
+        .keep_running()
+        .on_close(|s: &mut Ui, _tx| {
+            if let Some(window) = s.window.as_ref() {
+                window.hide();
+            }
+        });
+    let app_handle = app.handle();
+    let ready = app_handle.clone();
+    let app = app.on_ready(move |window: &WindowHandle| {
+        let owned = window.clone();
+        ready.update(move |s, _| s.window = Some(owned));
+        let tray_handle = app_handle.clone();
+        ready.update(move |s, _| {
+            if s.tray.is_none() {
+                // ponytail: macOS has no tray in this rune revision; the app
+                // still runs, with close-to-tray behaving as hide.
+                match make_tray(tray_handle.clone()) {
+                    Ok(tray) => {
+                        let total = s.app.total_unread();
+                        s.last_unread = total;
+                        tray.set_tooltip(unread_tooltip(total));
+                        publish_badge(s.window.as_ref(), total);
+                        s.tray = Some(tray);
+                    }
+                    Err(error) => eprintln!("chatmux: tray unavailable: {error}"),
+                }
+            }
+        });
+    });
+    app.run();
+}
+
+/// Builds the system tray: primary click and "Show" reopen, "Quit" exits.
+fn make_tray(handle: rune::AppHandle<Ui>) -> Result<Tray, rune::TrayError> {
+    let spec = TraySpec::new("chatmux", "ChatMux", tray_icon())
+        .tooltip("ChatMux")
+        .menu(vec![
+            TrayItem::action("show", "Show ChatMux"),
+            TrayItem::action("quit", "Quit ChatMux"),
+        ]);
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => {
+            handle.show();
+            handle.focus();
+        }
+        TrayEvent::Menu(id) => match id.as_str() {
+            "show" => {
+                handle.show();
+                handle.focus();
+            }
+            "quit" => handle.quit(),
+            _ => {}
+        },
+        _ => {}
+    })
+}
+
+/// A small opaque disc, built in-process so no asset pipeline is needed.
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 16;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let center = (SIZE as i32 - 1) / 2;
+    for y in 0..SIZE as i32 {
+        for x in 0..SIZE as i32 {
+            let dx = x - center;
+            let dy = y - center;
+            let inside = dx * dx + dy * dy <= 49;
+            let (r, g, b, a) = if inside {
+                (82_u8, 156_u8, 255_u8, 255_u8)
+            } else {
+                (0, 0, 0, 0)
+            };
+            pixels.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
 /// The same layout with no window: seeded state only, no providers, no store.
@@ -106,6 +215,17 @@ fn headless_init() -> Ui {
         auth_error: None,
         active: Platform::Telegram,
         selected,
+        search: TextEdit::new(""),
+        search_query: String::new(),
+        search_hits: Vec::new(),
+        search_offset: 0,
+        search_done: true,
+        search_error: None,
+        muted: false,
+        window: None,
+        tray: None,
+        last_unread: 0,
+        highlight: None,
     }
 }
 
@@ -128,6 +248,17 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             let text = format!("store upsert failed: {error}");
             eprintln!("chatmux: {text}");
             s.store_error = Some(text);
+        }
+        // Gate native toasts: never our own message, never the open room, never
+        // while muted. `should_notify` is the one-law gate.
+        if let ProviderEvent::MessageReceived { message } = &event {
+            let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
+                *platform == message.platform()
+                    && room_id.as_str() == message.room_id().as_str()
+            });
+            if should_notify(message.is_from_me(), active, s.muted) {
+                notify_incoming(&s.app, message);
+            }
         }
         if let ProviderEvent::AuthChanged {
             state: AuthState::Error,
@@ -155,7 +286,64 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         s.app.reduce(event);
         changed = true;
     }
+    publish_unread(s);
     changed
+}
+
+/// Pushes the summed unread count to the tray tooltip and the taskbar badge.
+/// Runs on the UI thread, only when the number changed.
+fn publish_unread(s: &mut Ui) {
+    let total = s.app.total_unread();
+    if total == s.last_unread {
+        return;
+    }
+    s.last_unread = total;
+    if let Some(tray) = s.tray.as_ref() {
+        tray.set_tooltip(unread_tooltip(total));
+    }
+    publish_badge(s.window.as_ref(), total);
+}
+
+fn unread_tooltip(total: u32) -> String {
+    if total == 0 {
+        String::from("ChatMux")
+    } else {
+        format!("ChatMux - {total} unread")
+    }
+}
+
+fn publish_badge(window: Option<&WindowHandle>, total: u32) {
+    if let Some(window) = window {
+        window.set_taskbar(Taskbar::new().badge(total, format!("{total} unread messages")));
+    }
+}
+
+/// Shows one native toast for a message the gate already allowed. Failures are
+/// visible on the console but never log message bodies.
+fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
+    let summary = app
+        .rooms()
+        .find(|room| {
+            room.platform == message.platform() && room.id.as_str() == message.room_id().as_str()
+        })
+        .map_or_else(
+            || message.room_id().to_string(),
+            |room| room.name.clone(),
+        );
+    let body = match message.content() {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Image { .. } => String::from("[image]"),
+        MessageContent::File { name } => format!("[file {name}]"),
+        MessageContent::Unsupported => String::from("New message"),
+    };
+    if let Err(error) = notify_rust::Notification::new()
+        .appname("ChatMux")
+        .summary(&summary)
+        .body(&body)
+        .show()
+    {
+        eprintln!("chatmux: notification failed: {error}");
+    }
 }
 
 fn init() -> Ui {
@@ -187,12 +375,58 @@ fn init() -> Ui {
         auth_error,
         active: Platform::Telegram,
         selected: None,
+        search: TextEdit::new(""),
+        search_query: String::new(),
+        search_hits: Vec::new(),
+        search_offset: 0,
+        search_done: true,
+        search_error: None,
+        muted: false,
+        window: None,
+        tray: None,
+        last_unread: 0,
+        highlight: None,
     };
     // The initially shown room counts as opened: clear its badge through reduce.
     if let Some((platform, room_id)) = first_room(&ui.app, Platform::Telegram) {
         open_room(&mut ui, platform, room_id);
     }
     ui
+}
+
+/// Runs the search box query from the first page.
+fn run_search(s: &mut Ui) {
+    let query = s.search.text.trim().to_owned();
+    s.search_offset = 0;
+    s.search_hits.clear();
+    s.search_error = None;
+    s.search_query = query;
+    s.search_done = s.search_query.is_empty();
+    if !s.search_done {
+        load_search_page(s);
+    }
+}
+
+/// Appends the next FTS5 page through the bounded store API.
+fn load_search_page(s: &mut Ui) {
+    let Some(store) = s.store.as_ref() else {
+        s.search_error = Some(String::from("Search needs the local store."));
+        s.search_done = true;
+        return;
+    };
+    let query = s.search_query.clone();
+    let offset = s.search_offset;
+    match store.search_page(&query, offset, SEARCH_PAGE_MAX) {
+        Ok(page) => {
+            s.search_offset = page.next_offset();
+            s.search_done = !page.has_more();
+            s.search_hits.extend(page.hits().iter().cloned());
+        }
+        Err(error) => {
+            s.search_error = Some(format!("search failed: {error}"));
+            s.search_done = true;
+        }
+    }
 }
 
 /// Opens a room. Every mutation goes through the reducer; the provider is only
@@ -732,7 +966,10 @@ fn room_list(s: &Ui, t: Theme) -> El {
                         .color(t.text_secondary),
                 ),
         );
-    let body = if rooms.is_empty() {
+    list = list.child(search_box(s, t));
+    let body = if !s.search_query.is_empty() {
+        search_results(s, t)
+    } else if rooms.is_empty() {
         empty_hint("No rooms on this platform", t)
     } else {
         let keys = rooms.clone();
@@ -772,6 +1009,164 @@ fn room_list(s: &Ui, t: Theme) -> El {
             .child(body),
     );
     list
+}
+
+fn search_box(s: &Ui, t: Theme) -> El {
+    col()
+        .key("search-box")
+        .w_full()
+        .px(space::S2)
+        .pb(space::S2)
+        .gap(space::S2)
+        .child(
+            el().key("search-shell")
+                .w_full()
+                .h(34.0)
+                .px(space::S2)
+                .center_y()
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    text_input(&s.search, type_::BODY)
+                        .key("search-input")
+                        .w_full()
+                        .single_line()
+                        .label("Search all chats")
+                        .color(t.text)
+                        .on_edit(|s: &mut Ui| &mut s.search)
+                        .on_submit(|s: &mut Ui, _tx| run_search(s)),
+                ),
+        )
+        .child(
+            row()
+                .key("search-actions")
+                .w_full()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    row()
+                        .key("search-go")
+                        .role("button")
+                        .label("Search")
+                        .h(30.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(tok::accent(0, true))
+                        .hover(t.hover)
+                        .on_press(run_search)
+                        .child(text("Search").font(type_::LABEL).color(rune::Color::WHITE)),
+                )
+                .child(
+                    row()
+                        .key("mute-toggle")
+                        .role("button")
+                        .label(if s.muted { "Unmute" } else { "Mute" })
+                        .h(30.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(t.card)
+                        .hover(t.hover)
+                        .on_press(|s: &mut Ui| s.muted = !s.muted)
+                        .child(
+                            text(if s.muted { "Unmute" } else { "Mute" })
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        )
+}
+
+fn search_results(s: &Ui, t: Theme) -> El {
+    let mut list = col()
+        .key("search-results")
+        .w_full()
+        .px(space::S2)
+        .py(space::S2)
+        .gap(2.0);
+    if let Some(error) = s.search_error.as_ref() {
+        list = list.child(
+            text(error.clone())
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else if s.search_hits.is_empty() {
+        return list.child(empty_hint("No matches", t));
+    }
+    for hit in &s.search_hits {
+        list = list.child(search_hit_row(s, hit, t));
+    }
+    if !s.search_done {
+        list = list.child(
+            row()
+                .key("search-more")
+                .role("button")
+                .label("Load more")
+                .w_full()
+                .h(32.0)
+                .center()
+                .radius(radius::MD)
+                .fill(t.card)
+                .hover(t.hover)
+                .on_press(load_search_page)
+                .child(text("Load more").font(type_::LABEL).color(t.text)),
+        );
+    }
+    list
+}
+
+fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
+    let room_name = s
+        .app
+        .rooms()
+        .find(|room| room.platform == hit.platform() && room.id.as_str() == hit.room_id().as_str())
+        .map_or_else(
+            || hit.room_id().to_string(),
+            |room| room.name.clone(),
+        );
+    let platform = hit.platform();
+    let room_id = hit.room_id().clone();
+    let message_id = hit.id().clone();
+    let title = format!("{} - {}", platform_label(platform), room_name);
+    let body = content_text(hit.content());
+    row()
+        .key(format!("hit-{}", hit.id()))
+        .w_full()
+        .h(56.0)
+        .px(space::S3)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.0))
+        .hover(t.hover)
+        .on_press_tx(move |s: &mut Ui, tx| {
+            s.highlight = Some(message_id.clone());
+            open_room(s, platform, room_id.clone());
+            tx.scroll_into_view(format!("msg-{}", message_id));
+        })
+        .child(
+            col()
+                .key("hit-copy")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(
+                    text(body)
+                        .font(TextStyle::new(13.0, 520.0))
+                        .color(t.text)
+                        .truncate(),
+                ),
+        )
 }
 
 fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
@@ -1180,7 +1575,13 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         .px(20.0)
                         .py(16.0)
                         .gap(space::S3)
-                        .children(messages.iter().map(|message| message_row(message, t)))
+                        .children(messages.iter().map(|message| {
+                            let highlighted = s
+                                .highlight
+                                .as_ref()
+                                .is_some_and(|id| id == message.id());
+                            message_row(message, highlighted, t)
+                        }))
                 }),
         )
         .child(
@@ -1242,19 +1643,29 @@ fn chat_area(s: &Ui, t: Theme) -> El {
         .child(body)
 }
 
-fn message_row(message: &UnifiedMessage, t: Theme) -> El {
+fn message_row(message: &UnifiedMessage, highlighted: bool, t: Theme) -> El {
     let from_me = message.is_from_me();
+    let fill = if highlighted {
+        tok::accent(3, true).alpha(0.30)
+    } else if from_me {
+        tok::accent(0, true).alpha(0.22)
+    } else {
+        t.card
+    };
     let mut bubble = col()
         .key(format!("msg-{}", message.id()))
         .padding(space::S3)
         .radius(radius::MD)
         .gap(2.0)
-        .fill(if from_me {
-            tok::accent(0, true).alpha(0.22)
-        } else {
-            t.card
-        })
-        .border(1.0, t.card_border)
+        .fill(fill)
+        .border(
+            if highlighted { 2.0 } else { 1.0 },
+            if highlighted {
+                tok::accent(3, true)
+            } else {
+                t.card_border
+            },
+        )
         .child(
             text(content_text(message.content()))
                 .font(type_::BODY)

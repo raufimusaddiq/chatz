@@ -89,8 +89,53 @@ FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 WHERE messages_fts MATCH ?1
 ORDER BY m.ts DESC, m.id DESC
-LIMIT ?2
+LIMIT ?2 OFFSET ?3
 "#;
+
+/// Largest page the search UI may request. Mirrors `50n` in spec/LAWS.bend.
+pub const SEARCH_PAGE_MAX: u32 = 50;
+
+/// Clamp a requested search page size into `1..=SEARCH_PAGE_MAX`. Mirrors
+/// `search_page_size` in spec/LAWS.bend.
+///
+/// LAW: search_page_size_zero_is_one
+/// LAW: search_page_size_keeps_small
+/// LAW: search_page_size_caps
+pub fn search_page_size(requested: u32) -> u32 {
+    requested.clamp(1, SEARCH_PAGE_MAX)
+}
+
+/// Next offset after a page: exactly the rows returned are skipped. Mirrors
+/// `search_next_offset` in spec/LAWS.bend.
+///
+/// LAW: search_offset_advances_by_rows
+/// LAW: search_offset_starts_at_zero
+pub fn search_next_offset(offset: u32, returned: u32) -> u32 {
+    offset.saturating_add(returned)
+}
+
+/// One page of global search results, with the offset to ask for next.
+#[derive(Debug)]
+pub struct SearchPage {
+    hits: Vec<UnifiedMessage>,
+    next_offset: u32,
+    requested: u32,
+}
+
+impl SearchPage {
+    pub fn hits(&self) -> &[UnifiedMessage] {
+        &self.hits
+    }
+
+    pub fn next_offset(&self) -> u32 {
+        self.next_offset
+    }
+
+    /// Whether the page came back full, so another page may exist.
+    pub fn has_more(&self) -> bool {
+        u32::try_from(self.hits.len()).unwrap_or(u32::MAX) >= self.requested
+    }
+}
 
 /// Open local cache. One connection, owned by the UI thread.
 #[derive(Debug)]
@@ -201,21 +246,64 @@ impl Store {
         Ok(messages)
     }
 
-    /// Global FTS5 search over text bodies.
-    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<UnifiedMessage>, CoreError> {
+    /// One page of global FTS5 search over text bodies, ordered newest first.
+    ///
+    /// The page size is clamped by `search_page_size`, and the returned
+    /// `next_offset` is computed by `search_next_offset`, so a caller can page
+    /// without following SQL's own arithmetic.
+    pub fn search_page(
+        &self,
+        query: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<SearchPage, CoreError> {
+        let requested = search_page_size(limit);
+        let query = sanitize_fts_query(query);
+        if query.is_empty() {
+            return Ok(SearchPage {
+                hits: Vec::new(),
+                next_offset: search_next_offset(offset, 0),
+                requested,
+            });
+        }
         let mut statement = self.conn.prepare(SEARCH_SQL).map_err(store_err)?;
         let rows = statement
-            .query_map(params![query, limit], read_stored)
+            .query_map(params![query, requested, offset], read_stored)
             .map_err(store_err)?;
         let stored = rows
             .collect::<rusqlite::Result<Vec<StoredRow>>>()
             .map_err(store_err)?;
-        decode_rows(stored)
+        let hits = decode_rows(stored)?;
+        let returned = u32::try_from(hits.len()).unwrap_or(u32::MAX);
+        Ok(SearchPage {
+            hits,
+            next_offset: search_next_offset(offset, returned),
+            requested,
+        })
     }
 }
 
 fn store_err(error: rusqlite::Error) -> CoreError {
     CoreError::Store(error.to_string())
+}
+
+/// Turn free text into FTS5 terms: split on punctuation, quote each token so
+/// user input can never be read as a column filter or operator. An all-punctuation
+/// query becomes empty and yields no rows instead of an SQL error.
+fn sanitize_fts_query(query: &str) -> String {
+    let mut out = String::new();
+    for token in query.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if token.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(token);
+        out.push('"');
+    }
+    out
 }
 
 #[derive(Debug)]

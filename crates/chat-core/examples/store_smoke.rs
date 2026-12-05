@@ -8,7 +8,8 @@ use std::error::Error;
 
 use chat_core::{
     AppAction, AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, Store, UnifiedMessage,
+    RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage, search_next_offset, search_page_size,
+    should_notify, unread_total,
 };
 
 fn message(
@@ -74,13 +75,52 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("L2 failed: expected 1 paged row, got {}", page.len()).into());
     }
 
-    // FTS5 is actually enabled and searchable.
-    let hits = store.search("needle", 10)?;
-    if hits.is_empty() {
+    // FTS5 is actually enabled and searchable, one page at a time.
+    let page = store.search_page("needle", 0, 10)?;
+    if page.hits().is_empty() {
         return Err(String::from("FTS5 search returned no hits for 'needle'").into());
     }
-    if hits.first().map(UnifiedMessage::id) != Some(&id) {
+    if page.hits().first().map(UnifiedMessage::id) != Some(&id) {
         return Err(String::from("FTS5 search returned the wrong message").into());
+    }
+    if page.next_offset() != 1 {
+        return Err(format!("search next_offset is {}, expected 1", page.next_offset()).into());
+    }
+    let empty = store.search_page("needle", page.next_offset(), 10)?;
+    if !empty.hits().is_empty() {
+        return Err(format!(
+            "search page 2 returned {} unexpected rows",
+            empty.hits().len()
+        )
+        .into());
+    }
+    // Punctuation is not FTS syntax: it must not error, it returns no rows.
+    if !store.search_page("!!! - :", 0, 10)?.hits().is_empty() {
+        return Err(String::from("punctuation-only search returned rows").into());
+    }
+    // Paging bounds: zero clamps to one, huge clamps to the cap, offsets add.
+    if search_page_size(0) != 1 || search_page_size(SEARCH_PAGE_MAX + 100) != SEARCH_PAGE_MAX {
+        return Err(String::from("search page size is not clamped to 1..=MAX").into());
+    }
+    if search_next_offset(2, 3) != 5 || search_next_offset(0, 0) != 0 {
+        return Err(String::from("search next offset does not advance by rows").into());
+    }
+    // Notification gate: only an unmuted, non-self message in another room.
+    if !should_notify(false, false, false) {
+        return Err(String::from("notification gate dropped a valid toast").into());
+    }
+    for (from_me, active, muted) in [(true, false, false), (false, true, false), (false, false, true)]
+    {
+        if should_notify(from_me, active, muted) {
+            return Err(format!(
+                "notification gate allowed self={from_me} active={active} muted={muted}"
+            )
+            .into());
+        }
+    }
+    // Tray totals sum every room's counter.
+    if unread_total([2, 3, 0]) != 5 || unread_total(std::iter::empty()) != 0 {
+        return Err(String::from("tray unread total does not sum room counters").into());
     }
 
     // Windowed pagination before the newest key returns nothing older here.
@@ -170,6 +210,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if state.unread_count(other, &room) == 0 {
         return Err(String::from("L5 failed: opening a room cleared another platform's").into());
+    }
+    // The tray total equals the sum of every room's counter on both platforms.
+    if state.total_unread() != state.unread_count(other, &room) {
+        return Err(format!(
+            "tray total is {}, expected {}",
+            state.total_unread(),
+            state.unread_count(other, &room)
+        )
+        .into());
     }
 
     println!("store_smoke: OK");

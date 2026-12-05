@@ -353,6 +353,57 @@ def Laws.cred_none_missing():
   {==}
 
 # ---------------------------------------------------------------------------
+# T-5: Search paging
+# ---------------------------------------------------------------------------
+
+def Laws.search_page_size_zero_is_one():
+  {==}
+
+def Laws.search_page_size_keeps_small():
+  {==}
+
+def Laws.search_page_size_caps():
+  {==}
+
+def Laws.search_offset_advances_by_rows(offset, returned):
+  {==}
+
+def Laws.search_offset_starts_at_zero():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-5: Notification gating
+# ---------------------------------------------------------------------------
+
+def Laws.notify_self_never(active, muted):
+  {==}
+
+def Laws.notify_active_room_never(muted):
+  {==}
+
+def Laws.notify_muted_never():
+  {==}
+
+def Laws.notify_other_room_when_unmuted():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-5: Tray unread totals
+# ---------------------------------------------------------------------------
+
+def Laws.tray_total_empty():
+  {==}
+
+def Laws.tray_total_single():
+  {==}
+
+def Laws.tray_total_sums():
+  {==}
+
+def Laws.tray_total_zero_counts():
+  {==}
+
+# ---------------------------------------------------------------------------
 # Phase 3: WhatsApp sidecar lifecycle and auth gate
 # ---------------------------------------------------------------------------
 def Laws.backoff_starts_small():

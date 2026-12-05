@@ -201,6 +201,17 @@ impl RoomState {
     }
 }
 
+/// Sum every room's unread counter into the one number the tray shows.
+/// Mirrors `unread_total` in spec/LAWS.bend.
+///
+/// LAW: tray_total_empty
+/// LAW: tray_total_single
+/// LAW: tray_total_sums
+/// LAW: tray_total_zero_counts
+pub fn unread_total(counts: impl IntoIterator<Item = u32>) -> u32 {
+    counts.into_iter().fold(0_u32, u32::saturating_add)
+}
+
 /// The whole UI model. Owned exclusively by the UI thread; never wrapped in
 /// `Arc<Mutex<_>>` or `RefCell` (BLUEPRINT 7B).
 #[derive(Debug, Default)]
@@ -280,6 +291,11 @@ impl AppState {
         self.room_states
             .get(&(platform, id.clone()))
             .map_or(0, RoomState::unread_count)
+    }
+
+    /// Tray/taskbar total: every room's unread counter summed.
+    pub fn total_unread(&self) -> u32 {
+        unread_total(self.room_states.values().map(RoomState::unread_count))
     }
 
     /// L3/L5: user opened the room; unread drops to zero, never below, and the

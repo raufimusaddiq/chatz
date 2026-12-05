@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod event;
 pub mod model;
+pub mod notify;
 pub mod provider;
 pub mod state;
 pub mod store;
@@ -17,6 +18,7 @@ pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
     transition_status,
 };
+pub use notify::should_notify;
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
-pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState};
-pub use store::Store;
+pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, unread_total};
+pub use store::{SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size};
