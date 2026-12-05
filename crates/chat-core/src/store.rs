@@ -242,6 +242,24 @@ impl Store {
         Ok(!existed)
     }
 
+    /// Deletes every cached row for one platform in one transaction. The
+    /// `messages_ad` trigger removes the matching FTS rows, so search cannot
+    /// return a purged message either. Other platforms are untouched (L5).
+    ///
+    /// LAW: store_purge_clears_target
+    /// LAW: store_purge_keeps_other
+    pub fn purge_platform(&self, platform: Platform) -> Result<usize, CoreError> {
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM messages WHERE platform = ?1",
+                params![platform.as_str()],
+            )
+            .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(removed)
+    }
+
     /// L1: advance one stored row's status through the same monotonic CASE as
     /// the upsert. A status event for a message outside the RAM window still
     /// lands in SQLite.

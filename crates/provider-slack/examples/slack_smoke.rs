@@ -263,12 +263,16 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
         _ => None,
     };
     check(
-        resolve_token(env).as_deref() == Some("xoxb-fake"),
+        resolve_token(true, env).as_deref() == Some("xoxb-fake"),
         "blank env values are skipped",
     )?;
     check(
-        resolve_token(|_| None).is_none(),
+        resolve_token(true, |_| None).is_none(),
         "missing token is reported, never invented",
+    )?;
+    check(
+        resolve_token(false, env).is_none(),
+        "release builds ignore the env token override",
     )?;
 
     check(
@@ -315,20 +319,28 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
     )?;
 
     check(
-        slack_cred_source(true, true, true) == SlackCredSource::Env,
-        "env credentials win",
+        slack_cred_source(true, true, true, true) == SlackCredSource::Env,
+        "env credentials win in debug",
     )?;
     check(
-        slack_cred_source(false, true, true) == SlackCredSource::File,
-        "the file beats the baked pair",
+        slack_cred_source(true, false, true, true) == SlackCredSource::File,
+        "the file beats the baked pair in debug",
     )?;
     check(
-        slack_cred_source(false, false, true) == SlackCredSource::Baked,
-        "baked credentials are the last resort",
+        slack_cred_source(true, false, false, true) == SlackCredSource::Baked,
+        "baked credentials are the last resort in debug",
     )?;
     check(
-        slack_cred_source(false, false, false) == SlackCredSource::Missing,
+        slack_cred_source(true, false, false, false) == SlackCredSource::Missing,
         "no credential source is reported",
+    )?;
+    check(
+        slack_cred_source(false, true, true, true) == SlackCredSource::Baked,
+        "release ignores env and file overrides",
+    )?;
+    check(
+        slack_cred_source(false, true, true, false) == SlackCredSource::Missing,
+        "release without baked values is missing",
     )?;
 
     check(pkce_method() == "S256", "PKCE uses S256")?;

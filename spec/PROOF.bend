@@ -381,6 +381,12 @@ def Laws.cred_baked_half_is_error():
 def Laws.cred_none_missing():
   {==}
 
+def Laws.release_ignores_overrides(env, file):
+  {==}
+
+def Laws.release_unbaked_missing(env, file):
+  {==}
+
 # ---------------------------------------------------------------------------
 # T-5: Search paging
 # ---------------------------------------------------------------------------
@@ -455,6 +461,38 @@ def Laws.burst_no_summary_at_cap():
   {==}
 
 def Laws.burst_summary_over_cap():
+  {==}
+
+# T-19: Settings-driven notification rules
+
+def Laws.settings_notifications_off_no_toast(decided):
+  {==}
+
+def Laws.settings_notifications_on_keeps():
+  {==}
+
+def Laws.settings_previews_off_no_body(len):
+  {==}
+
+def Laws.settings_previews_on_keeps_body(len):
+  {==}
+
+def Laws.settings_corrupt_quarantined():
+  {==}
+
+def Laws.settings_missing_defaults():
+  {==}
+
+def Laws.settings_valid_used():
+  {==}
+
+def Laws.welcome_start_fresh():
+  {==}
+
+def Laws.welcome_start_done():
+  {==}
+
+def Laws.welcome_start_connected():
   {==}
 
 # ---------------------------------------------------------------------------
@@ -973,6 +1011,22 @@ def Laws.messenger_crash_leaves_whatsapp(s):
     case Laws.MkThree{a, b, c}:
       {==}
 
+def Laws.purge_clears_platform(r):
+  match r:
+    case Laws.MkPurgeRows{target, other}:
+      {==}
+
+def Laws.purge_leaves_other(r):
+  match r:
+    case Laws.MkPurgeRows{target, other}:
+      {==}
+
+def Laws.store_purge_clears_target():
+  {==}
+
+def Laws.store_purge_keeps_other():
+  {==}
+
 def Laws.ig_cookie_missing_session():
   {==}
 
@@ -1075,6 +1129,12 @@ def Laws.slack_cred_baked_last_resort():
   {==}
 
 def Laws.slack_cred_none_missing():
+  {==}
+
+def Laws.slack_release_ignores_overrides(env, file):
+  {==}
+
+def Laws.slack_release_unbaked_missing(env, file):
   {==}
 
 def Laws.oauth_listener_probe_waits():

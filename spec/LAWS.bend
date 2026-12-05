@@ -929,53 +929,83 @@ type CredResolution is Data:
   CredFile{}
   CredBaked{}
 
-def resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution:
-  match env:
-    case PairPresent{}:
-      CredEnv{}
-    case PairHalf{}:
-      CredHalf{}
-    case PairAbsent{}:
-      match file:
+# Debug builds may use developer overrides; a release build always ignores them
+# and uses the baked identity alone.
+type BuildMode is Data:
+  DebugBuild{}
+  ReleaseBuild{}
+
+def resolve_source(
+  mode: BuildMode, env: CredPair, file: CredPair, baked: CredPair
+) -> CredResolution:
+  match mode:
+    case ReleaseBuild{}:
+      match baked:
         case PairPresent{}:
-          CredFile{}
+          CredBaked{}
         case PairHalf{}:
           CredHalf{}
         case PairAbsent{}:
-          match baked:
+          CredNone{}
+    case DebugBuild{}:
+      match env:
+        case PairPresent{}:
+          CredEnv{}
+        case PairHalf{}:
+          CredHalf{}
+        case PairAbsent{}:
+          match file:
             case PairPresent{}:
-              CredBaked{}
+              CredFile{}
             case PairHalf{}:
               CredHalf{}
             case PairAbsent{}:
-              CredNone{}
+              match baked:
+                case PairPresent{}:
+                  CredBaked{}
+                case PairHalf{}:
+                  CredHalf{}
+                case PairAbsent{}:
+                  CredNone{}
 
 law cred_env_wins:
   for file: CredPair
   for baked: CredPair
-  {resolve_source(PairPresent{}, file, baked) == CredEnv{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairPresent{}, file, baked) == CredEnv{} : CredResolution}
 
 law cred_file_beats_baked:
   for baked: CredPair
-  {resolve_source(PairAbsent{}, PairPresent{}, baked) == CredFile{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairAbsent{}, PairPresent{}, baked) == CredFile{} : CredResolution}
 
 law cred_baked_last_resort:
-  {resolve_source(PairAbsent{}, PairAbsent{}, PairPresent{}) == CredBaked{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairAbsent{}, PairAbsent{}, PairPresent{}) == CredBaked{} : CredResolution}
 
 law cred_env_half_is_error:
   for file: CredPair
   for baked: CredPair
-  {resolve_source(PairHalf{}, file, baked) == CredHalf{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairHalf{}, file, baked) == CredHalf{} : CredResolution}
 
 law cred_file_half_is_error:
   for baked: CredPair
-  {resolve_source(PairAbsent{}, PairHalf{}, baked) == CredHalf{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairAbsent{}, PairHalf{}, baked) == CredHalf{} : CredResolution}
 
 law cred_baked_half_is_error:
-  {resolve_source(PairAbsent{}, PairAbsent{}, PairHalf{}) == CredHalf{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairAbsent{}, PairAbsent{}, PairHalf{}) == CredHalf{} : CredResolution}
 
 law cred_none_missing:
-  {resolve_source(PairAbsent{}, PairAbsent{}, PairAbsent{}) == CredNone{} : CredResolution}
+  {resolve_source(DebugBuild{}, PairAbsent{}, PairAbsent{}, PairAbsent{}) == CredNone{} : CredResolution}
+
+# A release build must ignore env and file overrides entirely. Whatever they
+# say, the baked pair wins; without baked values the release is missing.
+law release_ignores_overrides:
+  for env: CredPair
+  for file: CredPair
+  {resolve_source(ReleaseBuild{}, env, file, PairPresent{}) == CredBaked{} : CredResolution}
+
+law release_unbaked_missing:
+  for env: CredPair
+  for file: CredPair
+  {resolve_source(ReleaseBuild{}, env, file, PairAbsent{}) == CredNone{} : CredResolution}
 
 # ---------------------------------------------------------------------------
 # T-5: Search paging
@@ -1170,6 +1200,95 @@ law burst_no_summary_at_cap:
 
 law burst_summary_over_cap:
   {burst_summary(4n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-19: Settings-driven notification rules
+# ---------------------------------------------------------------------------
+# The Settings screen owns the global notification and preview switches. A
+# toast still has to pass the per-message gate first; settings can only silence
+# it, never invent one. With previews off the body is empty, so a toast shows
+# the sender only. Rust counterparts: chat_core::settings::{notifications_allowed,
+# toast_body}, called from app_ui::poll and app_ui::notify_incoming.
+
+def notifications_allowed(enabled: Bool, decided: Bool) -> Bool:
+  match enabled:
+    case True{}:
+      decided
+    case False{}:
+      False{}
+
+law settings_notifications_off_no_toast:
+  for decided: Bool
+  {notifications_allowed(False{}, decided) == False{} : Bool}
+
+law settings_notifications_on_keeps:
+  {notifications_allowed(True{}, True{}) == True{} : Bool}
+
+def preview_body_len(previews: Bool, len: Nat) -> Nat:
+  match previews:
+    case True{}:
+      len
+    case False{}:
+      0n
+
+law settings_previews_off_no_body:
+  for len: Nat
+  {preview_body_len(False{}, len) == 0n : Nat}
+
+law settings_previews_on_keeps_body:
+  for len: Nat
+  {preview_body_len(True{}, len) == len : Nat}
+
+# Corrupt settings are moved aside instead of being silently overwritten.
+# Rust counterpart: chat_core::settings::settings_load_action, called from
+# Settings::load.
+
+type SettingsLoad is Data:
+  LoadDefaults{}
+  LoadUse{}
+  LoadQuarantine{}
+
+def settings_load_action(read_ok: Bool, parsed: Bool) -> SettingsLoad:
+  match read_ok:
+    case False{}:
+      LoadDefaults{}
+    case True{}:
+      match parsed:
+        case True{}:
+          LoadUse{}
+        case False{}:
+          LoadQuarantine{}
+
+law settings_corrupt_quarantined:
+  {settings_load_action(True{}, False{}) == LoadQuarantine{} : SettingsLoad}
+
+law settings_missing_defaults:
+  {settings_load_action(False{}, False{}) == LoadDefaults{} : SettingsLoad}
+
+law settings_valid_used:
+  {settings_load_action(True{}, True{}) == LoadUse{} : SettingsLoad}
+
+# The first-run Welcome appears only when the user has not passed it and no
+# account has connected yet. Rust counterpart: app_ui::welcome_start.
+def welcome_start(welcome_done: Bool, connected: Bool) -> Bool:
+  match welcome_done:
+    case True{}:
+      False{}
+    case False{}:
+      match connected:
+        case True{}:
+          False{}
+        case False{}:
+          True{}
+
+law welcome_start_fresh:
+  {welcome_start(False{}, False{}) == True{} : Bool}
+
+law welcome_start_done:
+  {welcome_start(True{}, False{}) == False{} : Bool}
+
+law welcome_start_connected:
+  {welcome_start(False{}, True{}) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
 # T-5: Tray unread totals
@@ -2050,6 +2169,47 @@ law messenger_crash_leaves_whatsapp:
   for s: ThreeSlots
   {three_first(crash_third(s)) == three_first(s) : AuthState}
 
+# ---------------------------------------------------------------------------
+# T-19 review: Remove data is platform-scoped (L5)
+# ---------------------------------------------------------------------------
+# Removing one account's data drops only that platform's model rows and cached
+# messages, in one transaction for SQLite (the delete trigger clears FTS too).
+# Every other platform keeps its rooms, messages and unread count.
+# Rust counterparts: AppState::purge_platform, called from AppState::reduce for
+# AppAction::PlatformPurged; Store::purge_platform, called from app_ui.
+
+type PurgeRows is Data:
+  MkPurgeRows{target: Nat, other: Nat}
+
+def purge_rows(r: PurgeRows) -> PurgeRows:
+  match r:
+    case MkPurgeRows{_, other}:
+      MkPurgeRows{0n, other}
+
+def purge_target(r: PurgeRows) -> Nat:
+  match r:
+    case MkPurgeRows{target, _}:
+      target
+
+def purge_other(r: PurgeRows) -> Nat:
+  match r:
+    case MkPurgeRows{_, other}:
+      other
+
+law purge_clears_platform:
+  for r: PurgeRows
+  {purge_target(purge_rows(r)) == 0n : Nat}
+
+law purge_leaves_other:
+  for r: PurgeRows
+  {purge_other(purge_rows(r)) == purge_other(r) : Nat}
+
+law store_purge_clears_target:
+  {purge_target(purge_rows(MkPurgeRows{4n, 9n})) == 0n : Nat}
+
+law store_purge_keeps_other:
+  {purge_other(purge_rows(MkPurgeRows{4n, 9n})) == 9n : Nat}
+
 
 # ---------------------------------------------------------------------------
 # T-18 review: flow identity and in-flight submit gating
@@ -2495,9 +2655,10 @@ law oauth_port_first_free:
 law oauth_port_none_errors:
   {pick_port(Con{False{}, Con{False{}, Nil{}}}) == PortNone{} : PortChoice}
 
-# Developer Slack app identity: runtime env > slack.json > baked values, with
-# no source reported as missing. Rust counterpart:
-# provider_slack::app::slack_cred_source, called from pick_value.
+# Developer Slack app identity: debug builds use runtime env > slack.json >
+# baked values; release builds use the baked identity alone and ignore the
+# overrides. Rust counterpart: provider_slack::app::slack_cred_source, called
+# from pick_value.
 
 type SlackCredSource is Data:
   SCEnv{}
@@ -2505,35 +2666,45 @@ type SlackCredSource is Data:
   SCBaked{}
   SCMissing{}
 
-def slack_cred_source(env: Bool, file: Bool, baked: Bool) -> SlackCredSource:
-  match env:
-    case True{}:
-      SCEnv{}
-    case False{}:
-      match file:
+def slack_cred_source(
+  mode: BuildMode, env: Bool, file: Bool, baked: Bool
+) -> SlackCredSource:
+  match mode:
+    case ReleaseBuild{}:
+      match baked:
         case True{}:
-          SCFile{}
+          SCBaked{}
         case False{}:
-          match baked:
+          SCMissing{}
+    case DebugBuild{}:
+      match env:
+        case True{}:
+          SCEnv{}
+        case False{}:
+          match file:
             case True{}:
-              SCBaked{}
+              SCFile{}
             case False{}:
-              SCMissing{}
+              match baked:
+                case True{}:
+                  SCBaked{}
+                case False{}:
+                  SCMissing{}
 
 law slack_cred_env_wins:
   for file: Bool
   for baked: Bool
-  {slack_cred_source(True{}, file, baked) == SCEnv{} : SlackCredSource}
+  {slack_cred_source(DebugBuild{}, True{}, file, baked) == SCEnv{} : SlackCredSource}
 
 law slack_cred_file_beats_baked:
   for baked: Bool
-  {slack_cred_source(False{}, True{}, baked) == SCFile{} : SlackCredSource}
+  {slack_cred_source(DebugBuild{}, False{}, True{}, baked) == SCFile{} : SlackCredSource}
 
 law slack_cred_baked_last_resort:
-  {slack_cred_source(False{}, False{}, True{}) == SCBaked{} : SlackCredSource}
+  {slack_cred_source(DebugBuild{}, False{}, False{}, True{}) == SCBaked{} : SlackCredSource}
 
 law slack_cred_none_missing:
-  {slack_cred_source(False{}, False{}, False{}) == SCMissing{} : SlackCredSource}
+  {slack_cred_source(DebugBuild{}, False{}, False{}, False{}) == SCMissing{} : SlackCredSource}
 
 # ---------------------------------------------------------------------------
 # T-20: HTTPS relay page for public Slack distribution
@@ -2639,3 +2810,13 @@ def redirect_pair(+relay: Bool, +port: Nat) -> RedirectPair:
 
 law redirect_uri_consistent:
   {redirect_pair(True{}, 53682n) == MkRedirectPair{RTRelay{}, RTRelay{}} : RedirectPair}
+
+law slack_release_ignores_overrides:
+  for env: Bool
+  for file: Bool
+  {slack_cred_source(ReleaseBuild{}, env, file, True{}) == SCBaked{} : SlackCredSource}
+
+law slack_release_unbaked_missing:
+  for env: Bool
+  for file: Bool
+  {slack_cred_source(ReleaseBuild{}, env, file, False{}) == SCMissing{} : SlackCredSource}

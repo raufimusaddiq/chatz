@@ -93,9 +93,10 @@ Do this once per Slack app; end users never see it.
    ```
 
    Add the same three names as GitHub Actions secrets for release builds. A
-   developer build can instead use runtime overrides `SLACK_CLIENT_ID`,
-   `SLACK_CLIENT_SECRET`, `SLACK_APP_TOKEN`, or a `slack.json` file in the app
-   data dir (`%LOCALAPPDATA%\ChatMux\slack.json` on Windows,
+   **debug** developer build can instead use runtime overrides
+   `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET`, `SLACK_APP_TOKEN`, or a
+   `slack.json` file in the app data dir
+   (`%LOCALAPPDATA%\ChatMux\slack.json` on Windows,
    `~/.local/share/ChatMux/slack.json` on Linux,
    `~/Library/Application Support/ChatMux/slack.json` on macOS):
 
@@ -107,9 +108,12 @@ Do this once per Slack app; end users never see it.
    }
    ```
 
-   Resolution order is runtime env > `slack.json` > baked values. `slack.json`
-   is gitignored. `CHATMUX_SLACK_TOKEN` / `SLACK_BOT_TOKEN` / `SLACK_USER_TOKEN`
-   remain developer-only token overrides; end users should use sign-in.
+   In debug builds the resolution order is runtime env > `slack.json` > baked
+   values. A release build ignores env and `slack.json` entirely: only the baked
+   identity is used. `slack.json` is gitignored.
+   `CHATMUX_SLACK_TOKEN` / `SLACK_BOT_TOKEN` / `SLACK_USER_TOKEN` are debug-only
+   token overrides; a release uses only the stored OAuth token, so sign-out
+   sticks and a stray env var cannot replace the signed-in account.
 
    **Known limit:** a `client_secret` baked into a distributed binary is
    extractable by anyone who has the binary; treat it as public. PKCE S256
@@ -159,7 +163,7 @@ App-level token scope (Socket Mode):
 ## Example
 
 ```powershell
-# developer override only; end users click "Sign in with Slack"
+# debug-only developer override; end users click "Sign in with Slack"
 $env:CHATMUX_SLACK_TOKEN = "xoxb-..."
 $env:CHATMUX_SLACK_APP_TOKEN = "xapp-..."
 cargo run -p app-ui

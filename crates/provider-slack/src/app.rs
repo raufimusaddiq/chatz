@@ -6,15 +6,20 @@
 //! Telegram credentials (T-9). End users never see these values: they click
 //! "Sign in with Slack" and the OAuth code flow supplies their token.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(debug_assertions)]
+use std::path::Path;
 
 use directories::ProjectDirs;
 
 use crate::oauth::RedirectMode;
 
 /// Runtime overrides for developers. Release builds bake the `CHATZ_*` values.
+#[cfg(debug_assertions)]
 const ENV_CLIENT_ID: &str = "SLACK_CLIENT_ID";
+#[cfg(debug_assertions)]
 const ENV_CLIENT_SECRET: &str = "SLACK_CLIENT_SECRET";
+#[cfg(debug_assertions)]
 const ENV_APP_TOKEN: &str = "SLACK_APP_TOKEN";
 
 const BAKED_CLIENT_ID: Option<&str> = option_env!("CHATZ_SLACK_CLIENT_ID");
@@ -48,11 +53,24 @@ pub enum SlackCredSource {
 
 /// One-to-one Rust mirror of `slack_cred_source` in `spec/LAWS.bend`.
 ///
+/// `debug` is `cfg!(debug_assertions)` at the real call site. Release builds
+/// ignore the env and `slack.json` overrides, so only the baked identity is
+/// used.
+///
 /// LAW: slack_cred_env_wins
 /// LAW: slack_cred_file_beats_baked
 /// LAW: slack_cred_baked_last_resort
 /// LAW: slack_cred_none_missing
-pub fn slack_cred_source(env: bool, file: bool, baked: bool) -> SlackCredSource {
+/// LAW: slack_release_ignores_overrides
+/// LAW: slack_release_unbaked_missing
+pub fn slack_cred_source(debug: bool, env: bool, file: bool, baked: bool) -> SlackCredSource {
+    if !debug {
+        return if baked {
+            SlackCredSource::Baked
+        } else {
+            SlackCredSource::Missing
+        };
+    }
     if env {
         SlackCredSource::Env
     } else if file {
@@ -122,29 +140,46 @@ impl SlackAppConfig {
         self
     }
 
-    /// Resolve the developer identity: env > `slack.json` > baked values.
+    /// Resolve the developer identity in debug builds (env > `slack.json` >
+    /// baked). Release builds use the baked identity only.
     pub fn load() -> Result<Self, SlackAppError> {
         let data_dir = app_data_dir();
-        let env = |key: &str| std::env::var(key).ok();
-        let env_id = env(ENV_CLIENT_ID);
-        let env_secret = env(ENV_CLIENT_SECRET);
-        let env_app = env(ENV_APP_TOKEN);
-        // An env override must work even when the file is missing or broken.
-        let all_env = [&env_id, &env_secret, &env_app]
-            .iter()
-            .all(|value| clean((*value).clone()).is_some());
-        let file = if all_env {
-            FileConfig::default()
-        } else {
-            read_file(&data_dir)?
+        let debug = cfg!(debug_assertions);
+
+        #[cfg(debug_assertions)]
+        let (env_id, env_secret, env_app, file) = {
+            let env = |key: &str| std::env::var(key).ok();
+            let env_id = env(ENV_CLIENT_ID);
+            let env_secret = env(ENV_CLIENT_SECRET);
+            let env_app = env(ENV_APP_TOKEN);
+            // An env override must work even when the file is missing or broken.
+            let all_env = [&env_id, &env_secret, &env_app]
+                .iter()
+                .all(|value| clean((*value).clone()).is_some());
+            let file = if all_env {
+                FileConfig::default()
+            } else {
+                read_file(&data_dir)?
+            };
+            (env_id, env_secret, env_app, file)
+        };
+        // Release builds ignore the env and slack.json overrides entirely.
+        #[cfg(not(debug_assertions))]
+        let (env_id, env_secret, env_app, file): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            FileConfig,
+        ) = {
+            let _ = &data_dir;
+            (None, None, None, FileConfig::default())
         };
 
-        let client_id =
-            pick_value(env_id, file.client_id.clone(), BAKED_CLIENT_ID)
-                .ok_or(SlackAppError::MissingClientId)?;
+        let client_id = pick_value(debug, env_id, file.client_id.clone(), BAKED_CLIENT_ID)
+            .ok_or(SlackAppError::MissingClientId)?;
         let client_secret =
-            pick_value(env_secret, file.client_secret.clone(), BAKED_CLIENT_SECRET);
-        let app_token = pick_value(env_app, file.app_token.clone(), BAKED_APP_TOKEN);
+            pick_value(debug, env_secret, file.client_secret.clone(), BAKED_CLIENT_SECRET);
+        let app_token = pick_value(debug, env_app, file.app_token.clone(), BAKED_APP_TOKEN);
 
         Ok(Self {
             client_id,
@@ -172,11 +207,16 @@ impl SlackAppConfig {
 /// Presence of one value in each source. The winning source is
 /// [`slack_cred_source`]; inputs are explicit so the smoke proves the order
 /// without touching the process environment.
-fn pick_value(env: Option<String>, file: Option<String>, baked: Option<&str>) -> Option<String> {
+fn pick_value(
+    debug: bool,
+    env: Option<String>,
+    file: Option<String>,
+    baked: Option<&str>,
+) -> Option<String> {
     let env = clean(env);
     let file = clean(file);
     let baked = clean(baked.map(str::to_owned));
-    match slack_cred_source(env.is_some(), file.is_some(), baked.is_some()) {
+    match slack_cred_source(debug, env.is_some(), file.is_some(), baked.is_some()) {
         SlackCredSource::Env => env,
         SlackCredSource::File => file,
         SlackCredSource::Baked => baked,
@@ -197,6 +237,7 @@ struct FileConfig {
     app_token: Option<String>,
 }
 
+#[cfg(debug_assertions)]
 fn read_file(dir: &Path) -> Result<FileConfig, SlackAppError> {
     let path = dir.join("slack.json");
     let raw = match std::fs::read_to_string(&path) {
@@ -213,6 +254,7 @@ fn read_file(dir: &Path) -> Result<FileConfig, SlackAppError> {
     })
 }
 
+#[cfg(debug_assertions)]
 fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
     value
         .get(key)

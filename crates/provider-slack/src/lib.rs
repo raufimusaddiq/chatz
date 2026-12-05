@@ -314,9 +314,10 @@ impl SlackConfig {
         let app = SlackAppConfig::load().map_err(|error| SlackError::Config(error.to_string()))?;
         let stored = load_tokens(&app.tokens_path())
             .map_err(|error| SlackError::Config(error.to_string()))?;
-        let token = resolve_token(|key| std::env::var(key).ok())
-            .or_else(|| stored.map(|tokens| tokens.access_token))
-            .ok_or(SlackError::MissingToken)?;
+        // Release builds use only the stored OAuth token; env overrides are a
+        // debug-only developer convenience.
+        let token = runtime_token().or_else(|| stored.map(|tokens| tokens.access_token));
+        let token = token.ok_or(SlackError::MissingToken)?;
         Ok(Self {
             token,
             app_token: app.app_token,
@@ -326,7 +327,14 @@ impl SlackConfig {
 
 /// First non-empty token from env, ignoring blank values. Socket Mode needs a
 /// second app-level token; the bot/user token is the API capability.
-pub fn resolve_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+///
+/// `debug` is `cfg!(debug_assertions)` at the real call site; a release build
+/// never consults the env, so a stray variable cannot replace the signed-in
+/// account.
+pub fn resolve_token(debug: bool, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !debug {
+        return None;
+    }
     first_env(
         env,
         &[
@@ -335,6 +343,18 @@ pub fn resolve_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
             "SLACK_USER_TOKEN",
         ],
     )
+}
+
+/// The real token override path: env in debug builds, nothing in release.
+fn runtime_token() -> Option<String> {
+    #[cfg(debug_assertions)]
+    {
+        resolve_token(true, |key| std::env::var(key).ok())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        resolve_token(false, |_| None)
+    }
 }
 
 fn first_env(env: impl Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
@@ -490,8 +510,7 @@ pub async fn run(
                 None
             }
         };
-        let token = resolve_token(|key| std::env::var(key).ok())
-            .or_else(|| stored.map(|tokens| tokens.access_token));
+        let token = runtime_token().or_else(|| stored.map(|tokens| tokens.access_token));
         if let Some(token) = token {
             let config = SlackConfig {
                 token,
