@@ -13,13 +13,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, HistoryShift, MessageContent,
-    MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store,
-    UnifiedMessage, WindowState, burst_individual, burst_summary, history_fetch_allowed,
-    is_live_message, notify_decision, notify_on_new_row, toast_preview, window_capacity,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
+    MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId,
+    SEARCH_PAGE_MAX, Store,
+    UnifiedMessage, WindowState, burst_individual, burst_summary, exhausted_after_fetch,
+    fetch_clears_guard, history_fetch_allowed, is_live_message, notify_decision,
+    notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
@@ -38,6 +40,9 @@ const CHANNEL_CAPACITY: usize = 256;
 
 /// Messages per older-history page (BLUEPRINT 7D).
 const HISTORY_PAGE: u32 = 50;
+
+/// Backstop for a provider fetch that never reports done.
+const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Mock provider -> UI events, applied by `poll` on the UI thread.
 static WAKER: OnceLock<Waker> = OnceLock::new();
@@ -97,8 +102,12 @@ pub struct Ui {
     history_wanted: Option<(Platform, RoomId)>,
     /// Room whose bottom visible row asked for the next newer page.
     history_next_wanted: Option<(Platform, RoomId)>,
-    /// Rooms with a provider `fetch_history` request outstanding (one max).
-    history_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Older-history provider fetch outstanding (one per room).
+    history_older_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Newer-history SQLite page outstanding (separate guard, never blocks up).
+    history_newer_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Backstop deadline for an older provider fetch that never answers.
+    history_fetch_deadline: BTreeMap<(Platform, RoomId), Instant>,
     /// Rooms whose SQLite history is exhausted; provider fallback may run.
     history_exhausted: BTreeSet<(Platform, RoomId)>,
     /// Oldest id already requested from the provider, so an unchanged top does
@@ -252,7 +261,9 @@ fn headless_init() -> Ui {
         highlight: None,
         history_wanted: None,
         history_next_wanted: None,
-        history_in_flight: BTreeSet::new(),
+        history_older_in_flight: BTreeSet::new(),
+        history_newer_in_flight: BTreeSet::new(),
+        history_fetch_deadline: BTreeMap::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     }
@@ -267,6 +278,17 @@ fn setup(_s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
+    // Backstop: a provider that never answers settles as a timeout.
+    let deadline = Instant::now();
+    let expired: Vec<(Platform, RoomId)> = s
+        .history_fetch_deadline
+        .iter()
+        .filter(|(_, due)| **due <= deadline)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in expired {
+        changed = resolve_older_fetch(s, &key, FetchOutcome::Timeout, 0) || changed;
+    }
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
         // so SQLite and RAM apply the same idempotent upsert. SQLite reports
@@ -287,27 +309,70 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             }
         }
         // Provider history arrives as MessageReceived at/behind the live
-        // watermark. The first one means the single in-flight fetch answered.
+        // watermark. It goes to SQLite only and is paged in from there, so it
+        // can never count for unread or the new-message pill.
+        let mut history_row = false;
         if let ProviderEvent::MessageReceived { message } = &event {
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
-            if message.timestamp() < watermark {
-                s.history_in_flight
-                    .remove(&(message.platform(), message.room_id().clone()));
-            }
+            history_row = message.timestamp() < watermark;
         }
+        let own_jump = if let ProviderEvent::MessageReceived { message } = &event {
+            let active = s.selected.as_ref().is_some_and(|selected| {
+                selected.0 == message.platform()
+                    && selected.1.as_str() == message.room_id().as_str()
+            });
+            active
+                && s.app.room(message.platform(), message.room_id()).is_some_and(
+                    |state| own_message_while_shifted(state.window_state(), message.is_from_me()),
+                )
+        } else {
+            false
+        };
         // Gather what a toast would need before the reducer consumes the event.
         let mut incoming: Option<(bool, bool, UnifiedMessage)> = None;
-        if let ProviderEvent::MessageReceived { message } = &event {
+        if let ProviderEvent::MessageReceived { message } = &event
+            && !history_row
+        {
             let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
                 *platform == message.platform()
                     && room_id.as_str() == message.room_id().as_str()
             });
-            // ponytail: providers do not label backfill batches yet; old
-            // timestamps are the signal, and the flag stays for a future marker.
-            let is_history = false;
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
-            let live = is_live_message(message.timestamp(), watermark, is_history);
+            let live = is_live_message(message.timestamp(), watermark, false);
             incoming = Some((active, live, message.clone()));
+        }
+        // A status event for a row outside the RAM window still advances it in
+        // SQLite through the same L1 transition.
+        if let ProviderEvent::MessageStatusUpdated {
+            platform,
+            room_id,
+            message_id,
+            status,
+        } = &event
+            && let Some(store) = s.store.as_ref()
+            && let Err(error) = store.advance_status(*platform, room_id, message_id, *status)
+        {
+            let text = format!("store status update failed: {error}");
+            eprintln!("chatmux: {text}");
+            s.store_error = Some(text);
+        }
+        // A settled provider fetch always releases the older guard.
+        if let ProviderEvent::HistoryFetchDone {
+            platform,
+            room_id,
+            rows,
+        } = &event
+        {
+            let key = (*platform, room_id.clone());
+            resolve_older_fetch(s, &key, FetchOutcome::Done, *rows);
+            if *rows > 0
+                && s.selected.as_ref().is_some_and(|selected| {
+                    selected.0 == *platform && selected.1.as_str() == room_id.as_str()
+                })
+            {
+                // The rows are in SQLite now: page them in from there.
+                s.history_wanted = Some(key);
+            }
         }
         // A connect (re)sets the live watermark: pre-connect sync is backfill.
         if let ProviderEvent::AuthChanged {
@@ -343,7 +408,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         }
         // `reduce` reports whether this message was a first delivery. A
         // redelivery/upsert therefore cannot toast again (notify_once_per_message).
-        let is_new = if let ProviderEvent::MessageReceived { message } = &event
+        let is_new = if history_row {
+            // Persisted above; history enters the window only via SQLite paging.
+            false
+        } else if let ProviderEvent::MessageReceived { message } = &event
             && let Some(is_new_row) = inserted
         {
             s.app.reduce(AppAction::MessageArrived {
@@ -353,6 +421,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         } else {
             s.app.reduce(event)
         };
+        if own_jump {
+            // Own send while scrolled up: reload the newest page so it shows.
+            jump_to_latest(s);
+        }
         if let Some((active, live, message)) = incoming
             && notify_on_new_row(
                 notify_decision(message.is_from_me(), active, s.muted, live, is_new),
@@ -512,7 +584,9 @@ fn init() -> Ui {
         highlight: None,
         history_wanted: None,
         history_next_wanted: None,
-        history_in_flight: BTreeSet::new(),
+        history_older_in_flight: BTreeSet::new(),
+        history_newer_in_flight: BTreeSet::new(),
+        history_fetch_deadline: BTreeMap::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     };
@@ -615,7 +689,7 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
                         .is_ok_and(|newer| !newer)
                 })
             });
-        s.history_in_flight.remove(&key);
+        s.history_older_in_flight.remove(&key);
         s.app.reduce(AppAction::HistoryLoaded {
             platform,
             room_id,
@@ -630,21 +704,61 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
     s.history_exhausted.insert(key.clone());
     let oldest = cursor.map(|(_, id)| id);
     if s.history_fetch_cursor.get(&key) == oldest.as_ref()
-        || !history_fetch_allowed(s.history_in_flight.contains(&key))
+        || !history_fetch_allowed(s.history_older_in_flight.contains(&key))
     {
         return;
     }
     if request_provider_history(s, platform, &room_id, oldest.clone()) {
-        s.history_in_flight.insert(key.clone());
+        s.history_older_in_flight.insert(key.clone());
+        s.history_fetch_deadline
+            .insert(key.clone(), Instant::now() + HISTORY_FETCH_TIMEOUT);
         if let Some(id) = oldest {
             s.history_fetch_cursor.insert(key, id);
+        }
+        // WhatsApp's sidecar fetch is a no-op: resolve it immediately with 0.
+        if platform == Platform::WhatsApp {
+            let _ = s.events_tx.try_send(ProviderEvent::HistoryFetchDone {
+                platform,
+                room_id,
+                rows: 0,
+            });
         }
     }
 }
 
+/// The older guard always returns to idle on done/fail/timeout. A fetch that
+/// persisted rows clears SQLite exhaustion and the old cursor.
+fn resolve_older_fetch(
+    s: &mut Ui,
+    key: &(Platform, RoomId),
+    outcome: FetchOutcome,
+    rows: u32,
+) -> bool {
+    if !fetch_clears_guard(outcome) {
+        return false;
+    }
+    s.history_older_in_flight.remove(key);
+    s.history_fetch_deadline.remove(key);
+    if exhausted_after_fetch(true, rows) {
+        s.history_exhausted.insert(key.clone());
+    } else {
+        s.history_exhausted.remove(key);
+        s.history_fetch_cursor.remove(key);
+    }
+    true
+}
+
+/// Newer paging has its own guard so an older provider fetch cannot block it.
+fn load_newer(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let key = (platform, room_id.clone());
+    s.history_newer_in_flight.insert(key.clone());
+    load_newer_page(s, platform, room_id);
+    s.history_newer_in_flight.remove(&key);
+}
+
 /// Loads the next newer SQLite page while shifted, trimming the oldest end.
 /// When no newer row remains, the reducer returns the window to AtLatest.
-fn load_newer(s: &mut Ui, platform: Platform, room_id: RoomId) {
+fn load_newer_page(s: &mut Ui, platform: Platform, room_id: RoomId) {
     let Some(newest) = s
         .app
         .room(platform, &room_id)
@@ -1971,7 +2085,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     let room_key = selected.map(|room| (room.platform, room.id.clone()));
     let loading_history = room_key
         .as_ref()
-        .is_some_and(|key| s.history_in_flight.contains(key));
+        .is_some_and(|key| s.history_older_in_flight.contains(key));
     let pending_new = selected
         .and_then(|room| s.app.room(room.platform, &room.id))
         .map_or(0, chat_core::RoomState::pending_new);
@@ -2041,14 +2155,14 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                             let Some(selected) = s.selected.clone() else {
                                 return false;
                             };
-                            if s.history_in_flight.contains(&selected) {
-                                return false;
-                            }
-                            if range.start == 0 {
-                                s.history_wanted = Some(selected);
+                            if range.start == 0
+                                && !s.history_older_in_flight.contains(&selected)
+                            {
+                                s.history_wanted = Some(selected.clone());
                                 return true;
                             }
                             if range.end >= message_count
+                                && !s.history_newer_in_flight.contains(&selected)
                                 && s.app
                                     .room(selected.0, &selected.1)
                                     .is_some_and(|state| {

@@ -15,9 +15,10 @@ use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppAction, AppState, HistoryShift, MessageContent, MessageId, Platform, ProviderEvent, RoomId,
-    Store, UnifiedMessage, WindowState, history_fetch_allowed, notify_decision, notify_on_new_row,
-    window_capacity,
+    AppAction, AppState, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus,
+    Platform, ProviderEvent, Room, RoomId, Store, UnifiedMessage, WindowState,
+    exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, notify_decision,
+    notify_on_new_row, own_message_while_shifted, window_capacity,
 };
 
 const SEEDED: i64 = 500;
@@ -152,6 +153,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     if unread_before == 0 {
         return Err(String::from("L3 setup failed: expected unread > 0").into());
     }
+    // (1) done, failed and timeout all settle the older guard; a no-op fetch
+    // therefore cannot leave "Loading older messages..." stuck.
+    for outcome in [
+        FetchOutcome::Done,
+        FetchOutcome::Failed,
+        FetchOutcome::Timeout,
+    ] {
+        let mut in_flight = true;
+        if fetch_clears_guard(outcome) {
+            in_flight = false;
+        }
+        if in_flight {
+            return Err(format!("fetch guard stayed in flight after {outcome:?}").into());
+        }
+    }
     load(
         &mut state,
         store.page_before(platform, &room, None, PAGE)?,
@@ -268,6 +284,115 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    // Room switch and platform crash while shifted leave this room's window
+    // and pill untouched (L5).
+    let switched = state
+        .room(platform, &room)
+        .map(|r| (r.window_state(), r.pending_new()))
+        .ok_or_else(|| String::from("history room missing before switch"))?;
+    state.reduce(ProviderEvent::RoomUpserted {
+        room: Room {
+            id: RoomId::new("other-room"),
+            platform: Platform::WhatsApp,
+            name: String::from("Other"),
+        },
+    });
+    state.reduce(ProviderEvent::MessageReceived {
+        message: UnifiedMessage::new(
+            Platform::WhatsApp,
+            RoomId::new("other-room"),
+            MessageId::new("wa-other-1"),
+            4_000,
+            false,
+            MessageContent::Text(String::from("other")),
+        ),
+    });
+    state.reduce(ProviderEvent::AuthChanged {
+        platform: Platform::WhatsApp,
+        state: chat_core::AuthState::Connected,
+        detail: None,
+    });
+    state.reduce(ProviderEvent::SidecarCrashed {
+        platform: Platform::WhatsApp,
+    });
+    if state.auth_state(Platform::WhatsApp) != chat_core::AuthState::Disconnected {
+        return Err(String::from("L5 failed: crash did not disconnect WhatsApp").into());
+    }
+    let after_switch = state
+        .room(platform, &room)
+        .map(|r| (r.window_state(), r.pending_new()));
+    if after_switch != Some(switched) {
+        return Err(format!(
+            "room switch/crash changed the shifted window: {switched:?} -> {after_switch:?}"
+        )
+        .into());
+    }
+
+    // (2) A provider fetch persisted older rows: exhaustion clears, the old
+    // cursor resets, and paging from SQLite adds them as history (no unread,
+    // no pill).
+    let mut exhausted = true;
+    for index in 0..5_i64 {
+        let older = UnifiedMessage::new(
+            platform,
+            room.clone(),
+            MessageId::new(format!("older-{index}")),
+            900 + index,
+            false,
+            MessageContent::Text(format!("older {index}")),
+        );
+        store.upsert_message(&older)?;
+    }
+    exhausted = exhausted_after_fetch(exhausted, 5);
+    if exhausted {
+        return Err(String::from("exhausted stayed set after a non-empty fetch").into());
+    }
+    let cursor = state
+        .room(platform, &room)
+        .and_then(|room_state| room_state.messages().next())
+        .map(|oldest| (oldest.timestamp(), oldest.id().clone()))
+        .ok_or_else(|| String::from("window empty before older fetch page"))?;
+    let page = store.page_before(
+        platform,
+        &room,
+        Some((cursor.0, &cursor.1)),
+        PAGE,
+    )?;
+    if page.len() != 5 {
+        return Err(format!(
+            "persisted history page has {} rows, expected 5",
+            page.len()
+        )
+        .into());
+    }
+    let unread_history = state.unread_count(platform, &room);
+    let pending_history = state
+        .room(platform, &room)
+        .map_or(0, chat_core::RoomState::pending_new);
+    load(&mut state, page, HistoryShift::Older, false);
+    for index in 0..5 {
+        if !in_window(&state, &MessageId::new(format!("older-{index}"))) {
+            return Err(String::from("persisted history row was not paged in").into());
+        }
+    }
+    if state.unread_count(platform, &room) != unread_history
+        || state
+            .room(platform, &room)
+            .map_or(0, chat_core::RoomState::pending_new)
+            != pending_history
+    {
+        return Err(String::from("paged-in history changed unread or the pill").into());
+    }
+    check_window(&state)?;
+
+    // A status event for a row outside RAM still advances it in SQLite.
+    let outside = MessageId::new("m-400");
+    store.advance_status(platform, &room, &outside, MessageStatus::Read)?;
+    let stored = store.page_at(platform, &room, (1_400, &outside), 1)?;
+    if stored.first().map(UnifiedMessage::status) != Some(MessageStatus::Read) {
+        return Err(String::from("status update outside RAM did not reach SQLite").into());
+    }
+
     // (c) Page down until the window reaches the newest SQLite row.
     let mut turns = 0_u32;
     while state.room(platform, &room).map(|r| r.window_state()) == Some(WindowState::Shifted) {
@@ -355,6 +480,65 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(String::from("jump to latest lost the newest rows").into());
     }
     check_window(&jump_state)?;
+
+    // (3) Own message while Shifted: the UI jumps to latest so it is visible.
+    let mut own_state = AppState::default();
+    load(
+        &mut own_state,
+        store.page_before(platform, &room, None, PAGE)?,
+        HistoryShift::JumpToLatest,
+        true,
+    );
+    for _ in 0..4 {
+        let cursor = own_state
+            .room(platform, &room)
+            .and_then(|room_state| room_state.messages().next())
+            .map(|oldest| (oldest.timestamp(), oldest.id().clone()))
+            .ok_or_else(|| String::from("own window is empty"))?;
+        let page = store.page_before(
+            platform,
+            &room,
+            Some((cursor.0, &cursor.1)),
+            PAGE,
+        )?;
+        load(&mut own_state, page, HistoryShift::Older, false);
+    }
+    let own = UnifiedMessage::new(
+        platform,
+        room.clone(),
+        MessageId::new("mine-1"),
+        6_000,
+        true,
+        MessageContent::Text(String::from("my send")),
+    );
+    if !store.upsert_message(&own)? {
+        return Err(String::from("own message was not a new SQLite row").into());
+    }
+    let shifted = own_state
+        .room(platform, &room)
+        .map_or(WindowState::AtLatest, |r| r.window_state());
+    if !own_message_while_shifted(shifted, true) {
+        return Err(String::from("own send while shifted did not request a jump").into());
+    }
+    let unread_own = own_state.unread_count(platform, &room);
+    let _ = next_unread(&mut own_state, own.clone(), true);
+    if in_window(&own_state, own.id()) {
+        return Err(String::from("own message entered the shifted window").into());
+    }
+    // The UI then reloads the newest page.
+    load(
+        &mut own_state,
+        store.page_before(platform, &room, None, PAGE)?,
+        HistoryShift::JumpToLatest,
+        true,
+    );
+    if own_state.room(platform, &room).map(|r| r.window_state()) != Some(WindowState::AtLatest)
+        || !in_window(&own_state, own.id())
+        || own_state.unread_count(platform, &room) != unread_own
+    {
+        return Err(String::from("own send jump did not show the message at latest").into());
+    }
+    check_window(&own_state)?;
 
     // Search jump: an old hit outside the window loads its page (and stays
     // Shifted because newer rows remain).

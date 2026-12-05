@@ -66,6 +66,25 @@ ON CONFLICT(platform, room_id, id) DO UPDATE SET
     END
 "#;
 
+const STATUS_SQL: &str = r#"
+UPDATE messages SET status = CASE status
+    WHEN 'read' THEN 'read'
+    WHEN 'failed' THEN 'failed'
+    WHEN 'sending' THEN ?4
+    WHEN 'sent' THEN CASE ?4
+        WHEN 'delivered' THEN 'delivered'
+        WHEN 'read' THEN 'read'
+        ELSE 'sent'
+    END
+    WHEN 'delivered' THEN CASE ?4
+        WHEN 'read' THEN 'read'
+        ELSE 'delivered'
+    END
+    ELSE ?4
+END
+WHERE platform = ?1 AND room_id = ?2 AND id = ?3
+"#;
+
 const LATEST_SQL: &str = r#"
 SELECT platform, room_id, id, ts, is_from_me, content_json, status
 FROM messages
@@ -221,6 +240,32 @@ impl Store {
             )
             .map_err(store_err)?;
         Ok(!existed)
+    }
+
+    /// L1: advance one stored row's status through the same monotonic CASE as
+    /// the upsert. A status event for a message outside the RAM window still
+    /// lands in SQLite.
+    ///
+    /// LAW: sql_status_advance_matches
+    pub fn advance_status(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        message_id: &MessageId,
+        next: MessageStatus,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                STATUS_SQL,
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    message_id.as_str(),
+                    next.as_str(),
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
     }
 
     /// Number of rows for one platform room. Used by the store smoke check.

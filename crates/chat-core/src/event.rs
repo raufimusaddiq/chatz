@@ -69,6 +69,14 @@ pub enum ProviderEvent {
         room_id: RoomId,
         is_typing: bool,
     },
+    /// A `fetch_history` request settled. `rows` is how many history rows the
+    /// provider emitted, so the UI can clear SQLite exhaustion. Providers whose
+    /// fetch is a no-op resolve immediately with zero.
+    HistoryFetchDone {
+        platform: Platform,
+        room_id: RoomId,
+        rows: u32,
+    },
     /// L5 fault signal. Scoped to one platform; the reducer touches only that
     /// platform's slot.
     SidecarCrashed {

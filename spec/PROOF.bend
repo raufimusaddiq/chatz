@@ -684,3 +684,61 @@ def Laws.slack_unknown_event_ignored():
 
 def Laws.slack_socket_error_reconnects():
   {==}
+
+# T-13 review: fetch settlement, exhausted clearing, own-send jump.
+def Laws.history_fetch_done_idles():
+  {==}
+
+def Laws.history_fetch_fail_idles():
+  {==}
+
+def Laws.history_fetch_timeout_idles():
+  {==}
+
+def Laws.history_exhausted_cleared_on_rows(previous):
+  {==}
+
+def Laws.history_exhausted_holds_on_empty():
+  {==}
+
+def Laws.own_message_jumps_latest():
+  {==}
+
+def Laws.own_message_latest_no_jump():
+  {==}
+
+def Laws.own_message_other_no_jump():
+  {==}
+
+def Laws.sql_status_advance_matches(curr, next):
+  match curr:
+    case Laws.Read{}:
+      {==}
+    case Laws.Failed{}:
+      {==}
+    case Laws.Sending{}:
+      {==}
+    case Laws.Sent{}:
+      match next:
+        case Laws.Delivered{}:
+          {==}
+        case Laws.Read{}:
+          {==}
+        case Laws.Sending{}:
+          {==}
+        case Laws.Sent{}:
+          {==}
+        case Laws.Failed{}:
+          {==}
+    case Laws.Delivered{}:
+      match next:
+        case Laws.Read{}:
+          {==}
+        case Laws.Sending{}:
+          {==}
+        case Laws.Sent{}:
+          {==}
+        case Laws.Delivered{}:
+          {==}
+        case Laws.Failed{}:
+          {==}

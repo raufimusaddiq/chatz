@@ -125,6 +125,46 @@ pub fn window_trim_side(drop_oldest: bool) -> bool {
     drop_oldest
 }
 
+/// How a provider fetch ended. Done, Failed and the timeout backstop all settle
+/// the guard. Mirrors `FetchOutcome` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Done,
+    Failed,
+    Timeout,
+}
+
+/// A settled fetch always returns its in-flight guard to idle. Mirrors
+/// `fetch_clears_guard`.
+///
+/// LAW: history_fetch_done_idles
+/// LAW: history_fetch_fail_idles
+/// LAW: history_fetch_timeout_idles
+pub fn fetch_clears_guard(outcome: FetchOutcome) -> bool {
+    match outcome {
+        FetchOutcome::Done | FetchOutcome::Failed | FetchOutcome::Timeout => true,
+    }
+}
+
+/// Exhausted clears only when the fetch persisted at least one row. Mirrors
+/// `exhausted_after_fetch`.
+///
+/// LAW: history_exhausted_cleared_on_rows
+/// LAW: history_exhausted_holds_on_empty
+pub fn exhausted_after_fetch(previous: bool, rows: u32) -> bool {
+    previous && rows == 0
+}
+
+/// Sending our own message while shifted asks the UI to jump to latest, so the
+/// sent message becomes visible. Mirrors `own_message_while_shifted`.
+///
+/// LAW: own_message_jumps_latest
+/// LAW: own_message_latest_no_jump
+/// LAW: own_message_other_no_jump
+pub fn own_message_while_shifted(state: WindowState, is_from_me: bool) -> bool {
+    state == WindowState::Shifted && is_from_me
+}
+
 /// L6 ordering key: `(timestamp, message id)`, same as `Key` in spec/LAWS.bend.
 pub type MessageKey = (i64, MessageId);
 
@@ -528,7 +568,8 @@ impl AppState {
                 }
                 false
             }
-            ProviderEvent::Typing { .. } => false,
+            // The UI owns fetch guards and exhaustion; the model is unchanged.
+            ProviderEvent::Typing { .. } | ProviderEvent::HistoryFetchDone { .. } => false,
         }
     }
 

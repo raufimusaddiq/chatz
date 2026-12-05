@@ -547,15 +547,31 @@ pub async fn run_with<T: SlackTransport>(
                 limit,
             })) => {
                 let limit = slack_history_limit(limit);
-                if let Ok(messages) = transport.history(&room, before.as_ref(), limit).await {
-                    for message in messages {
-                        if !emit(&events, &wake, ProviderEvent::MessageReceived { message })
-                            .await
-                        {
-                            return Ok(());
+                let rows = match transport.history(&room, before.as_ref(), limit).await {
+                    Ok(messages) => {
+                        let mut rows = 0_u32;
+                        for message in messages {
+                            if !emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                                .await
+                            {
+                                return Ok(());
+                            }
+                            rows = rows.saturating_add(1);
                         }
+                        rows
                     }
-                }
+                    Err(_) => 0,
+                };
+                let _ = emit(
+                    &events,
+                    &wake,
+                    ProviderEvent::HistoryFetchDone {
+                        platform: Platform::Slack,
+                        room_id: room,
+                        rows,
+                    },
+                )
+                .await;
             }
             Step::Command(Some(SlackCommand::MarkRead { room })) => {
                 let _ = transport.mark_read(&room).await;

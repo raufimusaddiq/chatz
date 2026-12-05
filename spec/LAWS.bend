@@ -1530,3 +1530,79 @@ law slack_unknown_event_ignored:
 
 law slack_socket_error_reconnects:
   {slack_socket_error_class(SSETransport{}) == SSAReconnect{} : SlackSocketAction}
+
+# ---------------------------------------------------------------------------
+# T-13 review: fetch always settles; exhausted clears; own sends jump
+# ---------------------------------------------------------------------------
+# A provider fetch never leaves the older-history guard stuck: Done, Failed and
+# the 15 s timeout all return it to idle. Exhausted is cleared only when the
+# fetch persisted at least one row. Sending our own message while the window is
+# shifted jumps back to the newest page so the sent message is visible.
+# Rust counterparts: chat_core::state::{FetchOutcome, fetch_clears_guard,
+# exhausted_after_fetch, own_message_while_shifted}, called from app_ui::poll
+# and app_ui::load_older.
+
+type FetchOutcome is Data:
+  FetchDone{}
+  FetchFailed{}
+  FetchTimeout{}
+
+def fetch_clears_guard(outcome: FetchOutcome) -> Bool:
+  match outcome:
+    case FetchDone{}:
+      True{}
+    case FetchFailed{}:
+      True{}
+    case FetchTimeout{}:
+      True{}
+
+law history_fetch_done_idles:
+  {fetch_clears_guard(FetchDone{}) == True{} : Bool}
+
+law history_fetch_fail_idles:
+  {fetch_clears_guard(FetchFailed{}) == True{} : Bool}
+
+law history_fetch_timeout_idles:
+  {fetch_clears_guard(FetchTimeout{}) == True{} : Bool}
+
+def exhausted_after_fetch(previous: Bool, rows: Nat) -> Bool:
+  match rows:
+    case 0n:
+      previous
+    case 1n+p:
+      False{}
+
+law history_exhausted_cleared_on_rows:
+  for previous: Bool
+  {exhausted_after_fetch(previous, 3n) == False{} : Bool}
+
+law history_exhausted_holds_on_empty:
+  {exhausted_after_fetch(True{}, 0n) == True{} : Bool}
+
+def own_message_while_shifted(w: HistoryWindow, is_from_me: Bool) -> Bool:
+  match w:
+    case AtLatest{}:
+      False{}
+    case Shifted{}:
+      is_from_me
+
+law own_message_jumps_latest:
+  {own_message_while_shifted(Shifted{}, True{}) == True{} : Bool}
+
+law own_message_latest_no_jump:
+  {own_message_while_shifted(AtLatest{}, True{}) == False{} : Bool}
+
+law own_message_other_no_jump:
+  {own_message_while_shifted(Shifted{}, False{}) == False{} : Bool}
+
+# A status update for a row outside the RAM window still advances it in
+# SQLite through the same monotonic transition. Rust counterpart:
+# Store::advance_status, called from app_ui::poll.
+
+def sql_status_advance(curr: MsgStatus, next: MsgStatus) -> MsgStatus:
+  transition_status(curr, next)
+
+law sql_status_advance_matches:
+  for curr: MsgStatus
+  for next: MsgStatus
+  {sql_status_advance(curr, next) == sql_status_guard(curr, next) : MsgStatus}

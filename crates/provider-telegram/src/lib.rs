@@ -903,6 +903,16 @@ async fn fetch_history(
     limit: u32,
 ) {
     let Some(peer) = peers.get(room).copied() else {
+        let _ = emit(
+            events,
+            wake,
+            ProviderEvent::HistoryFetchDone {
+                platform: Platform::Telegram,
+                room_id: room.clone(),
+                rows: 0,
+            },
+        )
+        .await;
         return;
     };
     let mut iterator = client.iter_messages(peer).limit(limit as usize);
@@ -925,4 +935,14 @@ async fn fetch_history(
             Ok(None) | Err(_) => break,
         }
     }
+    let _ = emit(
+        events,
+        wake,
+        ProviderEvent::HistoryFetchDone {
+            platform: Platform::Telegram,
+            room_id: room.clone(),
+            rows: emitted,
+        },
+    )
+    .await;
 }
