@@ -8,9 +8,9 @@ use std::error::Error;
 
 use chat_core::{
     AppAction, AppState, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus, Platform,
-    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET, UnifiedMessage,
-    burst_individual, burst_summary, is_live_message, search_next_offset, search_page_size,
-    should_notify, unread_total,
+    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET, TOAST_PREVIEW_CHARS,
+    UnifiedMessage, burst_individual, burst_summary, is_live_message, notify_decision,
+    search_next_offset, search_page_size, should_notify, toast_preview, unread_total,
 };
 
 fn message(
@@ -144,6 +144,51 @@ fn main() -> Result<(), Box<dyn Error>> {
             "burst cap wrong: {individual} individual toasts for {eligible} messages"
         )
         .into());
+    }
+    // Idempotency: a first live delivery toasts once; the same id redelivered
+    // is not new, so notify_decision refuses it.
+    let mut once = AppState::default();
+    let live_once = message(
+        platform,
+        &room,
+        &MessageId::new("notify-once"),
+        watermark + 1,
+        "notify once",
+    );
+    let first_delivery = once.reduce(ProviderEvent::MessageReceived {
+        message: live_once.clone(),
+    });
+    let second_delivery = once.reduce(ProviderEvent::MessageReceived {
+        message: live_once,
+    });
+    if !first_delivery || second_delivery {
+        return Err(format!(
+            "idempotency failed: first={first_delivery} second={second_delivery}"
+        )
+        .into());
+    }
+    if !notify_decision(false, false, false, true, first_delivery)
+        || notify_decision(false, false, false, true, second_delivery)
+    {
+        return Err(String::from("notify_decision did not gate on first delivery").into());
+    }
+    // Preview: capped at TOAST_PREVIEW_CHARS, char-safe with an ellipsis.
+    let long = "é".repeat(TOAST_PREVIEW_CHARS + 40);
+    let preview = toast_preview(&long);
+    if preview.chars().count() != TOAST_PREVIEW_CHARS
+        || !preview.ends_with('…')
+        || preview.len() <= preview.chars().count()
+    {
+        return Err(format!(
+            "preview cap wrong: {} chars, {} bytes",
+            preview.chars().count(),
+            preview.len()
+        )
+        .into());
+    }
+    let markup = toast_preview("a <b> & c > d");
+    if markup.contains('<') || markup.contains('>') || markup.contains('&') {
+        return Err(String::from("preview kept notification markup").into());
     }
     // Tray totals sum every room's counter.
     if unread_total([2, 3, 0]) != 5 || unread_total(std::iter::empty()) != 0 {

@@ -962,6 +962,33 @@ law notify_backfill_never:
 law notify_live_other_room_when_unmuted:
   {should_notify(False{}, False{}, False{}, True{}) == True{} : Bool}
 
+# Idempotency: a redelivered/upserted (platform, room, id) is not a first
+# delivery, so it must never toast again, even when every other gate passes.
+# `is_new` is the reducer's first-delivery signal for that message id.
+# Rust counterpart: chat_core::notify::notify_decision, called from app_ui::poll.
+
+def notify_if_new(is_new: Bool, decided: Bool) -> Bool:
+  match is_new:
+    case True{}:
+      decided
+    case False{}:
+      False{}
+
+def notify_decision(
+  from_me: Bool, active: Bool, muted: Bool, live: Bool, is_new: Bool
+) -> Bool:
+  notify_if_new(is_new, should_notify(from_me, active, muted, live))
+
+law notify_once_per_message:
+  for from_me: Bool
+  for active: Bool
+  for muted: Bool
+  for live: Bool
+  {notify_decision(from_me, active, muted, live, False{}) == False{} : Bool}
+
+law notify_new_live_toasts:
+  {notify_decision(False{}, False{}, False{}, True{}, True{}) == True{} : Bool}
+
 # A message is live when its timestamp is at/after the platform's watermark
 # (connected-at or app start) and the caller did not mark it as history.
 def live_ts(history: Bool, r: Cmp) -> Bool:

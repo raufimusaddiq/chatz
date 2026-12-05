@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
     MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
-    burst_individual, burst_summary, is_live_message, should_notify,
+    burst_individual, burst_summary, is_live_message, notify_decision, toast_preview,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
@@ -255,9 +255,8 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             eprintln!("chatmux: {text}");
             s.store_error = Some(text);
         }
-        // Gate native toasts: never our own message, never the open room, never
-        // while muted, and never backfill. The watermark makes login/sync/start
-        // replay old messages silent.
+        // Gather what a toast would need before the reducer consumes the event.
+        let mut incoming: Option<(bool, bool, UnifiedMessage)> = None;
         if let ProviderEvent::MessageReceived { message } = &event {
             let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
                 *platform == message.platform()
@@ -268,9 +267,7 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             let is_history = false;
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
             let live = is_live_message(message.timestamp(), watermark, is_history);
-            if should_notify(message.is_from_me(), active, s.muted, live) {
-                eligible.push(message.clone());
-            }
+            incoming = Some((active, live, message.clone()));
         }
         // A connect (re)sets the live watermark: pre-connect sync is backfill.
         if let ProviderEvent::AuthChanged {
@@ -304,7 +301,14 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                 None
             };
         }
-        s.app.reduce(event);
+        // `reduce` reports whether this message was a first delivery. A
+        // redelivery/upsert therefore cannot toast again (notify_once_per_message).
+        let is_new = s.app.reduce(event);
+        if let Some((active, live, message)) = incoming
+            && notify_decision(message.is_from_me(), active, s.muted, live, is_new)
+        {
+            eligible.push(message);
+        }
         changed = true;
     }
     show_notifications(&s.app, &eligible);
@@ -358,7 +362,7 @@ fn publish_badge(window: Option<&WindowHandle>, total: u32) {
 /// Shows one native toast for a message the gate already allowed. Failures are
 /// visible on the console but never log message bodies.
 fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
-    let summary = app
+    let sender = app
         .rooms()
         .find(|room| {
             room.platform == message.platform() && room.id.as_str() == message.room_id().as_str()
@@ -373,9 +377,12 @@ fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
         MessageContent::File { name } => format!("[file {name}]"),
         MessageContent::Unsupported => String::from("New message"),
     };
+    // Only the sender and a stripped, capped preview ever reach the toast.
+    let sender = toast_preview(&sender);
+    let body = toast_preview(&body);
     if let Err(error) = notify_rust::Notification::new()
         .appname("ChatMux")
-        .summary(&summary)
+        .summary(&sender)
         .body(&body)
         .show()
     {

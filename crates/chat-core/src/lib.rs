@@ -19,8 +19,8 @@ pub use model::{
     transition_status,
 };
 pub use notify::{
-    INDIVIDUAL_TOASTS, TOAST_BUDGET, burst_individual, burst_summary, is_live_message,
-    should_notify,
+    INDIVIDUAL_TOASTS, TOAST_BUDGET, TOAST_PREVIEW_CHARS, burst_individual, burst_summary,
+    is_live_message, notify_decision, should_notify, toast_preview,
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
 pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, unread_total};

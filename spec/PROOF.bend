@@ -398,6 +398,12 @@ def Laws.notify_backfill_never(active, muted):
 def Laws.notify_live_other_room_when_unmuted():
   {==}
 
+def Laws.notify_once_per_message(from_me, active, muted, live):
+  {==}
+
+def Laws.notify_new_live_toasts():
+  {==}
+
 def Laws.live_history_never(ts, watermark):
   {==}
 

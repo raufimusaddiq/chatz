@@ -122,9 +122,12 @@ impl RoomState {
     /// seen incoming message bumps unread, and only if it is newer than the
     /// eviction watermark.
     ///
+    /// Returns whether this was a first delivery (the same signal unread uses),
+    /// so a replay cannot notify twice.
+    ///
     /// LAW: upsert_idempotent_present
     /// LAW: upsert_idempotent_absent
-    pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage) {
+    pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage) -> bool {
         let id = message.id().clone();
         let key = (message.timestamp(), id.clone());
         let is_from_me = message.is_from_me();
@@ -151,11 +154,13 @@ impl RoomState {
         insert_message(&mut self.messages, key.clone(), stored);
         self.index.insert(id, key.0);
 
-        if !existed && self.is_newer_than_watermark(&key) {
+        let is_new = !existed && self.is_newer_than_watermark(&key);
+        if is_new {
             self.unread_count = next_unread(self.unread_count, is_from_me);
         }
 
         self.prune_window();
+        is_new
     }
 
     /// L1: late/duplicate status events go through `advance_status`, so they can
@@ -224,22 +229,28 @@ pub struct AppState {
 impl AppState {
     /// The single mutation entry point. Pure: no I/O, no time reads, no
     /// randomness, so the same input stream always yields the same state.
-    pub fn reduce(&mut self, action: impl Into<AppAction>) {
+    ///
+    /// Returns `true` only when a message was a first delivery; a redelivery or
+    /// status/typing/auth action returns `false`. Callers that ignore it are
+    /// unaffected.
+    pub fn reduce(&mut self, action: impl Into<AppAction>) -> bool {
         match action.into() {
             // L3/L5: opening a room clears only that platform's unread badge.
             AppAction::RoomOpened { platform, room_id } => {
                 self.mark_read(platform, &room_id);
+                false
             }
             // The only auth mutation path. Mirrors `next_auth` in spec/LAWS.bend.
             AppAction::AuthInput { platform, input } => {
                 let slot = self.slot_mut(platform);
                 slot.auth = next_auth(slot.auth, &input);
+                false
             }
             AppAction::Provider(event) => self.reduce_event(event),
         }
     }
 
-    fn reduce_event(&mut self, event: ProviderEvent) {
+    fn reduce_event(&mut self, event: ProviderEvent) -> bool {
         match event {
             ProviderEvent::AuthChanged {
                 platform,
@@ -247,22 +258,25 @@ impl AppState {
                 detail: _,
             } => {
                 self.slot_mut(platform).auth = state;
+                false
             }
             // L5: only the crashed platform's slot is touched.
             ProviderEvent::SidecarCrashed { platform } => {
                 self.crash_platform(platform);
+                false
             }
             ProviderEvent::RoomUpserted { room } => {
                 let key = (room.platform, room.id.clone());
                 self.rooms.insert(key.clone(), room);
                 self.room_states.entry(key).or_default();
+                false
             }
             ProviderEvent::MessageReceived { message } => {
                 let key = (message.platform(), message.room_id().clone());
                 self.room_states
                     .entry(key)
                     .or_default()
-                    .apply_incoming(message);
+                    .apply_incoming(message)
             }
             ProviderEvent::MessageStatusUpdated {
                 platform,
@@ -273,8 +287,9 @@ impl AppState {
                 if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
                     room.advance_status(&message_id, status);
                 }
+                false
             }
-            ProviderEvent::Typing { .. } => {}
+            ProviderEvent::Typing { .. } => false,
         }
     }
 
