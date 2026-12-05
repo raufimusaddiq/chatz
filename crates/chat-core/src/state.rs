@@ -6,9 +6,10 @@
 //! `apply_incoming` and `reset_unread`. L5: rooms and auth slots are keyed by
 //! platform, so same-named rooms on two networks never merge.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::auth::next_auth;
+use crate::auth::{can_send, next_auth};
 use crate::event::{AppAction, AuthState, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
@@ -16,6 +17,65 @@ use crate::provider::ConnectedToken;
 /// Recent messages kept in RAM per room. Older messages stay in SQLite and are
 /// paged back in on demand (BLUEPRINT 7D).
 pub const RAM_ROOM_WINDOW: usize = 200;
+
+/// L6 ordering key: `(timestamp, message id)`, same as `Key` in spec/LAWS.bend.
+pub type MessageKey = (i64, MessageId);
+
+/// LAW: nat_cmp_refl
+fn cmp_nat(a: i64, b: i64) -> Ordering {
+    a.cmp(&b)
+}
+
+/// L6: timestamp first, then id. Mirrors `key_cmp` in spec/LAWS.bend.
+///
+/// LAW: key_cmp_refl
+/// LAW: order_timestamp_first
+/// LAW: order_id_tiebreak
+pub(crate) fn key_cmp(a: &MessageKey, b: &MessageKey) -> Ordering {
+    cmp_nat(a.0, b.0).then_with(|| a.1.cmp(&b.1))
+}
+
+/// L6: the `BTreeMap` insert is `ordered_insert`'s equal-replaces, order-free
+/// contract. Mirrors `ordered_insert` in spec/LAWS.bend.
+///
+/// LAW: order_singleton
+/// LAW: order_arrival_independent
+/// LAW: order_arrival_tiebreak
+fn insert_message(
+    messages: &mut BTreeMap<MessageKey, UnifiedMessage>,
+    key: MessageKey,
+    message: UnifiedMessage,
+) {
+    messages.insert(key, message);
+}
+
+/// L2: presence by id, the Rust `contains_msg`. Mirrors `contains_msg`.
+///
+/// LAW: contains_same
+fn contains_key(index: &BTreeMap<MessageId, i64>, id: &MessageId) -> bool {
+    index.contains_key(id)
+}
+
+/// L3: an incoming message bumps unread, our own never does. Mirrors
+/// `next_unread` in spec/LAWS.bend.
+///
+/// LAW: unread_self_preserved
+/// LAW: unread_incoming_increments
+fn next_unread(current: u32, is_from_me: bool) -> u32 {
+    if is_from_me {
+        current
+    } else {
+        current.saturating_add(1)
+    }
+}
+
+/// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
+///
+/// LAW: unread_reset_is_zero
+/// LAW: unread_reset_from_any
+fn reset_unread() -> u32 {
+    0
+}
 
 /// One platform's auth state. Isolated per platform so a crash on one network
 /// cannot change another's (L5).
@@ -30,7 +90,7 @@ impl PlatformSlot {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.auth == AuthState::Connected
+        can_send(self.auth)
     }
 }
 
@@ -61,6 +121,9 @@ impl RoomState {
     /// its timestamp changed) and never creates a duplicate. L3: only a newly
     /// seen incoming message bumps unread, and only if it is newer than the
     /// eviction watermark.
+    ///
+    /// LAW: upsert_idempotent_present
+    /// LAW: upsert_idempotent_absent
     pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage) {
         let id = message.id().clone();
         let key = (message.timestamp(), id.clone());
@@ -69,11 +132,11 @@ impl RoomState {
         // On an existing id, refresh only payload fields and offer the incoming
         // status to the monotonic transition (never assign it). A replay must
         // not regress Read/Delivered/Sent (L1); it may only move forward.
+        let existed = contains_key(&self.index, &id);
         let previous = self
             .index
             .remove(&id)
             .and_then(|previous_ts| self.messages.remove(&(previous_ts, id.clone())));
-        let existed = previous.is_some();
         let stored = match previous {
             Some(mut old) => {
                 old.refresh_content(message.content().clone(), key.0);
@@ -85,11 +148,11 @@ impl RoomState {
             None => message,
         };
 
-        self.messages.insert(key.clone(), stored);
+        insert_message(&mut self.messages, key.clone(), stored);
         self.index.insert(id, key.0);
 
-        if !existed && !is_from_me && self.is_newer_than_watermark(&key) {
-            self.unread_count = self.unread_count.saturating_add(1);
+        if !existed && self.is_newer_than_watermark(&key) {
+            self.unread_count = next_unread(self.unread_count, is_from_me);
         }
 
         self.prune_window();
@@ -107,13 +170,13 @@ impl RoomState {
 
     /// L3: reset is a floor at zero; `u32` cannot go negative.
     pub(crate) fn reset_unread(&mut self) {
-        self.unread_count = 0;
+        self.unread_count = reset_unread();
     }
 
     fn is_newer_than_watermark(&self, key: &(i64, MessageId)) -> bool {
         self.watermark
             .as_ref()
-            .is_none_or(|watermark| key > watermark)
+            .is_none_or(|watermark| key_cmp(key, watermark) == Ordering::Greater)
     }
 
     /// Enforce the bounded RAM window without indexing. Evictions raise the
@@ -130,7 +193,7 @@ impl RoomState {
             if self
                 .watermark
                 .as_ref()
-                .is_none_or(|previous| &oldest > previous)
+                .is_none_or(|previous| key_cmp(&oldest, previous) == Ordering::Greater)
             {
                 self.watermark = Some(oldest);
             }
@@ -176,7 +239,7 @@ impl AppState {
             }
             // L5: only the crashed platform's slot is touched.
             ProviderEvent::SidecarCrashed { platform } => {
-                self.slot_mut(platform).auth = AuthState::Disconnected;
+                self.crash_platform(platform);
             }
             ProviderEvent::RoomUpserted { room } => {
                 let key = (room.platform, room.id.clone());
@@ -219,12 +282,25 @@ impl AppState {
             .map_or(0, RoomState::unread_count)
     }
 
-    /// L3: user opened the room; unread drops to zero, never below. Not part of
-    /// the public surface: callers must go through `reduce(AppAction::RoomOpened)`.
+    /// L3/L5: user opened the room; unread drops to zero, never below, and the
+    /// slot is keyed by platform, so the same `RoomId` on another network is
+    /// untouched. Not part of the public surface: callers must go through
+    /// `reduce(AppAction::RoomOpened)`.
+    ///
+    /// LAW: open_room_clears_unread
+    /// LAW: open_room_other_platform_untouched
     pub(crate) fn mark_read(&mut self, platform: Platform, id: &RoomId) {
         if let Some(room) = self.room_states.get_mut(&(platform, id.clone())) {
             room.reset_unread();
         }
+    }
+
+    /// L5: a crash disconnects only that platform's slot.
+    ///
+    /// LAW: isolation_crashed_disconnects
+    /// LAW: isolation_other_untouched
+    fn crash_platform(&mut self, platform: Platform) {
+        self.slot_mut(platform).auth = AuthState::Disconnected;
     }
 
     pub fn auth_state(&self, platform: Platform) -> AuthState {

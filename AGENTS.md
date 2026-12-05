@@ -28,6 +28,21 @@ A ticket is not done until its report includes one of these:
 
 A rule counts as a state rule if it decides what state is allowed next or what a failure does: status, auth, unread, ordering, isolation, retries, file or session safety, config precedence, and so on. If one was added without a law, reviewers must send the ticket back.
 
+## Law tags
+
+Every `law <name>` in `spec/LAWS.bend` is tagged on the one Rust function that mirrors it, as a doc-comment line directly above that function:
+
+```rust
+/// LAW: status_delivered_to_read
+pub fn transition_status(..) -> .. { .. }
+```
+
+- One tag per law, exactly the law's name. A tag for a law that does not exist fails the gate, and so does a law with no tag.
+- The tagged function must be called from production src (`crates/*/src`, not `examples/`), outside its own body. Calls in comments and strings do not count. A free fn is called by name or path, a method after `.` or `::`; a same-named method cannot satisfy a free-fn law.
+- A law with no such mirror fn gets the missing pure fn written first, and the real code routed through it.
+- `cargo xtask check` parses `spec/LAWS.bend`, `spec/PROOF.bend` and every `crates/**/*.rs`, and fails closed naming the file, line and law.
+- Known limit: the gate scans source text. A call that only exists in dead code or behind `#[cfg]` the compiler removes is not evaluated; that is left to the compiler and review.
+
 ## Git
 
 - `main` is protected. Every change lands through a PR, squash-merged.

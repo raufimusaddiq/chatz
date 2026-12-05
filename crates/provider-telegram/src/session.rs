@@ -122,8 +122,10 @@ pub(crate) enum SessionFileEvent {
 }
 
 /// One-to-one Rust mirror of `next_session_file` in `spec/LAWS.bend`.
-/// Laws: `session_load_fails_keeps_file`, `session_plain_migrates`,
-/// `session_save_encrypts`.
+///
+/// LAW: session_load_fails_keeps_file
+/// LAW: session_plain_migrates
+/// LAW: session_save_encrypts
 pub(crate) fn next_session_file(
     state: SessionFileState,
     event: SessionFileEvent,

@@ -118,7 +118,10 @@ impl Store {
     }
 
     /// L2/L1 upsert. Re-applying the same message is a no-op for its identity;
-    /// the SQL CASE makes a stale status write a no-op too.
+    /// the SQL CASE (the `sql_status_guard` mirror) makes a stale status write a
+    /// no-op too.
+    ///
+    /// LAW: sql_status_guard_matches
     pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<(), CoreError> {
         let content_json = serde_json::to_string(message.content())
             .map_err(|error| CoreError::Json(error.to_string()))?;

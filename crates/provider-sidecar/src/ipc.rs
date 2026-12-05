@@ -13,6 +13,10 @@ pub const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 
 /// Mirrors `ipc_line_fits` in `spec/LAWS.bend`: a line is accepted only when
 /// its byte length is at most [`MAX_IPC_LINE_BYTES`].
+///
+/// LAW: ipc_line_at_limit_fits
+/// LAW: ipc_line_under_limit_fits
+/// LAW: ipc_line_over_limit_dropped
 pub fn line_fits(len: usize) -> bool {
     len <= MAX_IPC_LINE_BYTES
 }
