@@ -42,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-render0-dev \
@@ -89,16 +89,30 @@ jobs:
           go-version-file: sidecar-go/go.mod
           cache-dependency-path: sidecar-go/go.sum
 
-      # windows-latest ships MSYS2 with its UCRT64 toolchain at C:\msys64.
-      # Use that binutils instead of a network pacman install (mirrors flake);
-      # fail loudly if the image ever stops shipping it. `xtask` also prepends
-      # this directory for every child on Windows.
+      # Rune's Windows GNU build needs MSYS2 UCRT64 binutils. windows-latest
+      # ships MSYS2 at C:\msys64 (base only), so install the package from the
+      # official mirror instead of the image's mirrorlist, whose third-party
+      # hosts flake. A missing pacman or binutils fails the job, never skipped.
       - name: MSYS2 UCRT64 binutils
         shell: pwsh
         run: |
-          $bin = "C:\msys64\ucrt64\bin"
+          $msys = "C:\msys64"
+          $bin = "$msys\ucrt64\bin"
+          if (-not (Test-Path "$msys\usr\bin\pacman.exe")) {
+            throw "MSYS2 pacman not found at $msys (expected on windows-latest)"
+          }
           if (-not (Test-Path "$bin\as.exe")) {
-            throw "MSYS2 UCRT64 binutils not found at $bin (expected on windows-latest)"
+            & "$msys\usr\bin\bash.exe" -lc @'
+              set -e
+              for repo in mingw32 mingw64 ucrt64 clang64 clangarm64; do
+                printf 'Server = https://mirror.msys2.org/mingw/%s/\n' "$repo" > "/etc/pacman.d/mirrorlist.$repo"
+              done
+              printf 'Server = https://mirror.msys2.org/msys/$arch/\n' > /etc/pacman.d/mirrorlist.msys
+              pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
+            '@
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            throw "MSYS2 UCRT64 binutils not found at $bin after install"
           }
           $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
