@@ -34,11 +34,22 @@ Nothing is written into tracked files: no `build.rs`, no `.cargo/config.toml`
 `[env]`. The values come from the release build environment (or CI secrets).
 
 Both the config and the MTProto session (`%APPDATA%\ChatMux\telegram.session`)
-are gitignored. **The session file is plaintext and equals full account access**
-(it holds the MTProto authorization key). Anyone who can read it can act as the
-account, so protect it like a password. Delete it to force a fresh login.
-Encryption at rest (DPAPI/keychain) is follow-up ticket **T-8**; the file is
-written atomically (temp + fsync + rename) so a crash cannot corrupt it.
+are gitignored. **The session equals full account access**: it holds the MTProto
+authorization key, so anyone who can decrypt it can act as the account. It is
+now encrypted at rest with the OS secret store and written atomically
+(temp + fsync + rename). Delete it to force a fresh login.
+
+- **Windows:** DPAPI user scope (`CryptProtectData`) via the maintained,
+  safe `windows-dpapi` crate. No raw FFI lives in this crate; it is
+  `#![forbid(unsafe_code)]` and the wrapper hides the Win32 unsafe calls.
+- **Linux/macOS:** a random 256-bit key is stored in the OS keychain with the
+  `keyring` crate (Secret Service on Linux, Keychain on macOS) and the file is
+  encrypted with XChaCha20-Poly1305 (`chacha20poly1305`).
+
+An existing plaintext session is migrated once on first start: it is read,
+validated as a JSON object, re-encrypted, and replaced in place. A decryption
+failure, an unrecognised file, or an encryption mistake is a hard error and
+never wipes the session. Key material is never printed by `Debug` or logs.
 
 ## Login flow
 
@@ -82,12 +93,14 @@ one-to-one with the Bend law in `spec/LAWS.bend`:
 ## Session storage
 
 `FileSession` implements `grammers_session::Session` over a JSON snapshot of
-`SessionData` (home DC, DC options, cached peers, update state). It is written
-after every mutation via a sibling temp file + `sync_all` + atomic rename, and
-read on start (only a missing file starts empty; any other read error aborts
-rather than overwriting the real login). This avoids linking a second bundled
-SQLite (`libsql`) next to chat-core's rusqlite; the two define the same C
-symbols and fail at link time on Windows.
+`SessionData` (home DC, DC options, cached peers, update state). The snapshot is
+encrypted at rest (see above) in a `CHMXTGS1` container that also records the OS
+backend; a file from another OS key store fails with a clear message instead of
+being misread. It is written after every mutation via a sibling temp file +
+`sync_all` + atomic rename, and read on start (only a missing file starts
+empty; any other read error aborts rather than overwriting the real login).
+This avoids linking a second bundled SQLite (`libsql`) next to chat-core's
+rusqlite; the two define the same C symbols and fail at link time on Windows.
 
 ## Checks
 
@@ -101,6 +114,7 @@ or just the auth/runtime check:
 
 ```powershell
 cargo run -p provider-telegram --example auth_flow_smoke
+cargo run -p provider-telegram --example session_encryption_smoke
 ```
 
 A real phone/OTP login cannot be completed headlessly (it needs a code from
