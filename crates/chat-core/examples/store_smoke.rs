@@ -39,7 +39,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     store.upsert_message(&first)?;
     let count = store.message_count(platform, &room)?;
     if count != 1 {
-        return Err(format!("L2 failed: expected 1 row after duplicate upsert, got {count}").into());
+        return Err(
+            format!("L2 failed: expected 1 row after duplicate upsert, got {count}").into(),
+        );
     }
 
     // Drive the stored status to Read through the legal transition.

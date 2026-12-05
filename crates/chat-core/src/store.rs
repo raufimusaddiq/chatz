@@ -8,9 +8,7 @@
 
 use rusqlite::{Connection, params};
 
-use crate::model::{
-    MessageContent, MessageId, MessageStatus, Platform, RoomId, UnifiedMessage,
-};
+use crate::model::{MessageContent, MessageId, MessageStatus, Platform, RoomId, UnifiedMessage};
 use crate::provider::CoreError;
 
 const SCHEMA: &str = r#"
@@ -241,10 +239,7 @@ fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
 }
 
 fn decode_rows(stored: Vec<StoredRow>) -> Result<Vec<UnifiedMessage>, CoreError> {
-    stored
-        .into_iter()
-        .map(StoredRow::into_message)
-        .collect()
+    stored.into_iter().map(StoredRow::into_message).collect()
 }
 
 impl StoredRow {
