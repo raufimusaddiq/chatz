@@ -67,6 +67,6 @@ Both write PNGs under `target/` and print rune's frame statistics.
 ## Build notes
 
 - MSVC toolchain: nothing extra. MinGW/GNU: put `C:\msys64\ucrt64\bin`
-  (dlltool) on PATH, and prepend it inside `spec/check.ps1` if needed.
+  (dlltool) on PATH; `cargo xtask check` prepends it on Windows when it exists.
 - Root `Cargo.toml` patches every crate in rune's `[patch.crates-io]` table
   at the same rev; Cargo does not inherit patches from a dependency.

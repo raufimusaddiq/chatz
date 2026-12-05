@@ -5,6 +5,7 @@ members = [
     "crates/provider-telegram",
     "crates/provider-sidecar",
     "crates/app-ui",
+    "crates/xtask",
 ]
 
 [workspace.package]
