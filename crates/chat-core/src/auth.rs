@@ -48,7 +48,9 @@ pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
         },
         AuthState::Disconnected
         | AuthState::WaitingForQr
+        | AuthState::WaitingForUsername
         | AuthState::WaitingForCookies
+        | AuthState::Submitting
         | AuthState::Connected => current,
     }
 }

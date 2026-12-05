@@ -311,7 +311,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         platform: Platform::WhatsApp,
         state: chat_core::AuthState::Connected,
         detail: None,
-    });
+        flow_id: None,
+});
     state.reduce(ProviderEvent::SidecarCrashed {
         platform: Platform::WhatsApp,
     });

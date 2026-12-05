@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,11 +32,13 @@ import (
 	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite"
 
+	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	igcookies "go.mau.fi/mautrix-meta/pkg/messagix/cookies"
 	igsocket "go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	igtypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
+	"maunium.net/go/mautrix/bridgev2"
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -51,6 +54,7 @@ const maxLineBytes = 1 * 1024 * 1024
 const (
 	platformWhatsApp  = "whats_app"
 	platformInstagram = "instagram"
+	platformMessenger = "messenger"
 )
 
 // AuthState::Connected is gated on one of these detail markers, so a bare
@@ -69,6 +73,10 @@ type sidecarCommand struct {
 	Platform  string  `json:"platform,omitempty"`
 	DataDir   string  `json:"data_dir,omitempty"`
 	Cookies   string  `json:"cookies,omitempty"`
+	FlowID    string  `json:"flow_id,omitempty"`
+	Username  string  `json:"username,omitempty"`
+	Password  string  `json:"password,omitempty"`
+	Code      string  `json:"code,omitempty"`
 	ReqID     string  `json:"req_id,omitempty"`
 	RoomID    string  `json:"room_id,omitempty"`
 	Text      string  `json:"text,omitempty"`
@@ -90,6 +98,8 @@ type providerEvent struct {
 	Status    string   `json:"status,omitempty"`
 	IsTyping  *bool    `json:"is_typing,omitempty"`
 	Rows      uint32   `json:"rows,omitempty"`
+	Cookies   string   `json:"cookies,omitempty"`
+	FlowID    string   `json:"flow_id,omitempty"`
 }
 
 type room struct {
@@ -174,11 +184,16 @@ func emitAuth(state string, detail *string) {
 }
 
 func emitAuthFor(platform, state string, detail *string) {
+	emitAuthForFlow(platform, state, detail, "")
+}
+
+func emitAuthForFlow(platform, state string, detail *string, flowID string) {
 	emit(providerEvent{
 		Type:     "auth_changed",
 		Platform: platform,
 		State:    state,
 		Detail:   detail,
+		FlowID:   flowID,
 	})
 }
 
@@ -193,13 +208,32 @@ type sidecarServer struct {
 	cancel    context.CancelFunc
 	started   bool
 
-	// Instagram backend: a separate client and process from WhatsApp (L5).
+	// Meta backend (Instagram or Messenger): a separate client and process
+	// from WhatsApp (L5).
 	ig         *messagix.Client
 	igCancel   context.CancelFunc
 	igStarted  bool
 	igUserID   int64
 	igSequence atomic.Uint64
 	platform   string
+	// The in-progress password/2FA flow for this Meta process.
+	meta *metaFlow
+}
+
+// metaFlow holds only the provider's own pending state. The username and
+// password are used on the first request and never retained; codes are used
+// once. Only the resulting cookies are emitted for encrypted persistence.
+type metaFlow struct {
+	mu           sync.Mutex
+	id           string
+	platform     string
+	ctx          context.Context
+	ig           *instameow.Client
+	messenger    *messagix.Client
+	challenge    string
+	authPlatform bool
+	cancel       context.CancelFunc
+	stopped      bool
 }
 
 func (s *sidecarServer) start(cmd sidecarCommand) {
@@ -207,7 +241,9 @@ func (s *sidecarServer) start(cmd sidecarCommand) {
 	case "", platformWhatsApp:
 		s.startWhatsApp(cmd)
 	case platformInstagram:
-		s.startInstagram(cmd)
+		s.startMeta(platformInstagram, cmd)
+	case platformMessenger:
+		s.startMeta(platformMessenger, cmd)
 	default:
 		logger.Warnf("ignoring start for unsupported platform %q", cmd.Platform)
 	}
@@ -314,11 +350,20 @@ func parseCookieHeader(raw string) map[igcookies.MetaCookieName]string {
 	return values
 }
 
-func (s *sidecarServer) startInstagram(cmd sidecarCommand) {
+func metaPlatformTypes(platform string) igtypes.Platform {
+	if platform == platformMessenger {
+		return igtypes.Messenger
+	}
+	return igtypes.Instagram
+}
+
+func (s *sidecarServer) startMeta(platform string, cmd sidecarCommand) {
 	s.mu.Lock()
+	stopFlow(s.meta)
+	s.meta = nil
 	if s.igStarted {
 		// A live client owns the slot. A process that only emitted
-		// WaitingForCookies/Error has no client yet, so a later Start with
+		// WaitingForUsername/Error has no client yet, so a later Start with
 		// pasted cookies may take over instead of being ignored.
 		if s.ig != nil {
 			s.mu.Unlock()
@@ -328,64 +373,69 @@ func (s *sidecarServer) startInstagram(cmd sidecarCommand) {
 	}
 	dataDir := cmd.DataDir
 	if dataDir == "" {
-		dataDir = filepath.Join(os.TempDir(), "chatmux-ig")
+		dataDir = filepath.Join(os.TempDir(), "chatmux-"+platform)
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		s.mu.Unlock()
-		logger.Errorf("create Instagram data dir: %v", err)
-		emitAuthFor(platformInstagram, "error", stringPtr("cannot create Instagram data dir"))
+		logger.Errorf("create %s data dir: %v", platform, err)
+		emitAuthFor(platform, "error", stringPtr("cannot create the data dir"))
 		return
 	}
-	jar := &igcookies.Cookies{Platform: igtypes.Instagram}
+	jar := &igcookies.Cookies{Platform: metaPlatformTypes(platform)}
 	jar.UpdateValues(parseCookieHeader(cmd.Cookies))
-	s.platform = platformInstagram
+	s.platform = platform
+	s.igStarted = true
+	s.mu.Unlock()
 	if len(jar.GetMissingCookieNames()) > 0 {
-		s.igStarted = true
-		s.mu.Unlock()
-		emitAuthFor(
-			platformInstagram,
-			"waiting_for_cookies",
-			stringPtr("paste the sessionid, csrftoken and ds_user_id cookies"),
-		)
+		emitAuthFor(platform, "waiting_for_username", stringPtr("enter your username and password"))
 		return
 	}
-	// Test-only switch used by instagram_smoke: prove the cookie-present path
-	// without dialing Meta. The app never sets this.
+	s.startMetaClient(platform, jar, "cookie_login", "")
+}
+
+// startMetaClient starts the real messagix socket after a cookie or password
+// login. Test mode never dials Meta; with the fake-login env it still proves
+// the Connected transition.
+func (s *sidecarServer) startMetaClient(platform string, jar *igcookies.Cookies, detail, flowID string) {
 	if os.Getenv("CHATMUX_TEST_NO_NETWORK") == "1" {
-		s.igStarted = true
-		s.mu.Unlock()
-		emitAuthFor(platformInstagram, "error", stringPtr("Instagram network is disabled in tests"))
+		if os.Getenv("CHATMUX_TEST_FAKE_LOGIN") == "1" {
+			emitAuthForFlow(platform, "connected", stringPtr(detail), flowID)
+			return
+		}
+		emitAuthForFlow(platform, "error", stringPtr("Meta network is disabled in tests"), flowID)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	client := messagix.NewClient(jar, igLogger, &messagix.Config{})
 	client.SetEventHandler(func(_ context.Context, evt any) {
-		s.handleInstagramEvent(evt)
+		s.handleInstagramEvent(platform, evt)
 	})
+	s.mu.Lock()
 	s.ig = client
 	s.igCancel = cancel
 	s.igUserID = jar.GetUserID()
+	s.platform = platform
 	s.igStarted = true
 	s.mu.Unlock()
 
 	go func() {
 		if err := client.Connect(ctx); err != nil {
-			logger.Errorf("Instagram connect: %v", err)
-			emitAuthFor(platformInstagram, "error", stringPtr("Instagram connect failed"))
+			logger.Errorf("%s connect: %v", platform, err)
+			emitAuthForFlow(platform, "error", stringPtr("connect failed"), flowID)
 			return
 		}
 		// L4: only a confirmed session may issue the ConnectedToken; a socket
 		// that came up without valid cookies stays Error.
 		if !client.IsAuthenticated() {
-			emitAuthFor(platformInstagram, "error", stringPtr("Instagram cookies were rejected"))
+			emitAuthForFlow(platform, "error", stringPtr("the session cookies were rejected"), flowID)
 			return
 		}
-		emitAuthFor(platformInstagram, "connected", stringPtr("cookie_login"))
+		emitAuthForFlow(platform, "connected", stringPtr(detail), flowID)
 		<-ctx.Done()
 	}()
 }
 
-func (s *sidecarServer) handleInstagramEvent(raw any) {
+func (s *sidecarServer) handleInstagramEvent(platform string, raw any) {
 	tbl, ok := raw.(*table.LSTable)
 	if !ok || tbl == nil {
 		return
@@ -402,7 +452,7 @@ func (s *sidecarServer) handleInstagramEvent(raw any) {
 			Type: "room_upserted",
 			Room: &room{
 				ID:       strconv.FormatInt(thread.ThreadKey, 10),
-				Platform: platformInstagram,
+				Platform: platform,
 				Name:     name,
 			},
 		})
@@ -411,17 +461,18 @@ func (s *sidecarServer) handleInstagramEvent(raw any) {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
 	}
 }
 
 func (s *sidecarServer) emitInstagramMessage(
+	platform string,
 	threadKey, timestampMS int64,
 	messageID string,
 	senderID int64,
@@ -436,7 +487,7 @@ func (s *sidecarServer) emitInstagramMessage(
 	roomID := strconv.FormatInt(threadKey, 10)
 	emit(providerEvent{
 		Type: "room_upserted",
-		Room: &room{ID: roomID, Platform: platformInstagram, Name: roomID},
+		Room: &room{ID: roomID, Platform: platform, Name: roomID},
 	})
 	content := any("unsupported")
 	if text != "" {
@@ -449,7 +500,7 @@ func (s *sidecarServer) emitInstagramMessage(
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
-			Platform:  platformInstagram,
+			Platform:  platform,
 			RoomID:    roomID,
 			ID:        messageID,
 			Timestamp: timestampMS,
@@ -461,16 +512,17 @@ func (s *sidecarServer) emitInstagramMessage(
 }
 
 func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
+	platform := s.activePlatform()
 	s.mu.Lock()
 	client := s.ig
 	s.mu.Unlock()
 	if client == nil {
-		logger.Warnf("Instagram send_text before start")
+		logger.Warnf("%s send_text before start", platform)
 		return
 	}
 	threadID, err := strconv.ParseInt(cmd.RoomID, 10, 64)
 	if err != nil {
-		logger.Warnf("Instagram send_text bad room %q", cmd.RoomID)
+		logger.Warnf("%s send_text bad room %q", platform, cmd.RoomID)
 		return
 	}
 	sequence := s.igSequence.Add(1)
@@ -485,16 +537,16 @@ func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
 		Text:             cmd.Text,
 	})
 	if err != nil {
-		logger.Errorf("Instagram send_text: %v", err)
-		emitAuthFor(platformInstagram, "error", stringPtr("Instagram send failed"))
+		logger.Errorf("%s send_text: %v", platform, err)
+		emitAuthFor(platform, "error", stringPtr("send failed"))
 		return
 	}
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
-			Platform:  platformInstagram,
+			Platform:  platform,
 			RoomID:    cmd.RoomID,
-			ID:        fmt.Sprintf("ig-%d", otid),
+			ID:        fmt.Sprintf("meta-%d", otid),
 			Timestamp: time.Now().UnixMilli(),
 			IsFromMe:  true,
 			Content:   map[string]any{"text": cmd.Text},
@@ -507,6 +559,10 @@ func (s *sidecarServer) activePlatform() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.platform
+}
+
+func isMetaPlatform(platform string) bool {
+	return platform == platformInstagram || platform == platformMessenger
 }
 
 func (s *sidecarServer) handleQRChannel(ch <-chan whatsmeow.QRChannelItem) {
@@ -702,6 +758,7 @@ func (s *sidecarServer) shutdown() {
 	cancel := s.cancel
 	ig := s.ig
 	igCancel := s.igCancel
+	flow := s.meta
 	s.client = nil
 	s.container = nil
 	s.cancel = nil
@@ -711,7 +768,17 @@ func (s *sidecarServer) shutdown() {
 	s.started = false
 	s.igStarted = false
 	s.platform = ""
+	s.meta = nil
 	s.mu.Unlock()
+	if flow != nil {
+		flow.mu.Lock()
+		flow.stopped = true
+		flowCancel := flow.cancel
+		flow.mu.Unlock()
+		if flowCancel != nil {
+			flowCancel()
+		}
+	}
 	if igCancel != nil {
 		igCancel()
 	}
@@ -782,8 +849,12 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 	switch cmd.Cmd {
 	case "start":
 		server.start(cmd)
+	case "login_start":
+		server.handleLoginStart(cmd)
+	case "login_code":
+		server.handleLoginCode(cmd)
 	case "send_text":
-		if server.activePlatform() == platformInstagram {
+		if isMetaPlatform(server.activePlatform()) {
 			server.sendInstagramText(cmd)
 		} else {
 			server.sendText(cmd)
@@ -791,12 +862,13 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 	case "mark_read":
 		server.markRead(cmd)
 	case "fetch_history":
-		if server.activePlatform() == platformInstagram {
+		active := server.activePlatform()
+		if isMetaPlatform(active) {
 			// messagix has no synchronous history primitive; the page is
 			// already in the local store. Always settle the request (T-13).
 			emit(providerEvent{
 				Type:     "history_fetch_done",
-				Platform: platformInstagram,
+				Platform: active,
 				RoomID:   cmd.RoomID,
 				Rows:     0,
 			})
@@ -855,4 +927,569 @@ func main() {
 	}
 	// stdin EOF: the parent died or closed the pipe. Exit on every OS.
 	server.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// Meta password/2FA flows
+// ---------------------------------------------------------------------------
+
+func loginTimeout() time.Duration {
+	if raw := os.Getenv("CHATMUX_TEST_LOGIN_TIMEOUT_MS"); raw != "" {
+		if millis, err := strconv.Atoi(raw); err == nil && millis > 0 {
+			return time.Duration(millis) * time.Millisecond
+		}
+	}
+	return 3 * time.Minute
+}
+
+// stopFlow marks a superseded flow dead and cancels its context. It never
+// emits anything: a cancelled flow must not persist cookies or connect.
+func stopFlow(flow *metaFlow) {
+	if flow == nil {
+		return
+	}
+	flow.mu.Lock()
+	flow.stopped = true
+	cancel := flow.cancel
+	flow.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *sidecarServer) flowIsCurrent(flow *metaFlow) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.meta == flow
+}
+
+func (s *sidecarServer) handleLoginStart(cmd sidecarCommand) {
+	platform := s.activePlatform()
+	if platform != cmd.Platform || (platform != platformInstagram && platform != platformMessenger) {
+		return
+	}
+	s.mu.Lock()
+	if s.meta != nil {
+		s.meta.mu.Lock()
+		active := !s.meta.stopped
+		s.meta.mu.Unlock()
+		if active {
+			// A second submit while the first is in flight is a no-op.
+			s.mu.Unlock()
+			return
+		}
+	}
+	old := s.meta
+	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout())
+	flow := &metaFlow{id: cmd.FlowID, platform: platform, ctx: ctx, cancel: cancel}
+	s.meta = flow
+	s.mu.Unlock()
+	stopFlow(old)
+
+	emitAuthForFlow(platform, "submitting", stringPtr("submitting"), flow.id)
+
+	if os.Getenv("CHATMUX_TEST_FAKE_LOGIN") == "1" {
+		s.fakeLoginStart(flow, cmd.Username, cmd.Password)
+		return
+	}
+	if platform == platformInstagram {
+		s.realInstagramStart(ctx, flow, cmd.Username, cmd.Password)
+	} else {
+		s.realMessengerStart(ctx, flow, cmd.Username, cmd.Password)
+	}
+}
+
+func (s *sidecarServer) handleLoginCode(cmd sidecarCommand) {
+	s.mu.Lock()
+	flow := s.meta
+	s.mu.Unlock()
+	if flow == nil || flow.platform != cmd.Platform || flow.id != cmd.FlowID {
+		return
+	}
+	flow.mu.Lock()
+	stopped := flow.stopped
+	flow.mu.Unlock()
+	if stopped {
+		return
+	}
+	if os.Getenv("CHATMUX_TEST_FAKE_LOGIN") == "1" {
+		s.fakeLoginCode(flow, cmd.Code)
+		return
+	}
+	if flow.platform == platformInstagram {
+		s.realInstagramCode(flow, cmd.Code)
+	} else {
+		s.realMessengerCode(flow, cmd.Code)
+	}
+}
+
+func (s *sidecarServer) fakeJar(platform string) *igcookies.Cookies {
+	jar := &igcookies.Cookies{Platform: metaPlatformTypes(platform)}
+	if platform == platformMessenger {
+		jar.UpdateValues(map[igcookies.MetaCookieName]string{
+			igcookies.FBCookieXS:    "FAKE-MESSENGER-XS",
+			igcookies.FBCookieCUser: "42",
+			igcookies.MetaCookieDatr: "FAKE-DATR",
+		})
+	} else {
+		jar.UpdateValues(map[igcookies.MetaCookieName]string{
+			igcookies.IGCookieSessionID: "FAKE-IG-SESSION-DO-NOT-LEAK",
+			igcookies.IGCookieCSRFToken: "FAKE-CSRF",
+			igcookies.IGCookieDSUserID:  "42",
+		})
+	}
+	return jar
+}
+
+func (s *sidecarServer) fakeLoginStart(flow *metaFlow, username, password string) {
+	switch strings.ToLower(strings.TrimSpace(username)) {
+	case "ok":
+		s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
+	case "totp":
+		flow.mu.Lock()
+		flow.challenge = "totp"
+		flow.mu.Unlock()
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:totp"), flow.id)
+	case "approve":
+		flow.mu.Lock()
+		flow.challenge = "approve"
+		flow.mu.Unlock()
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
+		go func() {
+			select {
+			case <-flow.ctx.Done():
+				if errors.Is(flow.ctx.Err(), context.DeadlineExceeded) {
+					s.failMeta(flow, "timeout")
+				}
+				return
+			case <-time.After(400 * time.Millisecond):
+			}
+			s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
+		}()
+	case "bad":
+		s.failMeta(flow, "bad_credentials")
+	case "unsupported":
+		s.failMeta(flow, "unsupported")
+	case "rate":
+		s.failMeta(flow, "rate_limited:60")
+	default:
+		s.failMeta(flow, "bad_credentials")
+	}
+	_ = password
+}
+
+func (s *sidecarServer) fakeLoginCode(flow *metaFlow, code string) {
+	flow.mu.Lock()
+	challenge := flow.challenge
+	flow.mu.Unlock()
+	if challenge == "totp" && strings.TrimSpace(code) == "123456" {
+		s.finishMeta(flow, s.fakeJar(flow.platform), "password_login")
+		return
+	}
+	s.failMeta(flow, "bad_credentials")
+}
+
+func (s *sidecarServer) finishMeta(flow *metaFlow, jar *igcookies.Cookies, detail string) {
+	if jar == nil {
+		s.failMeta(flow, "unsupported")
+		return
+	}
+	if !s.flowIsCurrent(flow) {
+		return
+	}
+	flow.mu.Lock()
+	cancelled := flow.stopped || (flow.ctx != nil && flow.ctx.Err() != nil)
+	if cancelled {
+		flow.mu.Unlock()
+		return
+	}
+	flow.stopped = true
+	cancel := flow.cancel
+	flow.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if flow.platform == platformMessenger {
+		// The password flow runs through MessengerLite, but the long-lived
+		// socket uses the regular Messenger endpoints and the same cookies.
+		jar.Platform = igtypes.Messenger
+	}
+	emit(providerEvent{
+		Type:     "session_cookies",
+		Platform: flow.platform,
+		Cookies:  jar.String(),
+		FlowID:   flow.id,
+	})
+	s.startMetaClient(flow.platform, jar, detail, flow.id)
+}
+
+func (s *sidecarServer) failMeta(flow *metaFlow, detail string) {
+	if !s.flowIsCurrent(flow) {
+		return
+	}
+	flow.mu.Lock()
+	stopped := flow.stopped
+	flow.stopped = true
+	cancel := flow.cancel
+	flow.mu.Unlock()
+	if stopped {
+		return
+	}
+	if cancel != nil {
+		cancel()
+	}
+	emitAuthForFlow(flow.platform, "error", stringPtr(detail), flow.id)
+}
+
+func classifyMetaError(err error) string {
+	if err == nil {
+		return "unsupported"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "network"
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "429") || strings.Contains(text, "rate limit") || strings.Contains(text, "rate-limit"):
+		return "rate_limited:60"
+	case strings.Contains(text, "invalid username or password") || strings.Contains(text, "credentials were rejected") ||
+		strings.Contains(text, "password was rejected") || strings.Contains(text, "bad credentials"):
+		return "bad_credentials"
+	case strings.Contains(text, "captcha") || strings.Contains(text, "passkey") || strings.Contains(text, "checkpoint") ||
+		strings.Contains(text, "challenge") || strings.Contains(text, "not supported") || strings.Contains(text, "unsupported"):
+		return "unsupported"
+	default:
+		return "unsupported"
+	}
+}
+
+func instagramChallengeName(c *instameow.InstagramWebTwoFactorChallenge) string {
+	switch {
+	case c.TOTP:
+		return "totp"
+	case c.SMS:
+		return "sms"
+	case c.WhatsApp:
+		return "whatsapp"
+	case c.Email:
+		return "email"
+	case c.AuthPlatform || c.ChallengeURL != "":
+		return "approve"
+	default:
+		return ""
+	}
+}
+
+func (s *sidecarServer) realInstagramStart(ctx context.Context, flow *metaFlow, username, password string) {
+	client := instameow.NewClient(instameow.ClientParams{
+		Cookies: &igcookies.Cookies{Platform: igtypes.Instagram},
+		Log:     igLogger,
+	})
+	flow.mu.Lock()
+	flow.ig = client
+	flow.mu.Unlock()
+	challenge, err := client.CreateInstagramWebSession(ctx, username, password)
+	if err != nil {
+		s.failMeta(flow, classifyMetaError(err))
+		return
+	}
+	if challenge == nil {
+		s.finishMeta(flow, client.GetCookies(), "password_login")
+		return
+	}
+	name := instagramChallengeName(challenge)
+	if name == "" {
+		s.failMeta(flow, "unsupported")
+		return
+	}
+	flow.mu.Lock()
+	flow.challenge = name
+	flow.authPlatform = challenge.AuthPlatform || challenge.ChallengeURL != ""
+	flow.mu.Unlock()
+	emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:"+name), flow.id)
+	if challenge.AuthPlatform || challenge.ChallengeURL != "" {
+		go s.pollInstagramAuthPlatform(ctx, flow)
+	}
+}
+
+func (s *sidecarServer) realInstagramCode(flow *metaFlow, code string) {
+	flow.mu.Lock()
+	client := flow.ig
+	authPlatform := flow.authPlatform
+	flow.mu.Unlock()
+	if client == nil {
+		return
+	}
+	if authPlatform {
+		step, err := client.DoInstagramWebAuthPlatformSteps(flow.ctx, map[string]string{
+			"verification_code": code,
+		})
+		s.handleInstagramAuthPlatformStep(flow, step, err)
+		return
+	}
+	if err := client.CompleteInstagramWebSessionTwoFactor(flow.ctx, code); err != nil {
+		s.failMeta(flow, classifyMetaError(err))
+		return
+	}
+	s.finishMeta(flow, client.GetCookies(), "password_login")
+}
+
+func (s *sidecarServer) pollInstagramAuthPlatform(ctx context.Context, flow *metaFlow) {
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			}
+			return
+		case <-time.After(2 * time.Second):
+		}
+		flow.mu.Lock()
+		client := flow.ig
+		stopped := flow.stopped
+		flow.mu.Unlock()
+		if client == nil || stopped {
+			return
+		}
+		step, err := client.DoInstagramWebAuthPlatformSteps(ctx, map[string]string{})
+		if s.handleInstagramAuthPlatformStep(flow, step, err) {
+			return
+		}
+	}
+}
+
+// handleInstagramAuthPlatformStep translates the provider's LoginStep into our
+// coarse AuthChanged events. It returns true when the flow has settled.
+func (s *sidecarServer) handleInstagramAuthPlatformStep(flow *metaFlow, step *bridgev2.LoginStep, err error) bool {
+	if err != nil {
+		s.failMeta(flow, classifyMetaError(err))
+		return true
+	}
+	if step == nil {
+		flow.mu.Lock()
+		client := flow.ig
+		flow.mu.Unlock()
+		if client != nil {
+			s.finishMeta(flow, client.GetCookies(), "password_login")
+		}
+		return true
+	}
+	switch step.Type {
+	case bridgev2.LoginStepTypeComplete:
+		flow.mu.Lock()
+		client := flow.ig
+		flow.mu.Unlock()
+		if client != nil {
+			s.finishMeta(flow, client.GetCookies(), "password_login")
+		}
+		return true
+	case bridgev2.LoginStepTypeDisplayAndWait:
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
+		return false
+	case bridgev2.LoginStepTypeCookies:
+		s.failMeta(flow, "unsupported")
+		return true
+	case bridgev2.LoginStepTypeUserInput:
+		if step.UserInputParams == nil {
+			s.failMeta(flow, "unsupported")
+			return true
+		}
+		input := map[string]string{}
+		needsCode := false
+		for _, field := range step.UserInputParams.Fields {
+			switch field.ID {
+			case "verification_code":
+				needsCode = true
+			case "captcha_code":
+				s.failMeta(flow, "unsupported")
+				return true
+			default:
+				if len(field.Options) > 0 {
+					input[field.ID] = field.Options[0]
+				}
+			}
+		}
+		if needsCode {
+			emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:totp"), flow.id)
+			return false
+		}
+		if len(input) == 0 {
+			s.failMeta(flow, "unsupported")
+			return true
+		}
+		flow.mu.Lock()
+		client := flow.ig
+		flow.mu.Unlock()
+		if client == nil {
+			return true
+		}
+		next, nextErr := client.DoInstagramWebAuthPlatformSteps(flow.ctx, input)
+		return s.handleInstagramAuthPlatformStep(flow, next, nextErr)
+	default:
+		s.failMeta(flow, "unsupported")
+		return true
+	}
+}
+
+func (s *sidecarServer) realMessengerStart(ctx context.Context, flow *metaFlow, username, password string) {
+	client := messagix.NewClient(&igcookies.Cookies{Platform: igtypes.MessengerLiteAndroid}, igLogger, &messagix.Config{})
+	flow.mu.Lock()
+	flow.messenger = client
+	flow.mu.Unlock()
+	step, newCookies, err := client.MessengerLite.DoLoginSteps(ctx, map[string]string{
+		"username": username,
+		"password": password,
+	})
+	s.handleMessengerStep(flow, step, newCookies, err)
+}
+
+func (s *sidecarServer) realMessengerCode(flow *metaFlow, code string) {
+	flow.mu.Lock()
+	client := flow.messenger
+	field := flow.challenge
+	flow.mu.Unlock()
+	if client == nil {
+		return
+	}
+	input := map[string]string{}
+	switch field {
+	case "totp":
+		input["totp_code"] = code
+	case "sms":
+		input["sms_code"] = code
+	case "whatsapp":
+		input["whatsapp_code"] = code
+	case "backup":
+		input["backup_code"] = code
+	default:
+		input["totp_code"] = code
+	}
+	step, newCookies, err := client.MessengerLite.DoLoginSteps(flow.ctx, input)
+	s.handleMessengerStep(flow, step, newCookies, err)
+}
+
+func (s *sidecarServer) handleMessengerStep(flow *metaFlow, step *bridgev2.LoginStep, newCookies *igcookies.Cookies, err error) {
+	if err != nil {
+		s.failMeta(flow, classifyMetaError(err))
+		return
+	}
+	if newCookies != nil {
+		s.finishMeta(flow, newCookies, "password_login")
+		return
+	}
+	if step == nil {
+		s.failMeta(flow, "unsupported")
+		return
+	}
+	switch step.Type {
+	case bridgev2.LoginStepTypeComplete:
+		flow.mu.Lock()
+		client := flow.messenger
+		flow.mu.Unlock()
+		if client != nil && client.MessengerLite != nil {
+			if session := client.MessengerLite.GetNativeSession(); session != nil {
+				_ = session
+			}
+		}
+		s.failMeta(flow, "unsupported")
+	case bridgev2.LoginStepTypeDisplayAndWait:
+		emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:approve"), flow.id)
+		go s.pollMessenger(flow)
+	case bridgev2.LoginStepTypeCookies:
+		s.failMeta(flow, "unsupported")
+	case bridgev2.LoginStepTypeUserInput:
+		if step.UserInputParams == nil {
+			s.failMeta(flow, "unsupported")
+			return
+		}
+		input := map[string]string{}
+		needsCode := ""
+		for _, field := range step.UserInputParams.Fields {
+			switch field.ID {
+			case "username", "password":
+				// The first call supplies both; a later password-only step is
+				// unsupported because the password is deliberately not retained.
+				s.failMeta(flow, "unsupported")
+				return
+			case "totp_code":
+				needsCode = "totp"
+			case "sms_code":
+				needsCode = "sms"
+			case "whatsapp_code":
+				needsCode = "whatsapp"
+			case "backup_code":
+				needsCode = "backup"
+			case "captcha_code":
+				s.failMeta(flow, "unsupported")
+				return
+			default:
+				if len(field.Options) > 0 {
+					input[field.ID] = field.Options[0]
+				}
+			}
+		}
+		if needsCode != "" {
+			flow.mu.Lock()
+			flow.challenge = needsCode
+			flow.mu.Unlock()
+			emitAuthForFlow(flow.platform, "waiting_for_code", stringPtr("challenge:"+needsCode), flow.id)
+			return
+		}
+		if len(input) == 0 {
+			s.failMeta(flow, "unsupported")
+			return
+		}
+		flow.mu.Lock()
+		client := flow.messenger
+		flow.mu.Unlock()
+		if client == nil {
+			return
+		}
+		next, cookies, nextErr := client.MessengerLite.DoLoginSteps(flow.ctx, input)
+		s.handleMessengerStep(flow, next, cookies, nextErr)
+	default:
+		s.failMeta(flow, "unsupported")
+	}
+}
+
+func (s *sidecarServer) pollMessenger(flow *metaFlow) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-flow.ctx.Done():
+			if errors.Is(flow.ctx.Err(), context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			}
+			return
+		case <-ticker.C:
+		}
+		flow.mu.Lock()
+		client := flow.messenger
+		stopped := flow.stopped
+		flow.mu.Unlock()
+		if client == nil || stopped {
+			return
+		}
+		step, cookies, err := client.MessengerLite.DoLoginSteps(flow.ctx, nil)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.failMeta(flow, "timeout")
+			} else {
+				s.failMeta(flow, classifyMetaError(err))
+			}
+			return
+		}
+		if cookies != nil {
+			s.finishMeta(flow, cookies, "password_login")
+			return
+		}
+		if step != nil && step.Type != bridgev2.LoginStepTypeDisplayAndWait {
+			s.handleMessengerStep(flow, step, cookies, err)
+			return
+		}
+	}
 }

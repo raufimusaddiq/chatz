@@ -77,6 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             platform,
             state: AuthState::Connected,
             detail: None,
+            flow_id: None,
         });
     }
 

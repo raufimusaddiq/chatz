@@ -216,6 +216,22 @@ def Laws.auth_input_connected_only_if_connected(curr, input):
           {==}
         case Laws.Password{}:
           {==}
+    case Laws.WaitingForUsername{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.Submitting{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
     case Laws.Connected{}:
       match input:
         case Laws.Phone{}:
@@ -804,6 +820,182 @@ def Laws.sidecar_spawn_override_runs():
 def Laws.sidecar_spawn_refuses_without_source():
   {==}
 
+
+# ---------------------------------------------------------------------------
+# T-18: Meta login, Messenger isolation, cookie validation
+# ---------------------------------------------------------------------------
+
+def Laws.meta_prompt_waits():
+  {==}
+
+def Laws.meta_ask_submits():
+  {==}
+
+def Laws.meta_ok_connects():
+  {==}
+
+def Laws.meta_code_challenges():
+  {==}
+
+def Laws.meta_bad_fails():
+  {==}
+
+def Laws.meta_rate_fails():
+  {==}
+
+def Laws.meta_unsupported_fails():
+  {==}
+
+def Laws.meta_connected_ignores_events():
+  {==}
+
+def Laws.meta_restart_starts_login():
+  {==}
+
+def Laws.meta_restart_from_idle_submits():
+  {==}
+
+def Laws.meta_ok_connects_from_idle():
+  {==}
+
+def Laws.meta_cookie_rejection_fails():
+  {==}
+
+def Laws.meta_timeout_fails():
+  {==}
+
+def Laws.meta_timeout_never_connects():
+  {==}
+
+def Laws.flow_event_current_accepted():
+  {==}
+
+def Laws.flow_event_stale_dropped():
+  {==}
+
+def Laws.flow_event_unscoped_accepted():
+  {==}
+
+def Laws.flow_event_no_current_drops():
+  {==}
+
+def Laws.meta_start_blocked_submitting():
+  {==}
+
+def Laws.meta_start_blocked_challenge():
+  {==}
+
+def Laws.meta_start_allowed_idle():
+  {==}
+
+def Laws.meta_failure_needs_attempt(signal):
+  match signal:
+    case Laws.MetaPrompt{}:
+      {==}
+    case Laws.MetaAsk{}:
+      {==}
+    case Laws.MetaSubmit{}:
+      {==}
+    case Laws.MetaRestart{}:
+      {==}
+    case Laws.MetaChallengeSignal{c}:
+      {==}
+    case Laws.MetaTimeoutSignal{}:
+      {==}
+    case Laws.MetaOk{}:
+      {==}
+    case Laws.MetaBad{}:
+      {==}
+    case Laws.MetaRate{}:
+      {==}
+    case Laws.MetaUnsupportedSignal{}:
+      {==}
+    case Laws.MetaOffline{}:
+      {==}
+
+def Laws.meta_ui_never_connects_early(state):
+  match state:
+    case Laws.MetaIdle{}:
+      {==}
+    case Laws.MetaSubmitting{}:
+      {==}
+    case Laws.MetaChallengeState{c}:
+      match c:
+        case Laws.MetaPassword{}:
+          {==}
+        case Laws.MetaTotp{}:
+          {==}
+        case Laws.MetaSms{}:
+          {==}
+        case Laws.MetaWhatsapp{}:
+          {==}
+        case Laws.MetaEmail{}:
+          {==}
+        case Laws.MetaApprove{}:
+          {==}
+        case Laws.MetaCookies{}:
+          {==}
+    case Laws.MetaConnectedState{}:
+      {==}
+    case Laws.MetaFailedState{f}:
+      {==}
+
+def Laws.meta_ui_failed_is_error():
+  {==}
+
+def Laws.meta_ui_totp_asks_code():
+  {==}
+
+def Laws.meta_ui_cookie_fallback():
+  {==}
+
+def Laws.meta_crash_disconnects():
+  {==}
+
+def Laws.meta_retry_before_blocked():
+  {==}
+
+def Laws.meta_retry_at_deadline_allowed():
+  {==}
+
+def Laws.messenger_crash_disconnects(s):
+  match s:
+    case Laws.MkThree{a, b, c}:
+      {==}
+
+def Laws.messenger_crash_leaves_instagram(s):
+  match s:
+    case Laws.MkThree{a, b, c}:
+      {==}
+
+def Laws.messenger_crash_leaves_whatsapp(s):
+  match s:
+    case Laws.MkThree{a, b, c}:
+      {==}
+
+def Laws.ig_cookie_missing_session():
+  {==}
+
+def Laws.ig_cookie_missing_csrf():
+  {==}
+
+def Laws.ig_cookie_missing_user():
+  {==}
+
+def Laws.ig_cookie_complete():
+  {==}
+
+def Laws.messenger_cookie_missing_xs():
+  {==}
+
+def Laws.messenger_cookie_missing_user():
+  {==}
+
+def Laws.messenger_cookie_missing_datr():
+  {==}
+
+def Laws.messenger_cookie_complete():
+  {==}
 
 # ---------------------------------------------------------------------------
 # T-17: Slack one-click OAuth sign-in

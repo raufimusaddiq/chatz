@@ -372,7 +372,8 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
         platform: Platform::Slack,
         state: AuthState::Disconnected,
         detail: None,
-    });
+        flow_id: None,
+});
     check(
         disconnected
             .connected::<SlackMark>(Platform::Slack)
@@ -385,7 +386,8 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
         platform: Platform::Slack,
         state: AuthState::Connected,
         detail: None,
-    });
+        flow_id: None,
+});
     let token = connected
         .connected::<SlackMark>(Platform::Slack)
         .ok_or("connected Slack must yield a token")?;
@@ -577,7 +579,8 @@ async fn rate_limit_checks() -> Result<(), Box<dyn Error>> {
             platform: Platform::Slack,
             state: AuthState::Connected,
             detail: None,
-        });
+            flow_id: None,
+});
         let token = app
             .connected::<SlackMark>(Platform::Slack)
             .ok_or("expected a connected token")?;
@@ -665,7 +668,8 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
             platform: Platform::Slack,
             state: AuthState::Connected,
             detail: None,
-        });
+            flow_id: None,
+});
         let token = app
             .connected::<SlackMark>(Platform::Slack)
             .ok_or("expected a connected token")?;

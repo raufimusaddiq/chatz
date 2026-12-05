@@ -534,6 +534,7 @@ impl AppState {
                 platform,
                 state,
                 detail: _,
+                flow_id: _,
             } => {
                 self.slot_mut(platform).auth = state;
                 false
@@ -568,6 +569,8 @@ impl AppState {
                 }
                 false
             }
+            // The supervisor persists cookies; the model never sees them.
+            ProviderEvent::SessionCookies { .. } => false,
             // The UI owns fetch guards and exhaustion; the model is unchanged.
             ProviderEvent::Typing { .. } | ProviderEvent::HistoryFetchDone { .. } => false,
         }
@@ -611,6 +614,9 @@ impl AppState {
     /// LAW: isolation_crashed_disconnects
     /// LAW: isolation_other_untouched
     /// LAW: ig_crash_leaves_whatsapp
+    /// LAW: messenger_crash_disconnects
+    /// LAW: messenger_crash_leaves_instagram
+    /// LAW: messenger_crash_leaves_whatsapp
     fn crash_platform(&mut self, platform: Platform) {
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }
