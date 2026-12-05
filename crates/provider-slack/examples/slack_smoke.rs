@@ -22,12 +22,14 @@ use chat_core::{
     RoomId, UnifiedMessage,
 };
 use provider_slack::{
-    LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, SlackAppConfig, SlackAuth, SlackBackoff,
-    SlackCommand, SlackConfig, SlackCredSource, SlackError, SlackErrorClass, SlackErrorKind,
-    SlackMark, SlackProvider, SlackSocketAction, SlackSocketError, SlackTransport, callback_counts,
-    classify_socket_error, listener_should_stop, load_tokens, oauth_advance, oauth_state_matches,
-    pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok, resolve_token, run_flow,
-    run_with, slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_cred_source,
+    LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, RELAY_REDIRECT_URI, RedirectMode,
+    SlackAppConfig, SlackAuth, SlackBackoff, SlackCommand, SlackConfig, SlackCredSource,
+    SlackError, SlackErrorClass, SlackErrorKind, SlackMark, SlackProvider, SlackSocketAction,
+    SlackSocketError, SlackTransport, callback_counts, classify_socket_error,
+    listener_should_stop, load_tokens, oauth_advance, oauth_state_for, oauth_state_matches,
+    oauth_state_port, pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok,
+    redirect_uri_for, relay_destination, relay_port_allowed, resolve_token, run_flow, run_with,
+    slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_cred_source,
     slack_error_class, slack_history_limit, slack_initial_backoff, slack_retry_after,
     slack_should_retry, slack_socket_disconnect_state, slack_socket_error_class,
 };
@@ -369,6 +371,31 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
             && pick_loopback_port(&[true, true]) == Some(0)
             && pick_loopback_port(&[false, false]).is_none(),
         "the first free loopback port wins; none free is None",
+    )?;
+    let first = LOOPBACK_PORTS.first().copied().ok_or("the port list is empty")?;
+    let relay_state = oauth_state_for(first, "deadbeef");
+    check(
+        relay_port_allowed(first)
+            && relay_port_allowed(53686)
+            && !relay_port_allowed(53681)
+            && !relay_port_allowed(53687),
+        "the relay only accepts ports 53682-53686",
+    )?;
+    check(
+        relay_destination(first).as_deref() == Some("http://127.0.0.1:53682/callback")
+            && relay_destination(53687).is_none()
+            && redirect_uri_for(RedirectMode::Relay, first)? == RELAY_REDIRECT_URI
+            && redirect_uri_for(RedirectMode::Loopback, first)?
+                == relay_destination(first).unwrap_or_default(),
+        "the relay never redirects outside the loopback allow-list",
+    )?;
+    check(
+        oauth_state_port(&relay_state) == Some(first)
+            && oauth_state_port("53a82.dead").is_none()
+            && oauth_state_port("53687.dead").is_none()
+            && oauth_state_port("53682").is_none()
+            && oauth_state_port("53682.").is_none(),
+        "the state carries an allow-listed port and strict digits only",
     )?;
     Ok(())
 }
@@ -763,6 +790,7 @@ const OAUTH_ERROR_JSON: &str = r#"{"ok":false,"error":"invalid_code_verifier"}"#
 struct FakeOAuth {
     port: u16,
     expected: Arc<Mutex<Option<String>>>,
+    redirect_seen: Arc<Mutex<Option<String>>>,
 }
 
 /// A loopback HTTP server for the OAuth token exchange. It checks the PKCE
@@ -773,6 +801,8 @@ fn fake_oauth_server() -> Result<FakeOAuth, Box<dyn Error>> {
     let port = listener.local_addr()?.port();
     let expected = Arc::new(Mutex::new(None));
     let expected_thread = expected.clone();
+    let redirect_seen = Arc::new(Mutex::new(None));
+    let redirect_thread = redirect_seen.clone();
     std::thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -789,6 +819,11 @@ fn fake_oauth_server() -> Result<FakeOAuth, Box<dyn Error>> {
                     }
                     let target = request.split_whitespace().nth(1).unwrap_or_default();
                     let verifier = query_param(target, "code_verifier");
+                    if let Some(redirect) = query_param(target, "redirect_uri")
+                        && let Ok(mut slot) = redirect_thread.lock()
+                    {
+                        *slot = Some(redirect);
+                    }
                     let want = expected_thread
                         .lock()
                         .ok()
@@ -813,7 +848,11 @@ fn fake_oauth_server() -> Result<FakeOAuth, Box<dyn Error>> {
             }
         }
     });
-    Ok(FakeOAuth { port, expected })
+    Ok(FakeOAuth {
+        port,
+        expected,
+        redirect_seen,
+    })
 }
 
 fn query_param(target: &str, key: &str) -> Option<String> {
@@ -921,6 +960,58 @@ fn redirect_host_port(redirect: &str) -> Result<(String, u16), OAuthError> {
 fn redirect_origin(redirect: &str) -> Result<String, OAuthError> {
     let (host, port) = redirect_host_port(redirect)?;
     Ok(format!("http://{host}:{port}"))
+}
+
+struct FakeRelay {
+    port: u16,
+    forwarded: Arc<AtomicUsize>,
+}
+
+/// Local stand-in for the GitHub Pages relay. It applies the same rules as the
+/// page's inline JS: strict digits, allow-listed port, then forward the query
+/// to `127.0.0.1:<port>/callback`. Drifting from the real page fails the
+/// allow-list check in `cargo xtask check`.
+fn fake_relay_server() -> Result<FakeRelay, Box<dyn Error>> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let forwarded_thread = forwarded.clone();
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut request = String::new();
+                    {
+                        let mut reader = std::io::BufReader::new(&stream);
+                        let _ = reader.read_line(&mut request);
+                    }
+                    let target = request.split_whitespace().nth(1).unwrap_or_default();
+                    let state = query_param(target, "state").unwrap_or_default();
+                    let destination = oauth_state_port(&state).and_then(relay_destination);
+                    let body = match destination {
+                        Some(destination) => {
+                            let query = target.split_once('?').map_or("", |(_, query)| query);
+                            let _ = forwarded_thread.fetch_add(1, Ordering::SeqCst);
+                            let _ = http_get(&format!("{destination}?{query}"));
+                            "forwarded"
+                        }
+                        None => "invalid",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    });
+    Ok(FakeRelay { port, forwarded })
 }
 
 /// Offline OAuth check: fake loopback server, real fixed-port listener, real
@@ -1076,7 +1167,62 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
         "a state mismatch stores nothing",
     )?;
 
-    for path in [&fallback_path, &good_path, &silent_path, &mismatch_path] {
+    // (5) Release redirect: the authorize URL points at the HTTPS relay. A
+    // locally served fake relay applies the page's rules (strict digits,
+    // allow-listed port), forwards to the loopback listener, and the exchange
+    // sends the same relay redirect URI.
+    let relay = fake_relay_server()?;
+    let relay_port = relay.port;
+    let forwarded = relay.forwarded.clone();
+    let redirect_seen = server.redirect_seen.clone();
+    if let Ok(mut slot) = server.redirect_seen.lock() {
+        *slot = None;
+    }
+    let relay_app = app.clone().with_redirect_mode(RedirectMode::Relay);
+    let relay_path = data_dir.join("relay.tokens");
+    let expected = server.expected.clone();
+    let relay_browser = move |url: &str| -> Result<(), OAuthError> {
+        let (redirect, state, challenge) =
+            authorize_params(url).map_err(|error| OAuthError::Config(error.to_string()))?;
+        if redirect != RELAY_REDIRECT_URI {
+            return Err(OAuthError::Config(String::from(
+                "the authorize redirect is not the relay URL",
+            )));
+        }
+        set_expected(&expected, &challenge)?;
+        // A non-allow-listed port must never be forwarded.
+        http_get(&format!(
+            "http://127.0.0.1:{relay_port}/slack-callback?code=fake-code&state=9999.deadbeef"
+        ))
+        .map_err(|error| OAuthError::Browser(error.to_string()))?;
+        if forwarded.load(Ordering::SeqCst) != 0 {
+            return Err(OAuthError::Config(String::from(
+                "the relay forwarded a disallowed port",
+            )));
+        }
+        http_get(&format!(
+            "http://127.0.0.1:{relay_port}/slack-callback?code=fake-code&state={state}"
+        ))
+        .map_err(|error| OAuthError::Browser(error.to_string()))
+    };
+    let relay_tokens = run_flow(&relay_app, &relay_path, &relay_browser).await?;
+    check(
+        relay_tokens.access_token == "xoxb-fake-oauth",
+        "the relay flow reaches the loopback listener",
+    )?;
+    let exchanged_redirect = redirect_seen.lock().ok().and_then(|slot| slot.clone());
+    check(
+        exchanged_redirect.as_deref() == Some(RELAY_REDIRECT_URI),
+        "the exchange sends the same relay redirect URI as authorize",
+    )?;
+
+    for path in [
+        &fallback_path,
+        &good_path,
+        &silent_path,
+        &mismatch_path,
+        &relay_path,
+    ] {
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir_all(&data_dir);

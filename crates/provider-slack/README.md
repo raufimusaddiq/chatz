@@ -12,10 +12,15 @@ creation by the user.
 
 1. The app opens `https://slack.com/oauth/v2/authorize` in the **system
    browser** (never a WebView) with the developer's baked client id, the bot
-   scopes, a random `state`, and a PKCE S256 `code_challenge`
-   (`base64url(sha256(verifier))`).
-2. Slack redirects to a one-shot loopback listener on the first free fixed
-   port, `http://127.0.0.1:53682..53686/callback`.
+   scopes, a random `state` of the form `<port>.<random>`, and a PKCE S256
+   `code_challenge` (`base64url(sha256(verifier))`).
+2. Slack redirects to the static HTTPS relay page
+   `https://raufimusaddiq.github.io/chatz/slack-callback/`. Its inline JS (no
+   third-party code, strict CSP, `referrer` `no-referrer`) reads `code|error`
+   and `state`, and forwards the query to `http://127.0.0.1:<port>/callback`
+   **only** when the state port is exactly one of 53682-53686. Any other port
+   shows an error and never redirects, so the page cannot be used as an open
+   redirect. Nothing is stored or logged.
 3. Only a `GET /callback` carrying `code` or `error` counts. Favicons, probes
    and silent connections get a 404 or a 5 s read timeout and the listener
    keeps waiting until the 120 s deadline. The browser page is a neutral
@@ -41,8 +46,16 @@ mismatch/timeout errors, the one-shot listener, and the sign-out path.
 Do this once per Slack app; end users never see it.
 
 1. Create an app at <https://api.slack.com/apps>.
-2. **OAuth & Permissions**: register **all five** loopback redirects. Slack
-   matches the redirect URI byte-for-byte, including the port:
+2. **OAuth & Permissions**: register the HTTPS relay as the redirect URL:
+
+   ```
+   https://raufimusaddiq.github.io/chatz/slack-callback/
+   ```
+
+   Public distribution requires HTTPS; the loopback redirect is only Slack's
+   local exception. Keep the five loopback redirects registered for developer
+   builds (debug defaults to direct loopback). Slack matches the redirect URI
+   byte-for-byte, including the port:
 
    ```
    http://127.0.0.1:53682/callback
@@ -52,11 +65,21 @@ Do this once per Slack app; end users never see it.
    http://127.0.0.1:53686/callback
    ```
 
-   The app tries them in order on `127.0.0.1` only and uses the first free
-   one. If all five are busy it shows an error; close the other app and retry.
-   Slack normally requires HTTPS redirects; `127.0.0.1` is the local OAuth
-   exception. If your workspace refuses plain-HTTP loopback redirects, Slack
-   OAuth cannot use this local flow. Add the bot scopes below.
+   The app tries the loopback ports in order on `127.0.0.1` only and uses the
+   first free one. If all five are busy it shows an error; close the other app
+   and retry. Release builds send the relay URL to both authorize and exchange;
+   the same computed value is used, so Slack's byte match cannot drift.
+
+   The relay page is `docs/slack-callback/index.html`, served by GitHub Pages
+   from `main:/docs`. It is pure static HTML with an inline script, a strict CSP
+   and no third-party requests. Its only outbound action is a redirect to an
+   allow-listed `127.0.0.1:53682..53686` port read from the OAuth state; it
+   stores and logs nothing. PKCE S256 still protects the code in transit, and
+   the loopback listener still compares the full state (port + random) before
+   exchanging anything. `cargo xtask check` fails if the page's port list
+   drifts from `LOOPBACK_PORTS`.
+
+   Add the bot scopes below.
 3. **Socket Mode**: turn it on and generate an app-level token with the
    `connections:write` scope (`xapp-...`).
 4. Bake the identity into release builds from the build environment (never

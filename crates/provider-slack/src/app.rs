@@ -12,6 +12,8 @@ use std::path::Path;
 
 use directories::ProjectDirs;
 
+use crate::oauth::RedirectMode;
+
 /// Runtime overrides for developers. Release builds bake the `CHATZ_*` values.
 #[cfg(debug_assertions)]
 const ENV_CLIENT_ID: &str = "SLACK_CLIENT_ID";
@@ -90,6 +92,8 @@ pub struct SlackAppConfig {
     pub(crate) authorize_url: String,
     /// Testing only: point the token exchange at a fake loopback server.
     pub(crate) api_base_url: Option<String>,
+    /// Relay page (release default) or direct loopback redirect.
+    pub(crate) redirect_mode: RedirectMode,
 }
 
 impl std::fmt::Debug for SlackAppConfig {
@@ -118,6 +122,7 @@ impl SlackAppConfig {
             data_dir,
             authorize_url: AUTHORIZE_URL.to_owned(),
             api_base_url: None,
+            redirect_mode: RedirectMode::default_for_build(),
         }
     }
 
@@ -126,6 +131,12 @@ impl SlackAppConfig {
     pub fn with_endpoints(mut self, authorize_url: impl Into<String>, api_base_url: impl Into<String>) -> Self {
         self.authorize_url = authorize_url.into();
         self.api_base_url = Some(api_base_url.into());
+        self
+    }
+
+    /// Override the redirect target (developer fallback and the offline smoke).
+    pub fn with_redirect_mode(mut self, mode: RedirectMode) -> Self {
+        self.redirect_mode = mode;
         self
     }
 
@@ -177,6 +188,7 @@ impl SlackAppConfig {
             data_dir,
             authorize_url: AUTHORIZE_URL.to_owned(),
             api_base_url: None,
+            redirect_mode: RedirectMode::default_for_build(),
         })
     }
 

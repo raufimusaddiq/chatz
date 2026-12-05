@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Xm/MUGnWwHsaowd7O0j1Ns9jHtz5BD7i7/lympCRL6g='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>ChatMux sign-in</title>
+<style>
+  html { color-scheme: light dark; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    font: 16px/1.5 system-ui, sans-serif;
+  }
+  main { max-width: 28rem; padding: 2rem; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <p id="status">Returning to ChatMux...</p>
+</main>
+<script>
+(function () {
+  "use strict";
+  // Mirrors relay_port_allowed in crates/provider-slack/src/oauth.rs.
+  // cargo xtask check fails if ALLOWED_PORTS drifts from LOOPBACK_PORTS.
+  var ALLOWED_PORTS = [53682, 53683, 53684, 53685, 53686];
+  var status = document.getElementById("status");
+  var query = window.location.search;
+  var params = new URLSearchParams(query);
+  var code = params.get("code");
+  var error = params.get("error");
+  var state = params.get("state");
+  var port = null;
+  if (state !== null) {
+    var dot = state.indexOf(".");
+    var head = dot < 1 ? "" : state.slice(0, dot);
+    if (/^[0-9]+$/.test(head)) {
+      var value = parseInt(head, 10);
+      if (ALLOWED_PORTS.indexOf(value) !== -1) {
+        port = value;
+      }
+    }
+  }
+  if (port === null || (code === null && error === null)) {
+    status.textContent = "This sign-in link is not valid. Start again from ChatMux.";
+    return;
+  }
+  // Only the allow-listed loopback ports: never an open redirect.
+  window.history.replaceState(null, "", window.location.pathname);
+  window.location.replace("http://127.0.0.1:" + port + "/callback" + query);
+})();
+</script>
+</body>
+</html>
