@@ -4,11 +4,13 @@
 //! The flow is a small state machine (laws `oauth_*` in `spec/LAWS.bend`):
 //! `Idle -> AwaitingBrowser -> Exchanging -> Connected | Error`. A one-shot
 //! loopback listener waits on one of the developer-registered fixed ports,
-//! `127.0.0.1:<port>/callback`. Release builds point Slack at the static HTTPS
+//! `127.0.0.1:<port>/callback`. Every build points Slack at the static HTTPS
 //! relay page (`RELAY_REDIRECT_URI`), which forwards the reply only to an
 //! allow-listed loopback port carried in `state` as `<port>.<random>`; the
-//! random part is compared before the code is touched. Debug builds may use
-//! the direct loopback redirect. Only a valid GET callback counts as served
+//! random part is compared before the code is touched. The direct loopback
+//! redirect exists only as an explicit opt-in for a separate dev Slack app
+//! with loopback URLs registered; it is never the default. Only a valid GET
+//! callback counts as served
 //! (probes get a 404 and the listener keeps waiting until the timeout). The
 //! code is exchanged with PKCE S256 (`base64url(sha256(verifier))`, verifier
 //! sent at exchange). Slack also requires the client secret for confidential
@@ -59,8 +61,9 @@ pub const LOOPBACK_PORTS: &[u16] = &[53682, 53683, 53684, 53685, 53686];
 /// allow-list in sync with [`LOOPBACK_PORTS`].
 pub const RELAY_REDIRECT_URI: &str = "https://raufimusaddiq.github.io/chatz/slack-callback/";
 
-/// Where Slack sends the OAuth reply. Release builds use the HTTPS relay;
-/// debug builds keep the direct loopback redirect for local development.
+/// Where Slack sends the OAuth reply. Every build uses the HTTPS relay; the
+/// direct loopback redirect is an explicit opt-in only, for a separate dev
+/// Slack app with loopback URLs registered (the public app has none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectMode {
     Relay,
@@ -68,14 +71,20 @@ pub enum RedirectMode {
 }
 
 impl RedirectMode {
-    /// Release builds default to the relay; developer builds to loopback.
+    /// Every build defaults to the relay. Mirrors `redirect_default_relay`.
     pub fn default_for_build() -> Self {
-        if cfg!(debug_assertions) {
-            Self::Loopback
-        } else {
-            Self::Relay
-        }
+        default_redirect_mode(cfg!(debug_assertions))
     }
+}
+
+/// The default redirect mode is the relay in debug and release alike. Rust
+/// mirror of `redirect_default_relay`; the `debug` argument is accepted so the
+/// smoke can prove both sides of the build flag, and is deliberately ignored.
+///
+/// LAW: redirect_default_relay
+pub fn default_redirect_mode(debug: bool) -> RedirectMode {
+    let _ = debug;
+    RedirectMode::Relay
 }
 
 /// Only the fixed loopback ports may be a relay target. One-to-one Rust mirror

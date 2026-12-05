@@ -22,7 +22,8 @@ pub use app::{SlackAppConfig, SlackAppError, SlackCredSource, slack_cred_source}
 pub use morphism::{MorphismTransport, classify_socket_error};
 pub use oauth::{
     CALLBACK_READ_TIMEOUT, LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, RELAY_REDIRECT_URI,
-    RedirectMode, StoredTokens, callback_counts, delete_tokens, listener_should_stop, load_tokens,
+    RedirectMode, StoredTokens, callback_counts, default_redirect_mode, delete_tokens,
+    listener_should_stop, load_tokens,
     oauth_advance, oauth_state_for, oauth_state_matches, oauth_state_port, open_in_browser,
     pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok, redirect_uri_for,
     relay_destination, relay_port_allowed, run_flow, save_tokens,

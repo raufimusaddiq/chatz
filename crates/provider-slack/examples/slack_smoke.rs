@@ -28,7 +28,8 @@ use provider_slack::{
     SlackSocketError, SlackTransport, callback_counts, classify_socket_error,
     listener_should_stop, load_tokens, oauth_advance, oauth_state_for, oauth_state_matches,
     oauth_state_port, pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok,
-    redirect_uri_for, relay_destination, relay_port_allowed, resolve_token, run_flow, run_with,
+    default_redirect_mode, redirect_uri_for, relay_destination, relay_port_allowed, resolve_token,
+    run_flow, run_with,
     slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_cred_source,
     slack_error_class, slack_history_limit, slack_initial_backoff, slack_retry_after,
     slack_should_retry, slack_socket_disconnect_state, slack_socket_error_class,
@@ -388,6 +389,12 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
             && redirect_uri_for(RedirectMode::Loopback, first)?
                 == relay_destination(first).unwrap_or_default(),
         "the relay never redirects outside the loopback allow-list",
+    )?;
+    check(
+        default_redirect_mode(true) == RedirectMode::Relay
+            && default_redirect_mode(false) == RedirectMode::Relay
+            && RedirectMode::default_for_build() == RedirectMode::Relay,
+        "every build defaults to the relay redirect",
     )?;
     check(
         oauth_state_port(&relay_state) == Some(first)
@@ -1029,7 +1036,10 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
     .with_endpoints(
         "https://slack.com/oauth/v2/authorize",
         format!("http://127.0.0.1:{}/api", server.port),
-    );
+    )
+    // The default is the relay in every build; the loopback flow is the
+    // explicit dev opt-in, proven here offline.
+    .with_redirect_mode(RedirectMode::Loopback);
 
     // (1) Port fallback: hold the first registered port (or note it is already
     // busy) and prove the flow picks a different one.
