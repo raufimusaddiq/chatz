@@ -14,7 +14,7 @@
 
 mod morphism;
 
-pub use morphism::MorphismTransport;
+pub use morphism::{MorphismTransport, classify_socket_error};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -202,6 +202,38 @@ pub fn slack_should_retry(class: SlackErrorClass) -> bool {
 /// LAW: slack_socket_disconnect_emits
 pub fn slack_socket_disconnect_state() -> SlackAuth {
     SlackAuth::Disconnected
+}
+
+/// What a Socket Mode error actually is. Mirrors `SlackSocketError` in
+/// spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackSocketError {
+    /// A frame that did not deserialize (usually an event type this
+    /// slack-morphism version does not know yet). Harmless.
+    Parse,
+    /// A real WebSocket/transport failure.
+    Transport,
+}
+
+/// What the provider should do with a Socket Mode error. Mirrors
+/// `SlackSocketAction` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackSocketAction {
+    Ignore,
+    Reconnect,
+}
+
+/// One-to-one Rust mirror of `slack_socket_error_class` in spec/LAWS.bend.
+/// Called by the real error handler in `morphism::socket_error`, so an
+/// unparseable/unknown event can never be turned into a reconnect.
+///
+/// LAW: slack_unknown_event_ignored
+/// LAW: slack_socket_error_reconnects
+pub fn slack_socket_error_class(kind: SlackSocketError) -> SlackSocketAction {
+    match kind {
+        SlackSocketError::Parse => SlackSocketAction::Ignore,
+        SlackSocketError::Transport => SlackSocketAction::Reconnect,
+    }
 }
 
 /// Failures inside the provider.

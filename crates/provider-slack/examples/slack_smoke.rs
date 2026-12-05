@@ -22,10 +22,13 @@ use chat_core::{
 };
 use provider_slack::{
     SlackAuth, SlackBackoff, SlackCommand, SlackConfig, SlackError, SlackErrorClass,
-    SlackErrorKind, SlackMark, SlackProvider, SlackTransport, resolve_token, run_with,
-    slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_error_class,
-    slack_history_limit, slack_initial_backoff, slack_retry_after, slack_should_retry,
-    slack_socket_disconnect_state,
+    SlackErrorKind, SlackMark, SlackProvider, SlackSocketAction, SlackSocketError, SlackTransport,
+    classify_socket_error, resolve_token, run_with, slack_auth_transition, slack_backoff_after,
+    slack_bump_backoff, slack_error_class, slack_history_limit, slack_initial_backoff,
+    slack_retry_after, slack_should_retry, slack_socket_disconnect_state, slack_socket_error_class,
+};
+use slack_morphism::errors::{
+    SlackClientError, SlackClientProtocolError, SlackClientSocketModeProtocolError,
 };
 use tokio::sync::mpsc;
 
@@ -146,6 +149,25 @@ impl SlackTransport for FakeTransport {
     }
 }
 
+/// A real Socket Mode/WSS failure, as slack-morphism hands it to the handler.
+fn socket_mode_error() -> Box<dyn Error + Send + Sync> {
+    Box::new(SlackClientError::SocketModeProtocolError(
+        SlackClientSocketModeProtocolError::new(String::from("Slack WSS error: closed")),
+    ))
+}
+
+/// A real JSON protocol error (unknown event type), as slack-morphism boxes it
+/// for the handler. The body keeps the unknown `type` for the once-per-type log.
+fn parse_error() -> Box<dyn Error + Send + Sync> {
+    let Err(error) = serde_json::from_str::<serde_json::Value>("{ not json") else {
+        return socket_mode_error();
+    };
+    Box::new(
+        SlackClientProtocolError::new(error)
+            .with_json_body(String::from("{\"type\":\"brand_new_event\"}")),
+    )
+}
+
 /// The pure law mirrors, checked directly against spec/LAWS.bend values.
 fn law_checks() -> Result<(), Box<dyn Error>> {
     check(
@@ -210,6 +232,23 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
             && slack_should_retry(SlackErrorClass::Retryable)
             && slack_should_retry(SlackErrorClass::RetryAfter),
         "retry policy matches the laws",
+    )?;
+
+    check(
+        slack_socket_error_class(SlackSocketError::Parse) == SlackSocketAction::Ignore,
+        "an unparseable/unknown event is ignored, not retried",
+    )?;
+    check(
+        slack_socket_error_class(SlackSocketError::Transport) == SlackSocketAction::Reconnect,
+        "a real socket error reconnects",
+    )?;
+    check(
+        classify_socket_error(socket_mode_error().as_ref()) == SlackSocketError::Transport,
+        "a Socket Mode/WSS error classifies as transport",
+    )?;
+    check(
+        classify_socket_error(parse_error().as_ref()) == SlackSocketError::Parse,
+        "a JSON protocol error classifies as an ignored parse error",
     )?;
 
     let env = |key: &str| match key {
@@ -356,6 +395,62 @@ async fn reconnect_checks() -> Result<(), Box<dyn Error>> {
             connect_calls.load(Ordering::SeqCst) == 2,
             "reconnect called connect exactly twice",
         )?;
+        drop(provider);
+        drop(incoming_tx);
+        Ok::<(), Box<dyn Error>>(())
+    };
+
+    let (run_result, drive_result) = tokio::join!(run, drive);
+    drive_result?;
+    run_result?;
+    Ok(())
+}
+
+/// (a2) An ignored unknown-event parse error never reaches the loop, so the
+/// provider stays Connected and keeps delivering messages with one connect.
+/// The classifier checks above prove the handler maps that error to Ignore.
+async fn ignored_event_checks() -> Result<(), Box<dyn Error>> {
+    let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
+    let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(256);
+    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let provider = SlackProvider::new(command_tx);
+    let connect_calls = Arc::new(AtomicUsize::new(0));
+    let transport = fake(incoming, connect_calls.clone());
+    let room = RoomId::new("C-FAKE");
+
+    let run = run_with(config(), transport, events_tx, command_rx, wake());
+    let drive = async move {
+        expect_auth(&mut events_rx, AuthState::Connected, "initial connect").await?;
+        expect_room(&mut events_rx).await?;
+
+        incoming_tx
+            .send(UnifiedMessage::new(
+                Platform::Slack,
+                room,
+                MessageId::new("1700000002.000300"),
+                1_700_000_002_000,
+                false,
+                MessageContent::Text(String::from("after the ignored event")),
+            ))
+            .await
+            .map_err(|_| "incoming channel closed")?;
+        let event = events_rx
+            .recv()
+            .await
+            .ok_or("events channel closed after the ignored event")?;
+        check(
+            matches!(event, ProviderEvent::MessageReceived { .. }),
+            "messages still flow after an ignored event",
+        )?;
+        check(
+            connect_calls.load(Ordering::SeqCst) == 1,
+            "an ignored unknown event does not reconnect",
+        )?;
+        check(
+            events_rx.try_recv().is_err(),
+            "an ignored unknown event emits no Disconnected/Connected churn",
+        )?;
+
         drop(provider);
         drop(incoming_tx);
         Ok::<(), Box<dyn Error>>(())
@@ -542,6 +637,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             send_gate_checks().await?;
             loop_checks().await?;
             reconnect_checks().await?;
+            ignored_event_checks().await?;
             rate_limit_checks().await?;
             fatal_checks().await
         })
@@ -551,7 +647,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     println!("slack_smoke: laws OK");
     println!("slack_smoke: offline transport OK");
-    println!("slack_smoke: reconnect/rate-limit/fatal OK");
+    println!("slack_smoke: reconnect/ignore/rate-limit/fatal OK");
     println!("slack_smoke: OK");
     Ok(())
 }

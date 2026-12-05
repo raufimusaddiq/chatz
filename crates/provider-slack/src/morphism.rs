@@ -4,19 +4,20 @@
 //! models into owned chat-core values so the rest of the app sees the same
 //! `ProviderEvent` stream as every other provider.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chat_core::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
 };
-use slack_morphism::errors::SlackClientError;
+use slack_morphism::errors::{SlackClientError, SlackClientProtocolError};
 use slack_morphism::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::{
-    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackTransport,
-    slack_error_class,
+    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackSocketAction,
+    SlackSocketError, SlackTransport, slack_error_class, slack_socket_error_class,
 };
 
 /// Socket Mode listener type for the Hyper connector.
@@ -35,6 +36,33 @@ struct SocketContext {
     self_user: Option<String>,
     self_bot: Option<String>,
     dropped: Arc<AtomicU64>,
+    ignored: Arc<IgnoredEvents>,
+}
+
+/// Unparseable/unknown events are harmless, so they are only counted and
+/// logged once per type (T-15). No state change, no reconnect.
+#[derive(Default)]
+struct IgnoredEvents {
+    count: AtomicU64,
+    seen: Mutex<HashSet<String>>,
+}
+
+impl IgnoredEvents {
+    fn note(&self, event_type: &str) {
+        let total = self
+            .count
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let first = match self.seen.lock() {
+            Ok(mut seen) => seen.insert(event_type.to_owned()),
+            Err(_) => false,
+        };
+        if first {
+            eprintln!(
+                "chatmux: slack ignored unknown event type `{event_type}` (total {total})"
+            );
+        }
+    }
 }
 
 /// Real transport. The token is held in memory only.
@@ -96,6 +124,7 @@ impl MorphismTransport {
             self_user: self.self_user.clone(),
             self_bot: self.self_bot.clone(),
             dropped: self.dropped.clone(),
+            ignored: Arc::new(IgnoredEvents::default()),
         };
         let environment = SlackClientEventsListenerEnvironment::new(self.client.clone());
         environment
@@ -260,22 +289,76 @@ fn fatal_code(code: &str) -> bool {
     )
 }
 
+/// Classify a Socket Mode error from the concrete type slack-morphism hands
+/// the handler, never from the message string. A `SlackClientProtocolError`
+/// (or a wrapped `SlackClientError::ProtocolError`) is a frame that did not
+/// deserialize; everything else is a real socket/transport failure.
+pub fn classify_socket_error(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> SlackSocketError {
+    match protocol_error(error) {
+        Some(_) => SlackSocketError::Parse,
+        None => SlackSocketError::Transport,
+    }
+}
+
+fn protocol_error<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a SlackClientProtocolError> {
+    if let Some(protocol) = error.downcast_ref::<SlackClientProtocolError>() {
+        return Some(protocol);
+    }
+    match error.downcast_ref::<SlackClientError>() {
+        Some(SlackClientError::ProtocolError(protocol)) => Some(protocol),
+        _ => None,
+    }
+}
+
 fn socket_error(
     error: Box<dyn std::error::Error + Send + Sync>,
     _client: Arc<SlackHyperClient>,
     states: SlackClientEventsUserState,
 ) -> HttpStatusCode {
-    eprintln!("chatmux: slack socket error: {error}");
-    let signal = TransportSignal::Failed(SlackError::Retryable {
-        detail: format!("socket: {error}"),
-    });
-    if let Ok(guard) = states.try_read()
-        && let Some(context) = guard.get_user_state::<SocketContext>()
-        && context.signals.try_send(signal).is_err()
-    {
-        note_drop(&context.dropped, "socket error");
+    match slack_socket_error_class(classify_socket_error(error.as_ref())) {
+        // An unknown/unparseable event is harmless: count it, log once per
+        // type, and never touch auth state or the reconnect path.
+        SlackSocketAction::Ignore => {
+            let event_type = ignored_event_type(error.as_ref());
+            if let Ok(guard) = states.try_read()
+                && let Some(context) = guard.get_user_state::<SocketContext>()
+            {
+                context.ignored.note(&event_type);
+            }
+        }
+        SlackSocketAction::Reconnect => {
+            eprintln!("chatmux: slack socket error: {error}");
+            let signal = TransportSignal::Failed(SlackError::Retryable {
+                detail: format!("socket: {error}"),
+            });
+            if let Ok(guard) = states.try_read()
+                && let Some(context) = guard.get_user_state::<SocketContext>()
+                && context.signals.try_send(signal).is_err()
+            {
+                note_drop(&context.dropped, "socket error");
+            }
+        }
     }
     HttpStatusCode::OK
+}
+
+/// The `type` field of the frame that failed to parse, for the once-per-type
+/// log. Falls back to `unparseable` when the body itself is not JSON.
+fn ignored_event_type(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    protocol_error(error)
+        .and_then(|protocol| protocol.json_body.as_deref())
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from("unparseable"))
 }
 
 async fn push_event(

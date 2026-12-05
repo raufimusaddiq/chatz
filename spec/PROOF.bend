@@ -608,3 +608,11 @@ def Laws.slack_rate_limit_retries():
 
 def Laws.slack_socket_disconnect_emits():
   {==}
+
+# T-15: unparseable/unknown Socket Mode events are ignored; only real
+# transport failures reconnect.
+def Laws.slack_unknown_event_ignored():
+  {==}
+
+def Laws.slack_socket_error_reconnects():
+  {==}
