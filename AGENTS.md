@@ -38,8 +38,10 @@ pub fn transition_status(..) -> .. { .. }
 ```
 
 - One tag per law, exactly the law's name. A tag for a law that does not exist fails the gate, and so does a law with no tag.
-- The tagged function must be called from somewhere other than its own definition. A law with no such mirror fn gets the missing pure fn written first, and the real code routed through it.
+- The tagged function must be called from production src (`crates/*/src`, not `examples/`), outside its own body. Calls in comments and strings do not count. A free fn is called by name or path, a method after `.` or `::`; a same-named method cannot satisfy a free-fn law.
+- A law with no such mirror fn gets the missing pure fn written first, and the real code routed through it.
 - `cargo xtask check` parses `spec/LAWS.bend`, `spec/PROOF.bend` and every `crates/**/*.rs`, and fails closed naming the file, line and law.
+- Known limit: the gate scans source text. A call that only exists in dead code or behind `#[cfg]` the compiler removes is not evaluated; that is left to the compiler and review.
 
 ## Git
 

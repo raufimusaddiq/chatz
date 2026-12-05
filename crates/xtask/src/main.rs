@@ -194,6 +194,8 @@ struct Tag {
     function: String,
     file: PathBuf,
     line: usize,
+    /// Tagged fn lives in an `impl`, so it is called as a method/associated fn.
+    method: bool,
 }
 
 fn step_laws(root: &Path) -> Result<(), GateError> {
@@ -231,6 +233,8 @@ fn step_laws(root: &Path) -> Result<(), GateError> {
     let sources = read_sources(root)?;
     let mut tags = Vec::new();
     for source in &sources {
+        let code = code_only(&source.text);
+        let impls = impl_ranges(&code);
         let mut pending: Vec<(String, usize)> = Vec::new();
         for (index, line) in source.lines.iter().enumerate() {
             let text = line.trim();
@@ -244,12 +248,17 @@ fn step_laws(root: &Path) -> Result<(), GateError> {
                 continue;
             }
             if let Some(function) = fn_name(text) {
+                let at = index + 1;
+                let method = impls
+                    .iter()
+                    .any(|(start, end)| at >= *start && at <= *end);
                 for (law, line) in pending.drain(..) {
                     tags.push(Tag {
                         law,
                         function: function.clone(),
                         file: source.path.clone(),
                         line,
+                        method,
                     });
                 }
                 continue;
@@ -291,7 +300,7 @@ fn step_laws(root: &Path) -> Result<(), GateError> {
                 &format!("law {name} is tagged on more than one function"),
             ));
         }
-        let calls = call_sites(root, &sources, &tag.function);
+        let calls = call_sites(root, &sources, &tag.function, tag.method);
         let Some(site) = calls.iter().find(|site| site.production) else {
             let only = calls
                 .first()
@@ -334,19 +343,31 @@ fn is_production(rel: &str) -> bool {
     rel.starts_with("crates/") && rel.contains("/src/") && !rel.starts_with("crates/xtask/")
 }
 
-fn call_sites(root: &Path, sources: &[SourceFile], function: &str) -> Vec<CallSite> {
-    let needle = format!("{function}(");
+fn call_sites(
+    root: &Path,
+    sources: &[SourceFile],
+    function: &str,
+    method: bool,
+) -> Vec<CallSite> {
     let mut found = Vec::new();
     for source in sources {
         let code = code_only(&source.text);
+        let impls = impl_ranges(&code);
         let bodies: Vec<(usize, usize)> = code
             .iter()
             .enumerate()
             .filter(|(_, line)| fn_name(line).is_some_and(|name| name == function))
+            .filter(|(index, _)| {
+                let at = index + 1;
+                let def_is_method = impls
+                    .iter()
+                    .any(|(start, end)| at >= *start && at <= *end);
+                def_is_method == method
+            })
             .filter_map(|(index, _)| body_range(&code, index))
             .collect();
         let rel = display(root, &source.path);
-        for (index, line) in source.lines.iter().enumerate() {
+        for (index, line) in code.iter().enumerate() {
             let line_no = index + 1;
             if bodies
                 .iter()
@@ -354,13 +375,11 @@ fn call_sites(root: &Path, sources: &[SourceFile], function: &str) -> Vec<CallSi
             {
                 continue;
             }
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
             if fn_name(line).is_some_and(|name| name == function) {
                 continue;
             }
-            if contains_call(line, &needle) {
+            // Calls in comments and strings were blanked out by `code_only`.
+            if find_call(line, function, method) {
                 found.push(CallSite {
                     file: source.path.clone(),
                     line: line_no,
@@ -370,6 +389,45 @@ fn call_sites(root: &Path, sources: &[SourceFile], function: &str) -> Vec<CallSi
         }
     }
     found
+}
+
+/// `impl` block line ranges (1-based, inclusive).
+fn impl_ranges(code: &[String]) -> Vec<(usize, usize)> {
+    code.iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            let text = line.trim_start();
+            text.starts_with("impl ") || text.starts_with("impl<")
+        })
+        .filter_map(|(index, _)| body_range(code, index))
+        .collect()
+}
+
+/// A free fn is called by name or path, never after `.`; a method needs `.` or
+/// `::` before it. A same-named method can never satisfy a free-fn law.
+fn find_call(line: &str, name: &str, method: bool) -> bool {
+    let mut from = 0;
+    while let Some(at) = next_match(line, name, from) {
+        from = at + 1;
+        let before = line.get(..at).and_then(|head| head.chars().next_back());
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let after = line.get(at + name.len()..).unwrap_or("");
+        if !after.trim_start().starts_with('(') {
+            continue;
+        }
+        let before = line.get(..at).unwrap_or("").trim_end();
+        let receiver_ok = if method {
+            before.ends_with('.') || before.ends_with("::")
+        } else {
+            !before.ends_with('.')
+        };
+        if receiver_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// 1-based inclusive line range of the function body that opens at `fn_line`
@@ -395,18 +453,6 @@ fn body_range(code: &[String], fn_line: usize) -> Option<(usize, usize)> {
 
 fn next_match(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     haystack.get(from..)?.find(needle).map(|offset| from + offset)
-}
-
-fn contains_call(line: &str, needle: &str) -> bool {
-    let mut from = 0;
-    while let Some(at) = next_match(line, needle, from) {
-        let before = line.get(..at).and_then(|head| head.chars().next_back());
-        if before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) {
-            return true;
-        }
-        from = at + 1;
-    }
-    false
 }
 
 fn has_word(line: &str, word: &str) -> bool {
@@ -487,23 +533,22 @@ fn code_only(source: &str) -> Vec<String> {
 }
 
 fn step_no_tests(root: &Path) -> Result<(), GateError> {
-    const BANNED: [&str; 4] = [
-        concat!("#[te", "st]"),
-        concat!("#[cfg(te", "st)]"),
-        concat!("#[tokio::te", "st]"),
-        concat!("prop", "test"),
-    ];
     for source in read_sources(root)? {
-        for (index, line) in source.lines.iter().enumerate() {
-            for pattern in BANNED {
-                if line.contains(pattern) {
-                    return Err(fail(
-                        &display(root, &source.path),
-                        index + 1,
-                        &format!("unit-test pattern `{pattern}` is banned"),
-                    ));
-                }
-            }
+        let code = code_only(&source.text);
+        if let Some((line, pattern)) = banned_test_attribute(&code) {
+            return Err(fail(
+                &display(root, &source.path),
+                line,
+                &format!("unit-test attribute `{pattern}` is banned"),
+            ));
+        }
+        let flat: String = code.join("\n");
+        if flat.contains(concat!("prop", "test")) {
+            return Err(fail(
+                &display(root, &source.path),
+                1,
+                "unit-test crate `proptest` is banned",
+            ));
         }
     }
     let crates = read_dir(&root.join("crates"), "crates/")?;
@@ -524,6 +569,70 @@ fn step_no_tests(root: &Path) -> Result<(), GateError> {
         return Err(fail(&display(root, path), 1, "no Go `_test.go` files"));
     }
     Ok(())
+}
+
+/// First banned test attribute in comment/string-free code, with its 1-based
+/// line. Whitespace is removed first, so `#[ test ]` and friends still match.
+fn banned_test_attribute(code: &[String]) -> Option<(usize, String)> {
+    let mut flat = String::new();
+    let mut ends: Vec<usize> = Vec::new();
+    for line in code {
+        for c in line.chars().filter(|c| !c.is_whitespace()) {
+            flat.push(c);
+        }
+        ends.push(flat.len());
+    }
+    let line_of = |pos: usize| {
+        ends.iter()
+            .position(|end| *end > pos)
+            .map_or(ends.len(), |index| index + 1)
+    };
+
+    for prefix in [
+        concat!("#[te", "st"),
+        concat!("#[tokio::te", "st"),
+        concat!("#[async_std::te", "st"),
+    ] {
+        if let Some(at) = flat.find(prefix) {
+            return Some((line_of(at), prefix.to_owned()));
+        }
+    }
+
+    for prefix in ["#[cfg(", "#[cfg_attr("] {
+        let mut from = 0;
+        while let Some(at) = next_match(&flat, prefix, from) {
+            from = at + 1;
+            let open = at + prefix.len() - 1;
+            let Some(close) = matching_paren(&flat, open) else {
+                continue;
+            };
+            let Some(args) = flat.get(open + 1..close) else {
+                continue;
+            };
+            if has_word(args, "test") {
+                return Some((line_of(at), format!("{prefix}...test...)")));
+            }
+        }
+    }
+    None
+}
+
+/// Index of the `)` that closes the `(` at `open`.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_i32;
+    for (offset, c) in text.get(open..)?.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn collect_named(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) -> Result<(), GateError> {
@@ -547,13 +656,15 @@ fn step_banned(root: &Path) -> Result<(), GateError> {
     ];
     const ALLOW_UNSAFE: &str = concat!("#[allow(unsafe", "_code)]");
     const CRATE_FORBID: &str = concat!("#![forbid(unsafe", "_code)]");
-    const UNSAFE_FILES: [&str; 2] = ["win32_job.rs", "linux_job.rs"];
+    const UNSAFE_FILES: [&str; 2] = [
+        "crates/provider-sidecar/src/win32_job.rs",
+        "crates/provider-sidecar/src/linux_job.rs",
+    ];
 
     for source in read_sources(root)? {
         let code = code_only(&source.text);
         let file = display(root, &source.path);
-        let file_name = source.path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-        let unsafe_allowed = UNSAFE_FILES.contains(&file_name);
+        let unsafe_allowed = UNSAFE_FILES.contains(&file.as_str());
         for (index, line) in code.iter().enumerate() {
             for pattern in BANNED {
                 if line.contains(pattern) {
@@ -571,7 +682,7 @@ fn step_banned(root: &Path) -> Result<(), GateError> {
                 continue;
             }
             if !unsafe_allowed {
-                return Err(fail(&file, index + 1, "`unsafe` is only allowed in win32_job.rs/linux_job.rs"));
+                return Err(fail(&file, index + 1, "`unsafe` is only allowed in crates/provider-sidecar/src/{win32_job,linux_job}.rs"));
             }
             if !safety_above(&source.lines, index) {
                 return Err(fail(
@@ -596,7 +707,9 @@ fn step_banned(root: &Path) -> Result<(), GateError> {
         let lib = dir.join("src/lib.rs");
         let root_file = if lib.is_file() { lib } else { dir.join("src/main.rs") };
         let text = fs::read_to_string(&root_file).map_err(|error| gate_io(&root_file.display().to_string(), error))?;
-        if !text.contains(CRATE_FORBID) {
+        // Comments must not satisfy the attribute: scan the stripped code.
+        let code: String = code_only(&text).join("\n");
+        if !code.contains(CRATE_FORBID) {
             return Err(fail(
                 &display(root, &root_file),
                 1,
