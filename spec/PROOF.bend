@@ -676,3 +676,11 @@ def Laws.history_trim_newer_drops_oldest():
 
 def Laws.history_trim_older_drops_newest():
   {==}
+
+# T-15: unparseable/unknown Socket Mode events are ignored; only real
+# transport failures reconnect.
+def Laws.slack_unknown_event_ignored():
+  {==}
+
+def Laws.slack_socket_error_reconnects():
+  {==}

@@ -3746,6 +3746,7 @@ name = "provider-slack"
 version = "0.1.0"
 dependencies = [
  "chat-core",
+ "serde_json",
  "slack-morphism",
  "thiserror 2.0.21",
  "tokio",
