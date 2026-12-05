@@ -83,6 +83,15 @@ ORDER BY ts DESC, id DESC
 LIMIT ?5
 "#;
 
+const AFTER_SQL: &str = r#"
+SELECT platform, room_id, id, ts, is_from_me, content_json, status
+FROM messages
+WHERE platform = ?1 AND room_id = ?2
+  AND (ts > ?3 OR (ts = ?3 AND id > ?4))
+ORDER BY ts ASC, id ASC
+LIMIT ?5
+"#;
+
 const AT_SQL: &str = r#"
 SELECT platform, room_id, id, ts, is_from_me, content_json, status
 FROM messages
@@ -175,11 +184,27 @@ impl Store {
     /// the SQL CASE (the `sql_status_guard` mirror) makes a stale status write a
     /// no-op too.
     ///
+    /// Returns whether this created a row. SQLite is the source of truth for
+    /// newness, so a redelivery of a message evicted from the RAM window still
+    /// reports `false` and cannot bump unread or toast again.
+    ///
     /// LAW: sql_status_guard_matches
-    pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<(), CoreError> {
+    pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<bool, CoreError> {
         let content_json = serde_json::to_string(message.content())
             .map_err(|error| CoreError::Json(error.to_string()))?;
         let is_from_me = if message.is_from_me() { 1_i64 } else { 0_i64 };
+        let existed: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE platform = ?1 AND room_id = ?2 AND id = ?3)",
+                params![
+                    message.platform().as_str(),
+                    message.room_id().as_str(),
+                    message.id().as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(store_err)?;
         self.conn
             .execute(
                 UPSERT_SQL,
@@ -195,7 +220,7 @@ impl Store {
                 ],
             )
             .map_err(store_err)?;
-        Ok(())
+        Ok(!existed)
     }
 
     /// Number of rows for one platform room. Used by the store smoke check.
@@ -253,6 +278,61 @@ impl Store {
         };
         messages.reverse();
         Ok(messages)
+    }
+
+    /// Window starting strictly after `after`, oldest-first. Downward paging.
+    pub fn page_after(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        after: (i64, &MessageId),
+        limit: u32,
+    ) -> Result<Vec<UnifiedMessage>, CoreError> {
+        let (timestamp, message_id) = after;
+        let mut statement = self.conn.prepare(AFTER_SQL).map_err(store_err)?;
+        let rows = statement
+            .query_map(
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    timestamp,
+                    message_id.as_str(),
+                    limit
+                ],
+                read_stored,
+            )
+            .map_err(store_err)?;
+        let stored = rows
+            .collect::<rusqlite::Result<Vec<StoredRow>>>()
+            .map_err(store_err)?;
+        decode_rows(stored)
+    }
+
+    /// Whether SQLite holds a row newer than `newest`. Exactly the AtLatest
+    /// condition for the RAM window.
+    pub fn has_newer(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        newest: (i64, &MessageId),
+    ) -> Result<bool, CoreError> {
+        let (timestamp, message_id) = newest;
+        self.conn
+            .query_row(
+                r#"SELECT EXISTS(
+                    SELECT 1 FROM messages
+                    WHERE platform = ?1 AND room_id = ?2
+                      AND (ts > ?3 OR (ts = ?3 AND id > ?4))
+                )"#,
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    timestamp,
+                    message_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(store_err)
     }
 
     /// Window ending at `at` (inclusive), oldest-first. Used when a search hit

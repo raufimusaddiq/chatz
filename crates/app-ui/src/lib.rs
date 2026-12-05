@@ -16,10 +16,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
-    MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
-    burst_individual, burst_summary, history_fetch_allowed, is_live_message, notify_decision,
-    toast_preview,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, HistoryShift, MessageContent,
+    MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store,
+    UnifiedMessage, WindowState, burst_individual, burst_summary, history_fetch_allowed,
+    is_live_message, notify_decision, notify_on_new_row, toast_preview, window_capacity,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
@@ -95,6 +95,8 @@ pub struct Ui {
     /// Room whose top visible row asked for an older page; loaded by `poll`
     /// off the render path so SQLite never blocks a frame.
     history_wanted: Option<(Platform, RoomId)>,
+    /// Room whose bottom visible row asked for the next newer page.
+    history_next_wanted: Option<(Platform, RoomId)>,
     /// Rooms with a provider `fetch_history` request outstanding (one max).
     history_in_flight: BTreeSet<(Platform, RoomId)>,
     /// Rooms whose SQLite history is exhausted; provider fallback may run.
@@ -249,6 +251,7 @@ fn headless_init() -> Ui {
         last_unread: 0,
         highlight: None,
         history_wanted: None,
+        history_next_wanted: None,
         history_in_flight: BTreeSet::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
@@ -266,15 +269,22 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
-        // so SQLite and RAM apply the same idempotent upsert. A failure must be
-        // visible: never discard it and never log message bodies.
+        // so SQLite and RAM apply the same idempotent upsert. SQLite reports
+        // whether the row was new; only that answer may bump unread or toast.
+        // A failure must be visible: never discard it and never log bodies.
+        let mut inserted: Option<bool> = None;
         if let ProviderEvent::MessageReceived { message } = &event
             && let Some(store) = s.store.as_ref()
-            && let Err(error) = store.upsert_message(message)
         {
-            let text = format!("store upsert failed: {error}");
-            eprintln!("chatmux: {text}");
-            s.store_error = Some(text);
+            match store.upsert_message(message) {
+                Ok(is_new_row) => inserted = Some(is_new_row),
+                Err(error) => {
+                    let text = format!("store upsert failed: {error}");
+                    eprintln!("chatmux: {text}");
+                    s.store_error = Some(text);
+                    inserted = Some(false);
+                }
+            }
         }
         // Provider history arrives as MessageReceived at/behind the live
         // watermark. The first one means the single in-flight fetch answered.
@@ -333,9 +343,21 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         }
         // `reduce` reports whether this message was a first delivery. A
         // redelivery/upsert therefore cannot toast again (notify_once_per_message).
-        let is_new = s.app.reduce(event);
+        let is_new = if let ProviderEvent::MessageReceived { message } = &event
+            && let Some(is_new_row) = inserted
+        {
+            s.app.reduce(AppAction::MessageArrived {
+                message: message.clone(),
+                is_new_row,
+            })
+        } else {
+            s.app.reduce(event)
+        };
         if let Some((active, live, message)) = incoming
-            && notify_decision(message.is_from_me(), active, s.muted, live, is_new)
+            && notify_on_new_row(
+                notify_decision(message.is_from_me(), active, s.muted, live, is_new),
+                is_new,
+            )
         {
             eligible.push(message);
         }
@@ -344,6 +366,10 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     // SQLite paging runs here, between frames, never inside `view`.
     if let Some((platform, room_id)) = s.history_wanted.take() {
         load_older(s, platform, room_id);
+        changed = true;
+    }
+    if let Some((platform, room_id)) = s.history_next_wanted.take() {
+        load_newer(s, platform, room_id);
         changed = true;
     }
     show_notifications(&s.app, &eligible);
@@ -485,6 +511,7 @@ fn init() -> Ui {
         last_unread: 0,
         highlight: None,
         history_wanted: None,
+        history_next_wanted: None,
         history_in_flight: BTreeSet::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
@@ -550,6 +577,15 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
         .room(platform, &room_id)
         .and_then(|state| state.messages().next())
         .map(|message| (message.timestamp(), message.id().clone()));
+    let newest = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().last())
+        .map(|message| (message.timestamp(), message.id().clone()));
+    let current_len = s
+        .app
+        .room(platform, &room_id)
+        .map_or(0, |state| state.messages().count());
     let before = cursor.as_ref().map(|(timestamp, id)| (*timestamp, id));
     let page = match s.store.as_ref() {
         Some(_) if !s.history_exhausted.contains(&key) => {
@@ -569,11 +605,23 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if let Some(messages) = page
         && !messages.is_empty()
     {
+        // The newest row survives an older page only while the merged window
+        // fits under the cap; an overflowing shift moves AtLatest to Shifted.
+        let at_latest = current_len.saturating_add(messages.len()) <= window_capacity()
+            && newest.as_ref().is_some_and(|(timestamp, id)| {
+                s.store.as_ref().is_some_and(|store| {
+                    store
+                        .has_newer(platform, &room_id, (*timestamp, id))
+                        .is_ok_and(|newer| !newer)
+                })
+            });
         s.history_in_flight.remove(&key);
         s.app.reduce(AppAction::HistoryLoaded {
             platform,
             room_id,
             messages,
+            shift: HistoryShift::Older,
+            at_latest,
         });
         return;
     }
@@ -591,6 +639,72 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
         if let Some(id) = oldest {
             s.history_fetch_cursor.insert(key, id);
         }
+    }
+}
+
+/// Loads the next newer SQLite page while shifted, trimming the oldest end.
+/// When no newer row remains, the reducer returns the window to AtLatest.
+fn load_newer(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let Some(newest) = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().last())
+        .map(|message| (message.timestamp(), message.id().clone()))
+    else {
+        jump_to_latest(s);
+        return;
+    };
+    let page = match s.store.as_ref() {
+        Some(store) => {
+            store.page_after(platform, &room_id, (newest.0, &newest.1), HISTORY_PAGE)
+        }
+        None => return,
+    };
+    match page {
+        Ok(messages) => {
+            let candidate = messages
+                .last()
+                .map_or(newest, |message| (message.timestamp(), message.id().clone()));
+            let at_latest = s.store.as_ref().is_some_and(|store| {
+                store
+                    .has_newer(platform, &room_id, (candidate.0, &candidate.1))
+                    .is_ok_and(|newer| !newer)
+            });
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id,
+                messages,
+                shift: HistoryShift::Newer,
+                at_latest,
+            });
+        }
+        Err(error) => s.store_error = Some(format!("history page failed: {error}")),
+    }
+}
+
+/// Reloads the newest SQLite page and returns the window to AtLatest. The "N
+/// new" pill and search jumps both use this path.
+fn jump_to_latest(s: &mut Ui) {
+    let Some((platform, room_id)) = s.selected.clone() else {
+        return;
+    };
+    let page = s
+        .store
+        .as_ref()
+        .map(|store| store.page_before(platform, &room_id, None, HISTORY_PAGE));
+    match page {
+        Some(Ok(messages)) => {
+            s.history_next_wanted = None;
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id,
+                messages,
+                shift: HistoryShift::JumpToLatest,
+                at_latest: true,
+            });
+        }
+        Some(Err(error)) => s.store_error = Some(format!("history jump failed: {error}")),
+        None => {}
     }
 }
 
@@ -645,10 +759,19 @@ fn ensure_message_loaded(
         .map(|store| store.page_at(platform, room_id, at, HISTORY_PAGE));
     match page {
         Some(Ok(messages)) if !messages.is_empty() => {
+            let at_latest = messages.last().is_some_and(|newest| {
+                s.store.as_ref().is_some_and(|store| {
+                    store
+                        .has_newer(platform, room_id, (newest.timestamp(), newest.id()))
+                        .is_ok_and(|newer| !newer)
+                })
+            });
             s.app.reduce(AppAction::HistoryLoaded {
                 platform,
                 room_id: room_id.clone(),
                 messages,
+                shift: HistoryShift::JumpToLatest,
+                at_latest,
             });
         }
         Some(Err(error)) => s.store_error = Some(format!("history jump failed: {error}")),
@@ -1849,7 +1972,11 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     let loading_history = room_key
         .as_ref()
         .is_some_and(|key| s.history_in_flight.contains(key));
+    let pending_new = selected
+        .and_then(|room| s.app.room(room.platform, &room.id))
+        .map_or(0, chat_core::RoomState::pending_new);
     let empty = messages.is_empty();
+    let message_count = messages.len();
     let row_keys = messages.clone();
     let rows = messages;
     let mut body = col()
@@ -1910,18 +2037,54 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         )
                         // The first visible row is the oldest: reaching it asks
                         // `poll` to page SQLite, off the render path.
-                        .on_visible_rows(|s: &mut Ui, range| {
-                            if range.start == 0
-                                && let Some(selected) = s.selected.clone()
-                                && !s.history_in_flight.contains(&selected)
-                            {
+                        .on_visible_rows(move |s: &mut Ui, range| {
+                            let Some(selected) = s.selected.clone() else {
+                                return false;
+                            };
+                            if s.history_in_flight.contains(&selected) {
+                                return false;
+                            }
+                            if range.start == 0 {
                                 s.history_wanted = Some(selected);
+                                return true;
+                            }
+                            if range.end >= message_count
+                                && s.app
+                                    .room(selected.0, &selected.1)
+                                    .is_some_and(|state| {
+                                        state.window_state() == WindowState::Shifted
+                                    })
+                            {
+                                s.history_next_wanted = Some(selected);
                                 return true;
                             }
                             false
                         })
                 }),
-        )
+        );
+    if pending_new > 0 {
+        body = body.child(
+            row()
+                .key("new-messages-pill")
+                .role("button")
+                .label(format!("{pending_new} new messages"))
+                .w_full()
+                .h(30.0)
+                .center()
+                .fill(tok::accent(0, true))
+                .hover(t.hover)
+                .on_press_tx(move |s: &mut Ui, tx| {
+                    jump_to_latest(s);
+                    tx.scroll_to_bottom("messages-scroll");
+                })
+                .child(
+                    text(format!("{pending_new} new messages ↓"))
+                        .font(type_::LABEL)
+                        .color(rune::Color::WHITE),
+                ),
+        );
+    }
+    body = body
         .child(
             row()
                 .key("composer-bar")

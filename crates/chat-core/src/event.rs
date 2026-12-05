@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 
+/// Which way a loaded page moves the RAM window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryShift {
+    /// Older page: window shifts toward the past and drops its newest entries.
+    Older,
+    /// Newer page: window shifts toward now and drops its oldest entries.
+    Newer,
+    /// Search jump: replace the window with the newest SQLite page.
+    JumpToLatest,
+}
+
 /// Authentication lifecycle, one value per platform slot (L5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,12 +94,22 @@ pub enum AppAction {
         platform: Platform,
         input: AuthInput,
     },
-    /// One older SQLite page for a room, loaded when the user scrolls to the
-    /// top (BLUEPRINT 7D). History never changes unread and never duplicates.
+    /// A message the store already persisted, with SQLite's answer to "was
+    /// this row newly inserted?". Only `is_new_row` may bump unread or toast.
+    MessageArrived {
+        message: UnifiedMessage,
+        is_new_row: bool,
+    },
+    /// One SQLite page for a room, loaded when the user scrolls up, scrolls
+    /// back down, or jumps to latest (BLUEPRINT 7D). History never changes
+    /// unread and never duplicates.
     HistoryLoaded {
         platform: Platform,
         room_id: RoomId,
         messages: Vec<UnifiedMessage>,
+        shift: HistoryShift,
+        /// For `Newer`: no newer SQLite row remains, so the window is AtLatest.
+        at_latest: bool,
     },
 }
 

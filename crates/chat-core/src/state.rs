@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::auth::{can_send, next_auth};
-use crate::event::{AppAction, AuthState, ProviderEvent};
+use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
 
@@ -49,6 +49,80 @@ fn history_unread(current: u32) -> u32 {
 /// LAW: history_fetch_when_idle
 pub fn history_fetch_allowed(in_flight: bool) -> bool {
     !in_flight
+}
+
+/// Whether the RAM window sits at the newest row or has been shifted into
+/// history. Mirrors `HistoryWindow` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowState {
+    /// The window ends at the newest SQLite row.
+    #[default]
+    AtLatest,
+    /// The window was paged up and no longer reaches the newest row.
+    Shifted,
+}
+
+/// A live message enters the RAM window only while it is at its latest edge.
+/// Mirrors `live_enters_window`.
+///
+/// LAW: history_latest_live_shown
+/// LAW: history_shifted_live_hidden
+pub fn live_enters_window(state: WindowState) -> bool {
+    state == WindowState::AtLatest
+}
+
+/// A shifted window counts a new incoming message for the "N new" pill; a
+/// latest window never shows the pill. Mirrors `pill_increments`.
+///
+/// LAW: history_shifted_new_pills
+/// LAW: history_pill_ignores_old
+/// LAW: history_latest_no_pill
+pub fn pill_increments(state: WindowState, is_new_row: bool, is_from_me: bool) -> bool {
+    state == WindowState::Shifted && is_new_row && !is_from_me
+}
+
+/// Newness comes from SQLite, never from RAM-window presence. Mirrors
+/// `next_unread_row`: a redelivery of an evicted row cannot bump unread.
+///
+/// LAW: unread_only_on_new_row
+/// LAW: unread_new_row_increments
+pub fn next_unread_row(current: u32, is_from_me: bool, is_new_row: bool) -> u32 {
+    if is_new_row {
+        next_unread(current, is_from_me)
+    } else {
+        current
+    }
+}
+
+/// The toast gate additionally requires SQLite to have inserted a new row.
+/// Mirrors `notify_on_new_row`.
+///
+/// LAW: notify_only_on_new_row
+/// LAW: notify_new_row_toasts
+pub fn notify_on_new_row(decided: bool, is_new_row: bool) -> bool {
+    decided && is_new_row
+}
+
+/// State after a newer page: AtLatest only when no newer SQLite row remains.
+/// Mirrors `window_state_for_has_newer`.
+///
+/// LAW: history_latest_when_none_newer
+/// LAW: history_shifted_when_newer
+pub fn window_state_for_has_newer(has_newer: bool) -> WindowState {
+    if has_newer {
+        WindowState::Shifted
+    } else {
+        WindowState::AtLatest
+    }
+}
+
+/// Only the two window edges are ever trimmed, never the middle, so a shifted
+/// window cannot grow a hole. Mirrors `window_trim_side`.
+///
+/// LAW: history_trim_older_drops_newest
+/// LAW: history_trim_newer_drops_oldest
+pub fn window_trim_side(drop_oldest: bool) -> bool {
+    drop_oldest
 }
 
 /// L6 ordering key: `(timestamp, message id)`, same as `Key` in spec/LAWS.bend.
@@ -159,6 +233,10 @@ pub struct RoomState {
     /// Highest key evicted by the RAM window. A replay at or below this key is
     /// history, not a fresh arrival, so it never bumps unread again.
     watermark: Option<(i64, MessageId)>,
+    /// AtLatest or Shifted into older history (T-13).
+    window: WindowState,
+    /// New incoming messages that arrived while shifted and are not in RAM.
+    pending_new: u32,
 }
 
 impl RoomState {
@@ -171,6 +249,15 @@ impl RoomState {
         self.unread_count
     }
 
+    pub fn window_state(&self) -> WindowState {
+        self.window
+    }
+
+    /// New incoming messages waiting below a shifted window ("N new" pill).
+    pub fn pending_new(&self) -> u32 {
+        self.pending_new
+    }
+
     /// L2: re-delivery of the same id updates the existing entry (moving it if
     /// its timestamp changed) and never creates a duplicate. L3: only a newly
     /// seen incoming message bumps unread, and only if it is newer than the
@@ -181,15 +268,28 @@ impl RoomState {
     ///
     /// LAW: upsert_idempotent_present
     /// LAW: upsert_idempotent_absent
-    pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage) -> bool {
+    pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage, is_new_row: bool) -> bool {
         let id = message.id().clone();
         let key = (message.timestamp(), id.clone());
         let is_from_me = message.is_from_me();
 
+        // SQLite decides newness: a redelivery of a row trimmed from the
+        // newest end reports false, so it cannot bump unread or toast again.
+        let is_new = is_new_row && self.is_newer_than_watermark(&key);
+        self.unread_count = next_unread_row(self.unread_count, is_from_me, is_new);
+        if pill_increments(self.window, is_new, is_from_me) {
+            self.pending_new = self.pending_new.saturating_add(1);
+        }
+
+        // A shifted window does not take live messages into RAM; they are
+        // already persisted, and the pill counts them until the user returns.
+        if !live_enters_window(self.window) {
+            return is_new;
+        }
+
         // On an existing id, refresh only payload fields and offer the incoming
         // status to the monotonic transition (never assign it). A replay must
         // not regress Read/Delivered/Sent (L1); it may only move forward.
-        let existed = contains_key(&self.index, &id);
         let previous = self
             .index
             .remove(&id)
@@ -208,24 +308,62 @@ impl RoomState {
         insert_message(&mut self.messages, key.clone(), stored);
         self.index.insert(id, key.0);
 
-        let is_new = !existed && self.is_newer_than_watermark(&key);
-        if is_new {
-            self.unread_count = next_unread(self.unread_count, is_from_me);
-        }
-
         self.prune_window();
         is_new
     }
 
-    /// L3/L6/L2: merge one older SQLite page into the RAM window. Unread is
-    /// untouched, insertion is the same idempotent ordered map, and the window
-    /// shifts upward by dropping its newest entries when the page overflows it.
-    pub(crate) fn apply_history(&mut self, messages: Vec<UnifiedMessage>) {
-        for message in messages {
-            insert_history(&mut self.messages, &mut self.index, message);
-        }
+    /// L2 presence, used by the reducer to derive newness for events that did
+    /// not come through the store (seeds). Mirrors `contains_msg`.
+    pub(crate) fn contains(&self, id: &MessageId) -> bool {
+        contains_key(&self.index, id)
+    }
+
+    /// L3/L6/L2: merge one SQLite page into the RAM window. Unread is
+    /// untouched. An older page shifts the window up and drops its newest
+    /// entries; a newer page drops its oldest; a jump replaces the window with
+    /// the newest page, so it is AtLatest exactly when no newer row remains.
+    pub(crate) fn apply_history(
+        &mut self,
+        messages: Vec<UnifiedMessage>,
+        shift: HistoryShift,
+        at_latest: bool,
+    ) {
         self.unread_count = history_unread(self.unread_count);
-        self.trim_window(false);
+        match shift {
+            HistoryShift::Older => {
+                for message in messages {
+                    insert_history(&mut self.messages, &mut self.index, message);
+                }
+                self.window = window_state_for_has_newer(!at_latest);
+                if at_latest {
+                    self.pending_new = 0;
+                }
+                // Older pages overflow by dropping the newest edge.
+                self.trim_window(false);
+            }
+            HistoryShift::Newer => {
+                for message in messages {
+                    insert_history(&mut self.messages, &mut self.index, message);
+                }
+                self.window = window_state_for_has_newer(!at_latest);
+                if at_latest {
+                    self.pending_new = 0;
+                }
+                self.trim_window(true);
+            }
+            HistoryShift::JumpToLatest => {
+                self.messages.clear();
+                self.index.clear();
+                for message in messages {
+                    insert_history(&mut self.messages, &mut self.index, message);
+                }
+                self.window = window_state_for_has_newer(!at_latest);
+                if at_latest {
+                    self.pending_new = 0;
+                }
+                self.trim_window(true);
+            }
+        }
     }
 
     /// L1: late/duplicate status events go through `advance_status`, so they can
@@ -255,7 +393,7 @@ impl RoomState {
     fn trim_window(&mut self, drop_oldest: bool) {
         let target = window_trim_len(self.messages.len());
         while self.messages.len() > target {
-            let evicted = if drop_oldest {
+            let evicted = if window_trim_side(drop_oldest) {
                 self.messages.keys().next().cloned()
             } else {
                 self.messages.keys().next_back().cloned()
@@ -323,15 +461,27 @@ impl AppState {
                 slot.auth = next_auth(slot.auth, &input);
                 false
             }
+            AppAction::MessageArrived {
+                message,
+                is_new_row,
+            } => {
+                let key = (message.platform(), message.room_id().clone());
+                self.room_states
+                    .entry(key)
+                    .or_default()
+                    .apply_incoming(message, is_new_row)
+            }
             AppAction::HistoryLoaded {
                 platform,
                 room_id,
                 messages,
+                shift,
+                at_latest,
             } => {
                 self.room_states
                     .entry((platform, room_id))
                     .or_default()
-                    .apply_history(messages);
+                    .apply_history(messages, shift, at_latest);
                 false
             }
             AppAction::Provider(event) => self.reduce_event(event),
@@ -360,11 +510,12 @@ impl AppState {
                 false
             }
             ProviderEvent::MessageReceived { message } => {
+                // Events not routed through the store (seeds) fall back to RAM
+                // presence for newness; production uses AppAction::MessageArrived.
                 let key = (message.platform(), message.room_id().clone());
-                self.room_states
-                    .entry(key)
-                    .or_default()
-                    .apply_incoming(message)
+                let room = self.room_states.entry(key).or_default();
+                let is_new_row = !room.contains(message.id());
+                room.apply_incoming(message, is_new_row)
             }
             ProviderEvent::MessageStatusUpdated {
                 platform,

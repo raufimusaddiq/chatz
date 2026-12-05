@@ -636,3 +636,43 @@ def Laws.history_fetch_one_in_flight():
 
 def Laws.history_fetch_when_idle():
   {==}
+
+# T-13 fix: store-decided newness, window state, edge trimming.
+def Laws.unread_only_on_new_row(curr, is_from_me):
+  {==}
+
+def Laws.unread_new_row_increments(curr):
+  {==}
+
+def Laws.notify_only_on_new_row(decided):
+  {==}
+
+def Laws.notify_new_row_toasts():
+  {==}
+
+def Laws.history_latest_live_shown():
+  {==}
+
+def Laws.history_shifted_live_hidden():
+  {==}
+
+def Laws.history_shifted_new_pills():
+  {==}
+
+def Laws.history_pill_ignores_old():
+  {==}
+
+def Laws.history_latest_no_pill():
+  {==}
+
+def Laws.history_latest_when_none_newer():
+  {==}
+
+def Laws.history_shifted_when_newer():
+  {==}
+
+def Laws.history_trim_newer_drops_oldest():
+  {==}
+
+def Laws.history_trim_older_drops_newest():
+  {==}

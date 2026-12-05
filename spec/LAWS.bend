@@ -1375,3 +1375,126 @@ law history_fetch_one_in_flight:
 
 law history_fetch_when_idle:
   {history_fetch_allowed(False{}) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-13 fix: SQLite decides newness; the window is AtLatest or Shifted
+# ---------------------------------------------------------------------------
+# A message evicted from the newest end and later redelivered is not a new
+# SQLite row, so it must not bump unread or toast again. Newness comes from the
+# store, never from RAM-window presence. Rust counterparts:
+# chat_core::state::{next_unread_row, notify_on_new_row}, called from
+# RoomState::apply_incoming and app_ui::poll.
+
+def next_unread_row(curr: Nat, is_from_me: Bool, is_new_row: Bool) -> Nat:
+  match is_new_row:
+    case True{}:
+      next_unread(curr, is_from_me)
+    case False{}:
+      curr
+
+law unread_only_on_new_row:
+  for curr: Nat
+  for is_from_me: Bool
+  {next_unread_row(curr, is_from_me, False{}) == curr : Nat}
+
+law unread_new_row_increments:
+  for curr: Nat
+  {next_unread_row(curr, False{}, True{}) == next_unread(curr, False{}) : Nat}
+
+def notify_on_new_row(decided: Bool, is_new_row: Bool) -> Bool:
+  match is_new_row:
+    case True{}:
+      decided
+    case False{}:
+      False{}
+
+law notify_only_on_new_row:
+  for decided: Bool
+  {notify_on_new_row(decided, False{}) == False{} : Bool}
+
+law notify_new_row_toasts:
+  {notify_on_new_row(True{}, True{}) == True{} : Bool}
+
+# The RAM window is a state: AtLatest ends at the newest SQLite row; Shifted
+# has been paged up. In Shifted a live incoming message is persisted and
+# counted, but stays out of RAM; the UI shows an "N new" pill. In AtLatest it
+# enters RAM as today. Rust counterparts: chat_core::state::{WindowState,
+# live_enters_window, pill_increments}, called from RoomState::apply_incoming.
+
+type HistoryWindow is Data:
+  AtLatest{}
+  Shifted{}
+
+def live_enters_window(w: HistoryWindow) -> Bool:
+  match w:
+    case AtLatest{}:
+      True{}
+    case Shifted{}:
+      False{}
+
+law history_latest_live_shown:
+  {live_enters_window(AtLatest{}) == True{} : Bool}
+
+law history_shifted_live_hidden:
+  {live_enters_window(Shifted{}) == False{} : Bool}
+
+def pill_increments(w: HistoryWindow, is_new_row: Bool, is_from_me: Bool) -> Bool:
+  match w:
+    case AtLatest{}:
+      False{}
+    case Shifted{}:
+      match is_new_row:
+        case False{}:
+          False{}
+        case True{}:
+          match is_from_me:
+            case True{}:
+              False{}
+            case False{}:
+              True{}
+
+law history_shifted_new_pills:
+  {pill_increments(Shifted{}, True{}, False{}) == True{} : Bool}
+
+law history_pill_ignores_old:
+  {pill_increments(Shifted{}, False{}, False{}) == False{} : Bool}
+
+law history_latest_no_pill:
+  {pill_increments(AtLatest{}, True{}, False{}) == False{} : Bool}
+
+# Downward paging ends AtLatest exactly when SQLite has no row newer than the
+# window's newest. Rust counterpart: window_state_for_has_newer, called from
+# RoomState::apply_history.
+
+def window_state_for_has_newer(has_newer: Bool) -> HistoryWindow:
+  match has_newer:
+    case True{}:
+      Shifted{}
+    case False{}:
+      AtLatest{}
+
+law history_latest_when_none_newer:
+  {window_state_for_has_newer(False{}) == AtLatest{} : HistoryWindow}
+
+law history_shifted_when_newer:
+  {window_state_for_has_newer(True{}) == Shifted{} : HistoryWindow}
+
+# Contiguity: a window only ever loses one of its edges, never a middle row.
+# Rust counterpart: window_trim_side, called from RoomState::trim_window.
+
+type TrimSide is Data:
+  Oldest{}
+  Newest{}
+
+def window_trim_side(drop_oldest: Bool) -> TrimSide:
+  match drop_oldest:
+    case True{}:
+      Oldest{}
+    case False{}:
+      Newest{}
+
+law history_trim_newer_drops_oldest:
+  {window_trim_side(True{}) == Oldest{} : TrimSide}
+
+law history_trim_older_drops_newest:
+  {window_trim_side(False{}) == Newest{} : TrimSide}
