@@ -8,8 +8,10 @@
 //! \`ConnectedToken\` (L4). Session data and API credentials live in the app data
 //! directory, never in the repository.
 
+pub mod session;
+
+use crate::session::FileSession;
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,14 +24,10 @@ use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStre
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::sender::{SenderPool, UpdatesConfiguration};
-use grammers_client::session::types::{
-    ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
-};
-use grammers_client::session::{BoxFuture, Session, SessionData};
+use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError};
-use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 /// Bounded provider -> UI channel and UI -> provider command channel.
@@ -163,8 +161,81 @@ fn validate_credentials(
     Ok((api_id, hash.to_owned()))
 }
 
+/// Pair presence for one credential source. Rust mirror of `CredPair` in
+/// `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredPair {
+    Absent,
+    Half,
+    Present,
+}
+
+/// Winning source (or the half/none errors). Rust mirror of `CredResolution`
+/// in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredResolution {
+    None,
+    Half,
+    Env,
+    File,
+    Baked,
+}
+
+/// One-to-one Rust mirror of `resolve_source` in `spec/LAWS.bend`.
+/// Laws: `cred_env_wins`, `cred_file_beats_baked`, `cred_baked_last_resort`,
+/// `cred_env_half_is_error`, `cred_file_half_is_error`,
+/// `cred_baked_half_is_error`, `cred_none_missing`.
+fn resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution {
+    match env {
+        CredPair::Present => CredResolution::Env,
+        CredPair::Half => CredResolution::Half,
+        CredPair::Absent => match file {
+            CredPair::Present => CredResolution::File,
+            CredPair::Half => CredResolution::Half,
+            CredPair::Absent => match baked {
+                CredPair::Present => CredResolution::Baked,
+                CredPair::Half => CredResolution::Half,
+                CredPair::Absent => CredResolution::None,
+            },
+        },
+    }
+}
+
+fn pair_of(id: bool, hash: bool) -> CredPair {
+    match (id, hash) {
+        (true, true) => CredPair::Present,
+        (false, false) => CredPair::Absent,
+        _ => CredPair::Half,
+    }
+}
+
+/// Presence of the two JSON keys in `telegram.json`. A JSON object with both
+/// keys is Present, exactly one key is Half (law `cred_file_half_is_error`), and
+/// an unreadable shape stays Present so the parse in the File arm reports the
+/// real syntax/strictness error.
+fn file_presence(raw: Option<&str>) -> CredPair {
+    match raw {
+        None => CredPair::Absent,
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => {
+                let id = value.get("api_id").is_some();
+                let hash = value.get("api_hash").is_some();
+                match (id, hash) {
+                    (true, true) => CredPair::Present,
+                    (false, false) => CredPair::Present,
+                    _ => CredPair::Half,
+                }
+            }
+            Err(_) => CredPair::Present,
+        },
+    }
+}
+
 /// Credential order: runtime env, then the app-data file, then the values baked
 /// into the binary. Env and file are developer overrides; end users have none.
+///
+/// The branch selection is `resolve_source` above, the Rust mirror of
+/// `spec/LAWS.bend`.
 ///
 /// Inputs are explicit so the smoke can prove the order with fake values
 /// without mutating the process environment.
@@ -174,33 +245,59 @@ pub fn resolve_credentials(
     baked: Option<(&str, &str)>,
 ) -> Result<(i32, String), TelegramError> {
     let env_value = |key: &str| env(key).filter(|value| !value.trim().is_empty());
-    match (env_value("TG_API_ID"), env_value("TG_API_HASH")) {
-        (Some(id), Some(hash)) => {
-            return validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH");
-        }
-        (None, None) => {}
-        _ => {
-            return Err(TelegramError::Config(String::from(
-                "set both TG_API_ID and TG_API_HASH, or neither",
-            )));
-        }
-    }
+    let env_id = env_value("TG_API_ID");
+    let env_hash = env_value("TG_API_HASH");
+    let env_pair = pair_of(env_id.is_some(), env_hash.is_some());
 
-    let path = data_dir.join("telegram.json");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => {
+    // Only consult the file when env cannot win, so an env override still
+    // works even when telegram.json is missing or unreadable.
+    let file_raw = if env_pair == CredPair::Absent {
+        match std::fs::read_to_string(data_dir.join("telegram.json")) {
+            Ok(raw) => Some(raw),
+            // No override file: fall through to the build-time pair.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(TelegramError::Io(error.to_string())),
+        }
+    } else {
+        None
+    };
+    // A file with both keys is Present, exactly one key is Half
+    // (`cred_file_half_is_error`), and a malformed file stays Present so the
+    // parse in the File arm reports the real error.
+    let file_pair = file_presence(file_raw.as_deref());
+    let baked_pair = if baked.is_some() {
+        CredPair::Present
+    } else {
+        CredPair::Absent
+    };
+
+    match resolve_source(env_pair, file_pair, baked_pair) {
+        CredResolution::Env => match (env_id, env_hash) {
+            (Some(id), Some(hash)) => validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH"),
+            // The Half arm below owns this case; keep a clear error if the
+            // mirror ever changes.
+            _ => Err(TelegramError::Config(String::from(
+                "set both TG_API_ID and TG_API_HASH, or neither",
+            ))),
+        },
+        CredResolution::File => {
+            let raw = file_raw.ok_or_else(|| {
+                TelegramError::Config(String::from("telegram.json: file disappeared"))
+            })?;
             let file: FileConfig = serde_json::from_str(&raw)
                 .map_err(|error| TelegramError::Config(format!("telegram.json: {error}")))?;
-            return validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json");
+            validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json")
         }
-        // No override file: fall through to the build-time pair.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(TelegramError::Io(error.to_string())),
-    }
-
-    match baked {
-        Some((id, hash)) => validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH"),
-        None => Err(TelegramError::MissingCredentials),
+        CredResolution::Baked => match baked {
+            Some((id, hash)) => {
+                validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH")
+            }
+            None => Err(TelegramError::MissingCredentials),
+        },
+        CredResolution::Half => Err(TelegramError::Config(String::from(
+            "an incomplete credential source: set both values (TG_API_ID/TG_API_HASH, telegram.json api_id/api_hash, or the baked pair)",
+        ))),
+        CredResolution::None => Err(TelegramError::MissingCredentials),
     }
 }
 
@@ -309,195 +406,6 @@ struct AuthSession {
     login: Option<LoginToken>,
     password: Option<PasswordToken>,
     pending_connect: bool,
-}
-
-/// Errors from the small JSON session file.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionFileError {
-    #[error("session lock poisoned")]
-    Poisoned,
-    #[error("session io: {0}")]
-    Io(String),
-    #[error("session json: {0}")]
-    Json(String),
-}
-
-/// Serializable snapshot of everything grammers needs to resume a login.
-#[derive(Serialize, Deserialize)]
-struct SessionSnapshot {
-    home_dc: i32,
-    dc_options: Vec<DcOption>,
-    peer_infos: Vec<PeerInfo>,
-    updates_state: UpdatesState,
-}
-
-// DcOption carries the MTProto auth key. Never expose it through Debug.
-impl std::fmt::Debug for SessionSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionSnapshot")
-            .field("home_dc", &self.home_dc)
-            .field("dc_options", &"<redacted>")
-            .field("peer_infos", &self.peer_infos.len())
-            .finish()
-    }
-}
-
-impl Default for SessionSnapshot {
-    fn default() -> Self {
-        Self::from(SessionData::default())
-    }
-}
-
-impl From<SessionData> for SessionSnapshot {
-    fn from(data: SessionData) -> Self {
-        Self {
-            home_dc: data.home_dc,
-            dc_options: data.dc_options.into_values().collect(),
-            peer_infos: data.peer_infos.into_values().collect(),
-            updates_state: data.updates_state,
-        }
-    }
-}
-
-/// File-backed session. grammers' SQLite storage pulls a second bundled libsql
-/// SQLite into the binary, which collides at link time with chat-core's
-/// rusqlite. A JSON snapshot of the same `SessionData` avoids that and still
-/// survives a restart; it lives beside the config and is gitignored.
-#[derive(Debug)]
-struct FileSession {
-    path: PathBuf,
-    data: Mutex<SessionSnapshot>,
-}
-
-impl FileSession {
-    fn open(path: PathBuf) -> Result<Self, SessionFileError> {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|error| SessionFileError::Json(error.to_string()))?,
-            // A missing file is a fresh login. Any other read error (locked,
-            // permission denied, ...) must fail loudly: treating it as empty
-            // would let the next persist overwrite the real session and lose
-            // the login.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                SessionSnapshot::default()
-            }
-            Err(error) => return Err(SessionFileError::Io(error.to_string())),
-        };
-        Ok(Self {
-            path,
-            data: Mutex::new(data),
-        })
-    }
-
-    /// Crash-safe replace: write a sibling temp file, fsync it, then rename
-    /// over the target. rename replaces atomically on Windows, so a crash
-    /// leaves either the old session or the new one, never a truncated key.
-    fn persist(&self, data: &SessionSnapshot) -> Result<(), SessionFileError> {
-        let raw =
-            serde_json::to_vec(data).map_err(|error| SessionFileError::Json(error.to_string()))?;
-        let tmp = self.path.with_extension("session.tmp");
-        {
-            let mut file = std::fs::File::create(&tmp)
-                .map_err(|error| SessionFileError::Io(error.to_string()))?;
-            file.write_all(&raw)
-                .map_err(|error| SessionFileError::Io(error.to_string()))?;
-            file.sync_all()
-                .map_err(|error| SessionFileError::Io(error.to_string()))?;
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|error| SessionFileError::Io(error.to_string()))
-    }
-}
-
-impl Session for FileSession {
-    type Error = SessionFileError;
-
-    fn home_dc_id(&self) -> Result<i32, SessionFileError> {
-        Ok(self
-            .data
-            .lock()
-            .map_err(|_| SessionFileError::Poisoned)?
-            .home_dc)
-    }
-
-    fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, Result<(), SessionFileError>> {
-        Box::pin(async move {
-            let mut data = self.data.lock().map_err(|_| SessionFileError::Poisoned)?;
-            data.home_dc = dc_id;
-            self.persist(&data)
-        })
-    }
-
-    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, SessionFileError> {
-        Ok(self
-            .data
-            .lock()
-            .map_err(|_| SessionFileError::Poisoned)?
-            .dc_options
-            .iter()
-            .find(|option| option.id == dc_id)
-            .cloned())
-    }
-
-    fn set_dc_option(&self, dc_option: &DcOption) -> BoxFuture<'_, Result<(), SessionFileError>> {
-        let option = dc_option.clone();
-        Box::pin(async move {
-            let mut data = self.data.lock().map_err(|_| SessionFileError::Poisoned)?;
-            data.dc_options.retain(|known| known.id != option.id);
-            data.dc_options.push(option);
-            self.persist(&data)
-        })
-    }
-
-    fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, SessionFileError>> {
-        Box::pin(async move {
-            let data = self.data.lock().map_err(|_| SessionFileError::Poisoned)?;
-            Ok(data
-                .peer_infos
-                .iter()
-                .find(|info| info.id() == peer)
-                .cloned())
-        })
-    }
-
-    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), SessionFileError>> {
-        Box::pin(async move {
-            let mut data = self.data.lock().map_err(|_| SessionFileError::Poisoned)?;
-            data.peer_infos.retain(|known| known.id() != peer.id());
-            data.peer_infos.push(peer);
-            self.persist(&data)
-        })
-    }
-
-    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState, SessionFileError>> {
-        Box::pin(async move {
-            Ok(self
-                .data
-                .lock()
-                .map_err(|_| SessionFileError::Poisoned)?
-                .updates_state
-                .clone())
-        })
-    }
-
-    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), SessionFileError>> {
-        Box::pin(async move {
-            let mut data = self.data.lock().map_err(|_| SessionFileError::Poisoned)?;
-            match update {
-                UpdateState::All(state) => data.updates_state = state,
-                UpdateState::Primary { pts, date, seq } => {
-                    data.updates_state.pts = pts;
-                    data.updates_state.date = date;
-                    data.updates_state.seq = seq;
-                }
-                UpdateState::Secondary { qts } => data.updates_state.qts = qts,
-                UpdateState::Channel { id, pts } => {
-                    data.updates_state.channels.retain(|state| state.id != id);
-                    data.updates_state.channels.push(ChannelState { id, pts });
-                }
-            }
-            self.persist(&data)
-        })
-    }
 }
 
 /// Drive the provider until the UI drops its handle.

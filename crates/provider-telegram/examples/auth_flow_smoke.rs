@@ -121,6 +121,17 @@ fn config_order_checks() -> Result<(), Box<dyn Error>> {
         "Debug must redact the api hash",
     )?;
 
+    // 8. A half telegram.json is a clear config error (cred_file_half_is_error).
+    let half_file = scratch_dir("half-file");
+    write_config(&half_file)?;
+    fs::write(half_file.join("telegram.json"), r#"{"api_id":123}"#)?;
+    match resolve_credentials(&half_file, none, None) {
+        Err(TelegramError::Config(message)) if message.contains("both") => {}
+        other => {
+            return Err(format!("half telegram.json must be a config error, got {other:?}").into());
+        }
+    }
+
     Ok(())
 }
 
