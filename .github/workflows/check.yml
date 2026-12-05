@@ -102,14 +102,18 @@ jobs:
             throw "MSYS2 pacman not found at $msys (expected on windows-latest)"
           }
           if (-not (Test-Path "$bin\as.exe")) {
-            & "$msys\usr\bin\bash.exe" -lc @'
-              set -e
-              for repo in mingw32 mingw64 ucrt64 clang64 clangarm64; do
-                printf 'Server = https://mirror.msys2.org/mingw/%s/\n' "$repo" > "/etc/pacman.d/mirrorlist.$repo"
-              done
-              printf 'Server = https://mirror.msys2.org/msys/$arch/\n' > /etc/pacman.d/mirrorlist.msys
-              pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
-            '@
+            foreach ($repo in @("mingw32", "mingw64", "ucrt64", "clang64", "clangarm64")) {
+              Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.$repo" `
+                -Value "Server = https://mirror.msys2.org/mingw/$repo/" -Encoding ascii
+            }
+            Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.msys" `
+              -Value 'Server = https://mirror.msys2.org/msys/$arch/' -Encoding ascii
+            $env:MSYSTEM = "UCRT64"
+            $env:PATH = "$msys\usr\bin;$env:PATH"
+            & "$msys\usr\bin\pacman.exe" -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) {
+              throw "pacman failed with exit code $LASTEXITCODE"
+            }
           }
           if (-not (Test-Path "$bin\as.exe")) {
             throw "MSYS2 UCRT64 binutils not found at $bin after install"
