@@ -25,7 +25,7 @@ use chat_core::{
 use provider_sidecar::{
     InstagramMark, InstagramProvider, SidecarConfig, WhatsAppMark, WhatsAppProvider,
 };
-use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
+use provider_slack::{SlackAppConfig, SlackCommand, SlackMark, SlackProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
@@ -77,6 +77,8 @@ pub struct Ui {
     store_error: Option<String>,
     /// Last auth failure text from the provider, shown in the auth panel.
     auth_error: Option<String>,
+    /// Non-error auth progress (e.g. "Opening your browser…").
+    auth_detail: Option<String>,
     active: Platform,
     selected: Option<(Platform, RoomId)>,
     /// Global search box and the page it last loaded.
@@ -248,6 +250,7 @@ fn headless_init() -> Ui {
         store: None,
         store_error: None,
         auth_error: None,
+        auth_detail: None,
         active: Platform::Telegram,
         selected,
         search: TextEdit::new(""),
@@ -387,13 +390,21 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         {
             s.live_since.insert(*platform, now_ms());
         }
-        if let ProviderEvent::AuthChanged {
-            state: AuthState::Error,
-            detail: Some(text),
-            ..
-        } = &event
-        {
-            s.auth_error = Some(text.clone());
+        if let ProviderEvent::AuthChanged { state, detail, .. } = &event {
+            match state {
+                AuthState::Error => {
+                    s.auth_error = detail.clone();
+                    s.auth_detail = None;
+                }
+                AuthState::Connected => {
+                    s.auth_error = None;
+                    s.auth_detail = None;
+                }
+                _ => {
+                    s.auth_error = None;
+                    s.auth_detail = detail.clone();
+                }
+            }
         }
         // The QR payload rides on AuthChanged.detail while waiting for a scan;
         // any other WhatsApp auth state invalidates the on-screen code.
@@ -570,6 +581,7 @@ fn init() -> Ui {
         store,
         store_error,
         auth_error,
+        auth_detail: None,
         active: Platform::Telegram,
         selected: None,
         search: TextEdit::new(""),
@@ -1084,12 +1096,30 @@ fn spawn_telegram(
     (Some(provider), None)
 }
 
-/// Starts the Slack worker when a token is present in the environment. Without
-/// one the seeded demo rooms stay; with one, real rooms and Socket Mode events
-/// replace them. Slack events are plain `MessageReceived`, so the existing
-/// `poll` notification gate and live watermark apply unchanged.
+/// Starts the Slack worker whenever this build has a developer app identity.
+/// A stored OAuth token connects immediately; otherwise the worker waits for
+/// the one-click sign-in and the UI shows the sign-in panel. Slack events are
+/// plain `MessageReceived`, so the existing `poll` notification gate and live
+/// watermark apply unchanged.
 fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
-    let config = SlackConfig::load().ok()?;
+    let app = match SlackAppConfig::load() {
+        Ok(app) => app,
+        Err(error) => {
+            // A baked build serves end users: keep credential names out of the
+            // panel and leave the detailed error to the developer's console.
+            let text = if SlackAppConfig::has_baked_credentials() {
+                String::from("Slack is not ready on this device. Try again later.")
+            } else {
+                format!("slack setup failed: {error}")
+            };
+            let _ = events.try_send(ProviderEvent::AuthChanged {
+                platform: Platform::Slack,
+                state: AuthState::Error,
+                detail: Some(text),
+            });
+            return None;
+        }
+    };
     let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(provider_slack::CHANNEL_CAPACITY);
     let provider = SlackProvider::new(command_tx);
     let wake: provider_slack::Wake = Arc::new(|| {
@@ -1117,7 +1147,7 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
             }
         };
         runtime.block_on(async move {
-            if let Err(error) = provider_slack::run(config, events, command_rx, wake).await {
+            if let Err(error) = provider_slack::run(app, events, command_rx, wake).await {
                 eprintln!("chatmux: slack provider stopped: {error}");
                 let text = error.to_string();
                 let _ = report_events
@@ -1132,6 +1162,41 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
         });
     });
     Some(provider)
+}
+
+/// Lazily starts the Slack worker (after sign-out the old one has ended).
+fn ensure_slack(s: &mut Ui) {
+    if s.slack.is_some() {
+        return;
+    }
+    s.slack = spawn_slack(s.events_tx.clone());
+}
+
+/// Opens the system browser and starts the loopback OAuth flow.
+fn sign_in_slack(s: &mut Ui) {
+    s.auth_error = None;
+    ensure_slack(s);
+    let Some(slack) = s.slack.as_ref() else {
+        s.auth_error = Some(String::from("Slack is not set up in this build."));
+        return;
+    };
+    if slack.sign_in().is_err() {
+        // The worker ended after sign-out or a fatal error: replace it once.
+        s.slack = None;
+        ensure_slack(s);
+        if let Some(slack) = s.slack.as_ref() {
+            let _ = slack.sign_in();
+        }
+    }
+}
+
+/// Sends sign-out; the worker deletes the encrypted token file and ends.
+fn sign_out_slack(s: &mut Ui) {
+    if let Some(slack) = s.slack.take() {
+        let _ = slack.sign_out();
+    }
+    s.auth_error = None;
+    s.auth_detail = Some(String::from("Signed out."));
 }
 
 /// Opens the SQLite store. No silent in-memory fallback: a failure is returned
@@ -2039,6 +2104,82 @@ fn instagram_auth_area(s: &Ui, t: Theme) -> El {
         )
 }
 
+fn slack_auth_area(s: &Ui, t: Theme) -> El {
+    let state = s.app.auth_state(Platform::Slack);
+    let (title, hint) = match state {
+        AuthState::Error => (
+            "Slack sign-in error",
+            s.auth_error
+                .as_deref()
+                .unwrap_or("Slack could not sign in. Try again."),
+        ),
+        AuthState::Disconnected => (
+            "Sign in to Slack",
+            s.auth_detail.as_deref().unwrap_or(
+                "One click. ChatMux opens your browser, then returns here with your token.",
+            ),
+        ),
+        _ => (
+            "Slack",
+            s.auth_detail.as_deref().unwrap_or("Waiting for Slack."),
+        ),
+    };
+    col()
+        .key("chat")
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(t.bg.alpha(0.25))
+        .child(
+            row()
+                .key("auth-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(text("Slack").font(type_::TITLE).color(t.text)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(
+            col().w_full().grow(1.0).center().child(
+                col()
+                    .key("slack-auth-panel")
+                    .w(440.0)
+                    .padding(16.0)
+                    .gap(space::S3)
+                    .radius(radius::LG)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+                    .child(
+                        text(hint.to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .key("slack-auth-sign-in")
+                            .role("button")
+                            .label("Sign in with Slack")
+                            .h(38.0)
+                            .center()
+                            .radius(radius::MD)
+                            .fill(tok::accent(0, true))
+                            .hover(t.hover)
+                            .on_press(sign_in_slack)
+                            .child(
+                                text("Sign in with Slack")
+                                    .font(type_::LABEL)
+                                    .color(rune::Color::WHITE),
+                            ),
+                    ),
+            ),
+        )
+}
+
 fn qr_grid(code: &QrCode) -> El {
     let size = code.size();
     let mut grid = col()
@@ -2201,6 +2342,9 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     {
         return instagram_auth_area(s, t);
     }
+    if s.active == Platform::Slack && s.app.auth_state(Platform::Slack) != AuthState::Connected {
+        return slack_auth_area(s, t);
+    }
     if s.active == Platform::Telegram
         && s.app.auth_state(Platform::Telegram) != AuthState::Connected
     {
@@ -2232,7 +2376,27 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                             .font(type_::LABEL)
                             .color(t.text_secondary),
                     ),
-            ),
+            )
+            .child(if room.platform == Platform::Slack {
+                row()
+                    .key("slack-sign-out")
+                    .role("button")
+                    .label("Sign out")
+                    .h(30.0)
+                    .px(12.0)
+                    .center()
+                    .radius(radius::MD)
+                    .fill(t.card)
+                    .hover(t.hover)
+                    .on_press(sign_out_slack)
+                    .child(
+                        text("Sign out")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+            } else {
+                el()
+            }),
         None => row()
             .key("chat-header")
             .w_full()

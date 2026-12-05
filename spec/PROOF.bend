@@ -787,3 +787,83 @@ def Laws.sql_status_advance_matches(curr, next):
           {==}
         case Laws.Failed{}:
           {==}
+
+# ---------------------------------------------------------------------------
+# T-17: Slack one-click OAuth sign-in
+# ---------------------------------------------------------------------------
+
+def Laws.oauth_begin_awaits_browser():
+  {==}
+
+def Laws.oauth_callback_exchanges():
+  {==}
+
+def Laws.oauth_exchange_connects():
+  {==}
+
+def Laws.oauth_state_mismatch_errors():
+  {==}
+
+def Laws.oauth_timeout_errors():
+  {==}
+
+def Laws.oauth_denied_errors():
+  {==}
+
+def Laws.oauth_callback_without_pending_errors():
+  {==}
+
+def Laws.oauth_exchange_fail_errors():
+  {==}
+
+def Laws.oauth_connected_ignores():
+  {==}
+
+def Laws.oauth_signout_returns_idle():
+  {==}
+
+def Laws.oauth_error_retries():
+  {==}
+
+def Laws.oauth_listener_stops_after_one():
+  {==}
+
+def Laws.oauth_listener_stops_on_timeout():
+  {==}
+
+def Laws.oauth_listener_waits():
+  {==}
+
+def Laws.oauth_state_match_accepts():
+  {==}
+
+def Laws.oauth_state_mismatch_rejects():
+  {==}
+
+def Laws.slack_cred_env_wins(file, baked):
+  match file:
+    case True{}:
+      match baked:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      match baked:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+def Laws.slack_cred_file_beats_baked(baked):
+  match baked:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.slack_cred_baked_last_resort():
+  {==}
+
+def Laws.slack_cred_none_missing():
+  {==}

@@ -1714,3 +1714,192 @@ law sql_status_advance_matches:
   for curr: MsgStatus
   for next: MsgStatus
   {sql_status_advance(curr, next) == sql_status_guard(curr, next) : MsgStatus}
+
+# ---------------------------------------------------------------------------
+# T-17: Slack one-click OAuth sign-in
+# ---------------------------------------------------------------------------
+# Idle -> AwaitingBrowser -> Exchanging -> Connected | Error. A callback for a
+# different state, a timeout or a cancelled login errors and stores nothing; a
+# successful exchange is the only path to Connected; sign-out (or a revoked
+# token) returns to the sign-in start. Rust counterpart:
+# provider_slack::oauth::oauth_advance, called from the real run_flow driver.
+
+type OAuthState is Data:
+  OIdle{}
+  OAwaitingBrowser{}
+  OExchanging{}
+  OConnected{}
+  OError{}
+
+type OAuthEvent is Data:
+  OEBegin{}
+  OECallbackOk{}
+  OEStateMismatch{}
+  OEDenied{}
+  OETimeout{}
+  OEExchangeOk{}
+  OEExchangeFail{}
+  OESignOut{}
+
+def oauth_advance(state: OAuthState, event: OAuthEvent) -> OAuthState:
+  match state:
+    case OIdle{}:
+      match event:
+        case OEBegin{}:
+          OAwaitingBrowser{}
+        case OESignOut{}:
+          OIdle{}
+        case _:
+          OError{}
+    case OAwaitingBrowser{}:
+      match event:
+        case OECallbackOk{}:
+          OExchanging{}
+        case OEStateMismatch{}:
+          OError{}
+        case OEDenied{}:
+          OError{}
+        case OETimeout{}:
+          OError{}
+        case OESignOut{}:
+          OIdle{}
+        case _:
+          state
+    case OExchanging{}:
+      match event:
+        case OEExchangeOk{}:
+          OConnected{}
+        case OEExchangeFail{}:
+          OError{}
+        case OETimeout{}:
+          OError{}
+        case OESignOut{}:
+          OIdle{}
+        case _:
+          state
+    case OConnected{}:
+      match event:
+        case OESignOut{}:
+          OIdle{}
+        case _:
+          OConnected{}
+    case OError{}:
+      match event:
+        case OEBegin{}:
+          OAwaitingBrowser{}
+        case OESignOut{}:
+          OIdle{}
+        case _:
+          OError{}
+
+law oauth_begin_awaits_browser:
+  {oauth_advance(OIdle{}, OEBegin{}) == OAwaitingBrowser{} : OAuthState}
+
+law oauth_callback_exchanges:
+  {oauth_advance(OAwaitingBrowser{}, OECallbackOk{}) == OExchanging{} : OAuthState}
+
+law oauth_exchange_connects:
+  {oauth_advance(OExchanging{}, OEExchangeOk{}) == OConnected{} : OAuthState}
+
+law oauth_state_mismatch_errors:
+  {oauth_advance(OAwaitingBrowser{}, OEStateMismatch{}) == OError{} : OAuthState}
+
+law oauth_timeout_errors:
+  {oauth_advance(OAwaitingBrowser{}, OETimeout{}) == OError{} : OAuthState}
+
+law oauth_denied_errors:
+  {oauth_advance(OAwaitingBrowser{}, OEDenied{}) == OError{} : OAuthState}
+
+law oauth_callback_without_pending_errors:
+  {oauth_advance(OIdle{}, OECallbackOk{}) == OError{} : OAuthState}
+
+law oauth_exchange_fail_errors:
+  {oauth_advance(OExchanging{}, OEExchangeFail{}) == OError{} : OAuthState}
+
+law oauth_connected_ignores:
+  {oauth_advance(OConnected{}, OECallbackOk{}) == OConnected{} : OAuthState}
+
+law oauth_signout_returns_idle:
+  {oauth_advance(OConnected{}, OESignOut{}) == OIdle{} : OAuthState}
+
+law oauth_error_retries:
+  {oauth_advance(OError{}, OEBegin{}) == OAwaitingBrowser{} : OAuthState}
+
+# The loopback listener is one-shot: it stops after the first request or the
+# timeout, never both accepting and waiting. Rust counterpart:
+# provider_slack::oauth::listener_should_stop, called from await_callback.
+
+def listener_should_stop(served: Bool, timed_out: Bool) -> Bool:
+  match served:
+    case True{}:
+      True{}
+    case False{}:
+      timed_out
+
+law oauth_listener_stops_after_one:
+  {listener_should_stop(True{}, False{}) == True{} : Bool}
+
+law oauth_listener_stops_on_timeout:
+  {listener_should_stop(False{}, True{}) == True{} : Bool}
+
+law oauth_listener_waits:
+  {listener_should_stop(False{}, False{}) == False{} : Bool}
+
+# Only the random state that this attempt generated may be exchanged. Rust
+# counterpart: provider_slack::oauth::oauth_state_matches, called from run_flow.
+
+def oauth_state_cmp(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def oauth_state_ok(expected: Nat, received: Nat) -> Bool:
+  oauth_state_cmp(Nat.cmp(expected, received))
+
+law oauth_state_match_accepts:
+  {oauth_state_ok(7n, 7n) == True{} : Bool}
+
+law oauth_state_mismatch_rejects:
+  {oauth_state_ok(2n, 3n) == False{} : Bool}
+
+# Developer Slack app identity: runtime env > slack.json > baked values, with
+# no source reported as missing. Rust counterpart:
+# provider_slack::app::slack_cred_source, called from pick_value.
+
+type SlackCredSource is Data:
+  SCEnv{}
+  SCFile{}
+  SCBaked{}
+  SCMissing{}
+
+def slack_cred_source(env: Bool, file: Bool, baked: Bool) -> SlackCredSource:
+  match env:
+    case True{}:
+      SCEnv{}
+    case False{}:
+      match file:
+        case True{}:
+          SCFile{}
+        case False{}:
+          match baked:
+            case True{}:
+              SCBaked{}
+            case False{}:
+              SCMissing{}
+
+law slack_cred_env_wins:
+  for file: Bool
+  for baked: Bool
+  {slack_cred_source(True{}, file, baked) == SCEnv{} : SlackCredSource}
+
+law slack_cred_file_beats_baked:
+  for baked: Bool
+  {slack_cred_source(False{}, True{}, baked) == SCFile{} : SlackCredSource}
+
+law slack_cred_baked_last_resort:
+  {slack_cred_source(False{}, False{}, True{}) == SCBaked{} : SlackCredSource}
+
+law slack_cred_none_missing:
+  {slack_cred_source(False{}, False{}, False{}) == SCMissing{} : SlackCredSource}
