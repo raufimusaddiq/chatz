@@ -609,6 +609,74 @@ def Laws.slack_rate_limit_retries():
 def Laws.slack_socket_disconnect_emits():
   {==}
 
+# T-13: History paging.
+def Laws.history_window_capacity():
+  {==}
+
+def Laws.history_window_trims_over():
+  {==}
+
+def Laws.history_window_keeps_within():
+  {==}
+
+def Laws.history_window_keeps_empty():
+  {==}
+
+def Laws.history_merge_keeps_order():
+  {==}
+
+def Laws.history_reinsert_no_dup():
+  {==}
+
+def Laws.history_unread_unchanged(curr):
+  {==}
+
+def Laws.history_fetch_one_in_flight():
+  {==}
+
+def Laws.history_fetch_when_idle():
+  {==}
+
+# T-13 fix: store-decided newness, window state, edge trimming.
+def Laws.unread_only_on_new_row(curr, is_from_me):
+  {==}
+
+def Laws.unread_new_row_increments(curr):
+  {==}
+
+def Laws.notify_only_on_new_row(decided):
+  {==}
+
+def Laws.notify_new_row_toasts():
+  {==}
+
+def Laws.history_latest_live_shown():
+  {==}
+
+def Laws.history_shifted_live_hidden():
+  {==}
+
+def Laws.history_shifted_new_pills():
+  {==}
+
+def Laws.history_pill_ignores_old():
+  {==}
+
+def Laws.history_latest_no_pill():
+  {==}
+
+def Laws.history_latest_when_none_newer():
+  {==}
+
+def Laws.history_shifted_when_newer():
+  {==}
+
+def Laws.history_trim_newer_drops_oldest():
+  {==}
+
+def Laws.history_trim_older_drops_newest():
+  {==}
+
 # T-15: unparseable/unknown Socket Mode events are ignored; only real
 # transport failures reconnect.
 def Laws.slack_unknown_event_ignored():
@@ -616,3 +684,61 @@ def Laws.slack_unknown_event_ignored():
 
 def Laws.slack_socket_error_reconnects():
   {==}
+
+# T-13 review: fetch settlement, exhausted clearing, own-send jump.
+def Laws.history_fetch_done_idles():
+  {==}
+
+def Laws.history_fetch_fail_idles():
+  {==}
+
+def Laws.history_fetch_timeout_idles():
+  {==}
+
+def Laws.history_exhausted_cleared_on_rows(previous):
+  {==}
+
+def Laws.history_exhausted_holds_on_empty():
+  {==}
+
+def Laws.own_message_jumps_latest():
+  {==}
+
+def Laws.own_message_latest_no_jump():
+  {==}
+
+def Laws.own_message_other_no_jump():
+  {==}
+
+def Laws.sql_status_advance_matches(curr, next):
+  match curr:
+    case Laws.Read{}:
+      {==}
+    case Laws.Failed{}:
+      {==}
+    case Laws.Sending{}:
+      {==}
+    case Laws.Sent{}:
+      match next:
+        case Laws.Delivered{}:
+          {==}
+        case Laws.Read{}:
+          {==}
+        case Laws.Sending{}:
+          {==}
+        case Laws.Sent{}:
+          {==}
+        case Laws.Failed{}:
+          {==}
+    case Laws.Delivered{}:
+      match next:
+        case Laws.Read{}:
+          {==}
+        case Laws.Sending{}:
+          {==}
+        case Laws.Sent{}:
+          {==}
+        case Laws.Delivered{}:
+          {==}
+        case Laws.Failed{}:
+          {==}

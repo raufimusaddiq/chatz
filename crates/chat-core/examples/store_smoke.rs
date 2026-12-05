@@ -38,8 +38,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // L2: the same message twice leaves exactly one row.
     let first = message(platform, &room, &id, 10, "hello needle");
-    store.upsert_message(&first)?;
-    store.upsert_message(&first)?;
+    let inserted = store.upsert_message(&first)?;
+    let reinserted = store.upsert_message(&first)?;
+    if !inserted || reinserted {
+        return Err(format!(
+            "L2 failed: upsert newness reported inserted={inserted} reinserted={reinserted}"
+        )
+        .into());
+    }
     let count = store.message_count(platform, &room)?;
     if count != 1 {
         return Err(

@@ -13,7 +13,7 @@ pub mod state;
 pub mod store;
 
 pub use auth::next_auth;
-pub use event::{AppAction, AuthInput, AuthState, ProviderEvent, SidecarCommand};
+pub use event::{AppAction, AuthInput, AuthState, HistoryShift, ProviderEvent, SidecarCommand};
 pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
     transition_status,
@@ -23,5 +23,10 @@ pub use notify::{
     is_live_message, notify_decision, should_notify, toast_preview,
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
-pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, unread_total};
+pub use state::{
+    AppState, FetchOutcome, PlatformSlot, RAM_ROOM_WINDOW, RoomState, WindowState,
+    exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, live_enters_window,
+    next_unread_row, notify_on_new_row, own_message_while_shifted, pill_increments, unread_total,
+    window_capacity, window_state_for_has_newer, window_trim_len,
+};
 pub use store::{SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size};

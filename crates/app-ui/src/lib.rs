@@ -10,15 +10,18 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
-    MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
-    burst_individual, burst_summary, is_live_message, notify_decision, toast_preview,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
+    MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId,
+    SEARCH_PAGE_MAX, Store,
+    UnifiedMessage, WindowState, burst_individual, burst_summary, exhausted_after_fetch,
+    fetch_clears_guard, history_fetch_allowed, is_live_message, notify_decision,
+    notify_on_new_row, own_message_while_shifted, toast_preview, window_capacity,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
@@ -34,6 +37,12 @@ use tokio::sync::mpsc;
 
 /// Bounded provider -> UI channel (BLUEPRINT 7D: no unbounded channels).
 const CHANNEL_CAPACITY: usize = 256;
+
+/// Messages per older-history page (BLUEPRINT 7D).
+const HISTORY_PAGE: u32 = 50;
+
+/// Backstop for a provider fetch that never reports done.
+const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Mock provider -> UI events, applied by `poll` on the UI thread.
 static WAKER: OnceLock<Waker> = OnceLock::new();
@@ -88,6 +97,22 @@ pub struct Ui {
     last_unread: u32,
     /// Message a search result jumped to, highlighted in the chat.
     highlight: Option<MessageId>,
+    /// Room whose top visible row asked for an older page; loaded by `poll`
+    /// off the render path so SQLite never blocks a frame.
+    history_wanted: Option<(Platform, RoomId)>,
+    /// Room whose bottom visible row asked for the next newer page.
+    history_next_wanted: Option<(Platform, RoomId)>,
+    /// Older-history provider fetch outstanding (one per room).
+    history_older_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Newer-history SQLite page outstanding (separate guard, never blocks up).
+    history_newer_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Backstop deadline for an older provider fetch that never answers.
+    history_fetch_deadline: BTreeMap<(Platform, RoomId), Instant>,
+    /// Rooms whose SQLite history is exhausted; provider fallback may run.
+    history_exhausted: BTreeSet<(Platform, RoomId)>,
+    /// Oldest id already requested from the provider, so an unchanged top does
+    /// not request the same page again.
+    history_fetch_cursor: BTreeMap<(Platform, RoomId), MessageId>,
 }
 
 impl std::fmt::Debug for Ui {
@@ -234,6 +259,13 @@ fn headless_init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        history_wanted: None,
+        history_next_wanted: None,
+        history_older_in_flight: BTreeSet::new(),
+        history_newer_in_flight: BTreeSet::new(),
+        history_fetch_deadline: BTreeMap::new(),
+        history_exhausted: BTreeSet::new(),
+        history_fetch_cursor: BTreeMap::new(),
     }
 }
 
@@ -246,31 +278,101 @@ fn setup(_s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
+    // Backstop: a provider that never answers settles as a timeout.
+    let deadline = Instant::now();
+    let expired: Vec<(Platform, RoomId)> = s
+        .history_fetch_deadline
+        .iter()
+        .filter(|(_, due)| **due <= deadline)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in expired {
+        changed = resolve_older_fetch(s, &key, FetchOutcome::Timeout, 0) || changed;
+    }
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
-        // so SQLite and RAM apply the same idempotent upsert. A failure must be
-        // visible: never discard it and never log message bodies.
+        // so SQLite and RAM apply the same idempotent upsert. SQLite reports
+        // whether the row was new; only that answer may bump unread or toast.
+        // A failure must be visible: never discard it and never log bodies.
+        let mut inserted: Option<bool> = None;
         if let ProviderEvent::MessageReceived { message } = &event
             && let Some(store) = s.store.as_ref()
-            && let Err(error) = store.upsert_message(message)
         {
-            let text = format!("store upsert failed: {error}");
-            eprintln!("chatmux: {text}");
-            s.store_error = Some(text);
+            match store.upsert_message(message) {
+                Ok(is_new_row) => inserted = Some(is_new_row),
+                Err(error) => {
+                    let text = format!("store upsert failed: {error}");
+                    eprintln!("chatmux: {text}");
+                    s.store_error = Some(text);
+                    inserted = Some(false);
+                }
+            }
         }
+        // Provider history arrives as MessageReceived at/behind the live
+        // watermark. It goes to SQLite only and is paged in from there, so it
+        // can never count for unread or the new-message pill.
+        let mut history_row = false;
+        if let ProviderEvent::MessageReceived { message } = &event {
+            let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
+            history_row = message.timestamp() < watermark;
+        }
+        let own_jump = if let ProviderEvent::MessageReceived { message } = &event {
+            let active = s.selected.as_ref().is_some_and(|selected| {
+                selected.0 == message.platform()
+                    && selected.1.as_str() == message.room_id().as_str()
+            });
+            active
+                && s.app.room(message.platform(), message.room_id()).is_some_and(
+                    |state| own_message_while_shifted(state.window_state(), message.is_from_me()),
+                )
+        } else {
+            false
+        };
         // Gather what a toast would need before the reducer consumes the event.
         let mut incoming: Option<(bool, bool, UnifiedMessage)> = None;
-        if let ProviderEvent::MessageReceived { message } = &event {
+        if let ProviderEvent::MessageReceived { message } = &event
+            && !history_row
+        {
             let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
                 *platform == message.platform()
                     && room_id.as_str() == message.room_id().as_str()
             });
-            // ponytail: providers do not label backfill batches yet; old
-            // timestamps are the signal, and the flag stays for a future marker.
-            let is_history = false;
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
-            let live = is_live_message(message.timestamp(), watermark, is_history);
+            let live = is_live_message(message.timestamp(), watermark, false);
             incoming = Some((active, live, message.clone()));
+        }
+        // A status event for a row outside the RAM window still advances it in
+        // SQLite through the same L1 transition.
+        if let ProviderEvent::MessageStatusUpdated {
+            platform,
+            room_id,
+            message_id,
+            status,
+        } = &event
+            && let Some(store) = s.store.as_ref()
+            && let Err(error) = store.advance_status(*platform, room_id, message_id, *status)
+        {
+            let text = format!("store status update failed: {error}");
+            eprintln!("chatmux: {text}");
+            s.store_error = Some(text);
+        }
+        // A settled provider fetch always releases the older guard.
+        if let ProviderEvent::HistoryFetchDone {
+            platform,
+            room_id,
+            rows,
+        } = &event
+        {
+            let key = (*platform, room_id.clone());
+            resolve_older_fetch(s, &key, FetchOutcome::Done, *rows);
+            if *rows > 0
+                && s.selected.as_ref().is_some_and(|selected| {
+                    selected.0 == *platform && selected.1.as_str() == room_id.as_str()
+                })
+            {
+                // The rows are in SQLite now: page them in from there.
+                s.history_wanted = Some(key);
+            }
         }
         // A connect (re)sets the live watermark: pre-connect sync is backfill.
         if let ProviderEvent::AuthChanged {
@@ -306,12 +408,40 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         }
         // `reduce` reports whether this message was a first delivery. A
         // redelivery/upsert therefore cannot toast again (notify_once_per_message).
-        let is_new = s.app.reduce(event);
+        let is_new = if history_row {
+            // Persisted above; history enters the window only via SQLite paging.
+            false
+        } else if let ProviderEvent::MessageReceived { message } = &event
+            && let Some(is_new_row) = inserted
+        {
+            s.app.reduce(AppAction::MessageArrived {
+                message: message.clone(),
+                is_new_row,
+            })
+        } else {
+            s.app.reduce(event)
+        };
+        if own_jump {
+            // Own send while scrolled up: reload the newest page so it shows.
+            jump_to_latest(s);
+        }
         if let Some((active, live, message)) = incoming
-            && notify_decision(message.is_from_me(), active, s.muted, live, is_new)
+            && notify_on_new_row(
+                notify_decision(message.is_from_me(), active, s.muted, live, is_new),
+                is_new,
+            )
         {
             eligible.push(message);
         }
+        changed = true;
+    }
+    // SQLite paging runs here, between frames, never inside `view`.
+    if let Some((platform, room_id)) = s.history_wanted.take() {
+        load_older(s, platform, room_id);
+        changed = true;
+    }
+    if let Some((platform, room_id)) = s.history_next_wanted.take() {
+        load_newer(s, platform, room_id);
         changed = true;
     }
     show_notifications(&s.app, &eligible);
@@ -452,6 +582,13 @@ fn init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        history_wanted: None,
+        history_next_wanted: None,
+        history_older_in_flight: BTreeSet::new(),
+        history_newer_in_flight: BTreeSet::new(),
+        history_fetch_deadline: BTreeMap::new(),
+        history_exhausted: BTreeSet::new(),
+        history_fetch_cursor: BTreeMap::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -502,6 +639,257 @@ fn load_search_page(s: &mut Ui) {
             s.search_error = Some(format!("search failed: {error}"));
             s.search_done = true;
         }
+    }
+}
+
+/// Loads one older page for a room. SQLite first; when SQLite has no more,
+/// ask the provider for history at most once per room and per cursor.
+fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let key = (platform, room_id.clone());
+    let cursor = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().next())
+        .map(|message| (message.timestamp(), message.id().clone()));
+    let newest = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().last())
+        .map(|message| (message.timestamp(), message.id().clone()));
+    let current_len = s
+        .app
+        .room(platform, &room_id)
+        .map_or(0, |state| state.messages().count());
+    let before = cursor.as_ref().map(|(timestamp, id)| (*timestamp, id));
+    let page = match s.store.as_ref() {
+        Some(_) if !s.history_exhausted.contains(&key) => {
+            match s.store.as_ref().map(|store| {
+                store.page_before(platform, &room_id, before, HISTORY_PAGE)
+            }) {
+                Some(Ok(messages)) => Some(messages),
+                Some(Err(error)) => {
+                    s.store_error = Some(format!("history page failed: {error}"));
+                    None
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(messages) = page
+        && !messages.is_empty()
+    {
+        // The newest row survives an older page only while the merged window
+        // fits under the cap; an overflowing shift moves AtLatest to Shifted.
+        let at_latest = current_len.saturating_add(messages.len()) <= window_capacity()
+            && newest.as_ref().is_some_and(|(timestamp, id)| {
+                s.store.as_ref().is_some_and(|store| {
+                    store
+                        .has_newer(platform, &room_id, (*timestamp, id))
+                        .is_ok_and(|newer| !newer)
+                })
+            });
+        s.history_older_in_flight.remove(&key);
+        s.app.reduce(AppAction::HistoryLoaded {
+            platform,
+            room_id,
+            messages,
+            shift: HistoryShift::Older,
+            at_latest,
+        });
+        return;
+    }
+    // Reached the top of SQLite: fall back to the provider, one fetch at a
+    // time. An unchanged top must not request the same page twice.
+    s.history_exhausted.insert(key.clone());
+    let oldest = cursor.map(|(_, id)| id);
+    if s.history_fetch_cursor.get(&key) == oldest.as_ref()
+        || !history_fetch_allowed(s.history_older_in_flight.contains(&key))
+    {
+        return;
+    }
+    if request_provider_history(s, platform, &room_id, oldest.clone()) {
+        s.history_older_in_flight.insert(key.clone());
+        s.history_fetch_deadline
+            .insert(key.clone(), Instant::now() + HISTORY_FETCH_TIMEOUT);
+        if let Some(id) = oldest {
+            s.history_fetch_cursor.insert(key, id);
+        }
+        // WhatsApp's sidecar fetch is a no-op: resolve it immediately with 0.
+        if platform == Platform::WhatsApp {
+            let _ = s.events_tx.try_send(ProviderEvent::HistoryFetchDone {
+                platform,
+                room_id,
+                rows: 0,
+            });
+        }
+    }
+}
+
+/// The older guard always returns to idle on done/fail/timeout. A fetch that
+/// persisted rows clears SQLite exhaustion and the old cursor.
+fn resolve_older_fetch(
+    s: &mut Ui,
+    key: &(Platform, RoomId),
+    outcome: FetchOutcome,
+    rows: u32,
+) -> bool {
+    if !fetch_clears_guard(outcome) {
+        return false;
+    }
+    s.history_older_in_flight.remove(key);
+    s.history_fetch_deadline.remove(key);
+    if exhausted_after_fetch(true, rows) {
+        s.history_exhausted.insert(key.clone());
+    } else {
+        s.history_exhausted.remove(key);
+        s.history_fetch_cursor.remove(key);
+    }
+    true
+}
+
+/// Newer paging has its own guard so an older provider fetch cannot block it.
+fn load_newer(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let key = (platform, room_id.clone());
+    s.history_newer_in_flight.insert(key.clone());
+    load_newer_page(s, platform, room_id);
+    s.history_newer_in_flight.remove(&key);
+}
+
+/// Loads the next newer SQLite page while shifted, trimming the oldest end.
+/// When no newer row remains, the reducer returns the window to AtLatest.
+fn load_newer_page(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let Some(newest) = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().last())
+        .map(|message| (message.timestamp(), message.id().clone()))
+    else {
+        jump_to_latest(s);
+        return;
+    };
+    let page = match s.store.as_ref() {
+        Some(store) => {
+            store.page_after(platform, &room_id, (newest.0, &newest.1), HISTORY_PAGE)
+        }
+        None => return,
+    };
+    match page {
+        Ok(messages) => {
+            let candidate = messages
+                .last()
+                .map_or(newest, |message| (message.timestamp(), message.id().clone()));
+            let at_latest = s.store.as_ref().is_some_and(|store| {
+                store
+                    .has_newer(platform, &room_id, (candidate.0, &candidate.1))
+                    .is_ok_and(|newer| !newer)
+            });
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id,
+                messages,
+                shift: HistoryShift::Newer,
+                at_latest,
+            });
+        }
+        Err(error) => s.store_error = Some(format!("history page failed: {error}")),
+    }
+}
+
+/// Reloads the newest SQLite page and returns the window to AtLatest. The "N
+/// new" pill and search jumps both use this path.
+fn jump_to_latest(s: &mut Ui) {
+    let Some((platform, room_id)) = s.selected.clone() else {
+        return;
+    };
+    let page = s
+        .store
+        .as_ref()
+        .map(|store| store.page_before(platform, &room_id, None, HISTORY_PAGE));
+    match page {
+        Some(Ok(messages)) => {
+            s.history_next_wanted = None;
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id,
+                messages,
+                shift: HistoryShift::JumpToLatest,
+                at_latest: true,
+            });
+        }
+        Some(Err(error)) => s.store_error = Some(format!("history jump failed: {error}")),
+        None => {}
+    }
+}
+
+/// Sends one `fetch_history` over the provider's own bounded channel.
+fn request_provider_history(
+    s: &Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    before: Option<MessageId>,
+) -> bool {
+    match platform {
+        Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        Platform::Slack => s.slack.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        // ponytail: Instagram is seeded by the mock only; a real provider adds
+        // its own fetch_history here.
+        Platform::Instagram => false,
+    }
+}
+
+/// Makes a search hit present in the RAM window. Hits come from SQLite, so an
+/// old hit loads the page ending at it before the caller scrolls into view.
+fn ensure_message_loaded(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    message: &UnifiedMessage,
+) {
+    let present = s
+        .app
+        .room(platform, room_id)
+        .is_some_and(|state| state.messages().any(|stored| stored.id() == message.id()));
+    if present {
+        return;
+    }
+    let at = (message.timestamp(), message.id());
+    let page = s
+        .store
+        .as_ref()
+        .map(|store| store.page_at(platform, room_id, at, HISTORY_PAGE));
+    match page {
+        Some(Ok(messages)) if !messages.is_empty() => {
+            let at_latest = messages.last().is_some_and(|newest| {
+                s.store.as_ref().is_some_and(|store| {
+                    store
+                        .has_newer(platform, room_id, (newest.timestamp(), newest.id()))
+                        .is_ok_and(|newer| !newer)
+                })
+            });
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id: room_id.clone(),
+                messages,
+                shift: HistoryShift::JumpToLatest,
+                at_latest,
+            });
+        }
+        Some(Err(error)) => s.store_error = Some(format!("history jump failed: {error}")),
+        _ => {}
     }
 }
 
@@ -1266,6 +1654,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
     let platform = hit.platform();
     let room_id = hit.room_id().clone();
     let message_id = hit.id().clone();
+    let target = hit.clone();
     let title = format!("{} - {}", platform_label(platform), room_name);
     let body = content_text(hit.content());
     row()
@@ -1281,6 +1670,9 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
         .on_press_tx(move |s: &mut Ui, tx| {
             s.highlight = Some(message_id.clone());
             open_room(s, platform, room_id.clone());
+            // An old hit sits outside the 200-message window: load its page
+            // through the reducer before asking the view to reveal it.
+            ensure_message_loaded(s, platform, &room_id, &target);
             tx.scroll_into_view(format!("msg-{}", message_id));
         })
         .child(
@@ -1690,11 +2082,37 @@ fn chat_area(s: &Ui, t: Theme) -> El {
         .map(|state| state.messages().cloned().collect())
         .unwrap_or_default();
 
-    let body = col()
+    let room_key = selected.map(|room| (room.platform, room.id.clone()));
+    let loading_history = room_key
+        .as_ref()
+        .is_some_and(|key| s.history_older_in_flight.contains(key));
+    let pending_new = selected
+        .and_then(|room| s.app.room(room.platform, &room.id))
+        .map_or(0, chat_core::RoomState::pending_new);
+    let empty = messages.is_empty();
+    let message_count = messages.len();
+    let row_keys = messages.clone();
+    let rows = messages;
+    let mut body = col()
         .key("chat-body")
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
+        .min_h(0.0);
+    if loading_history {
+        body = body.child(
+            row()
+                .key("history-loading")
+                .w_full()
+                .h(24.0)
+                .center()
+                .child(
+                    text("Loading older messages...")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    body = body
         .child(
             col()
                 .key("messages-scroll")
@@ -1702,7 +2120,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: true })
-                .child(if messages.is_empty() {
+                .child(if empty {
                     empty_hint("No messages yet", t)
                 } else {
                     col()
@@ -1711,15 +2129,76 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         .px(20.0)
                         .py(16.0)
                         .gap(space::S3)
-                        .children(messages.iter().map(|message| {
-                            let highlighted = s
-                                .highlight
-                                .as_ref()
-                                .is_some_and(|id| id == message.id());
-                            message_row(message, highlighted, t)
-                        }))
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            rows.len(),
+                            72.0,
+                            move |_s: &Ui, i| {
+                                row_keys.get(i).map_or(Cow::Borrowed("msg"), |message| {
+                                    Cow::Owned(format!("msg-{}", message.id()))
+                                })
+                            },
+                            move |s: &Ui, i| {
+                                let Some(message) = rows.get(i) else {
+                                    return el();
+                                };
+                                let highlighted = s
+                                    .highlight
+                                    .as_ref()
+                                    .is_some_and(|id| id == message.id());
+                                message_row(message, highlighted, t)
+                            },
+                        )
+                        // The first visible row is the oldest: reaching it asks
+                        // `poll` to page SQLite, off the render path.
+                        .on_visible_rows(move |s: &mut Ui, range| {
+                            let Some(selected) = s.selected.clone() else {
+                                return false;
+                            };
+                            if range.start == 0
+                                && !s.history_older_in_flight.contains(&selected)
+                            {
+                                s.history_wanted = Some(selected.clone());
+                                return true;
+                            }
+                            if range.end >= message_count
+                                && !s.history_newer_in_flight.contains(&selected)
+                                && s.app
+                                    .room(selected.0, &selected.1)
+                                    .is_some_and(|state| {
+                                        state.window_state() == WindowState::Shifted
+                                    })
+                            {
+                                s.history_next_wanted = Some(selected);
+                                return true;
+                            }
+                            false
+                        })
                 }),
-        )
+        );
+    if pending_new > 0 {
+        body = body.child(
+            row()
+                .key("new-messages-pill")
+                .role("button")
+                .label(format!("{pending_new} new messages"))
+                .w_full()
+                .h(30.0)
+                .center()
+                .fill(tok::accent(0, true))
+                .hover(t.hover)
+                .on_press_tx(move |s: &mut Ui, tx| {
+                    jump_to_latest(s);
+                    tx.scroll_to_bottom("messages-scroll");
+                })
+                .child(
+                    text(format!("{pending_new} new messages ↓"))
+                        .font(type_::LABEL)
+                        .color(rune::Color::WHITE),
+                ),
+        );
+    }
+    body = body
         .child(
             row()
                 .key("composer-bar")

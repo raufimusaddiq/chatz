@@ -594,6 +594,17 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
             matches!(history, ProviderEvent::MessageReceived { .. }),
             "fetch_history emits history as MessageReceived",
         )?;
+        let done = events_rx
+            .recv()
+            .await
+            .ok_or("events channel closed before history done")?;
+        check(
+            matches!(
+                done,
+                ProviderEvent::HistoryFetchDone { rows: 1, .. }
+            ),
+            "fetch_history settles with HistoryFetchDone rows",
+        )?;
 
         incoming_tx
             .send(UnifiedMessage::new(
