@@ -788,6 +788,23 @@ def Laws.sql_status_advance_matches(curr, next):
         case Laws.Failed{}:
           {==}
 
+# T-16: embedded sidecar spawn policy.
+def Laws.sidecar_spawn_runs_only_matching():
+  {==}
+
+def Laws.sidecar_spawn_reextracts_on_mismatch():
+  {==}
+
+def Laws.sidecar_spawn_extracts_when_missing():
+  {==}
+
+def Laws.sidecar_spawn_override_runs():
+  {==}
+
+def Laws.sidecar_spawn_refuses_without_source():
+  {==}
+
+
 # ---------------------------------------------------------------------------
 # T-17: Slack one-click OAuth sign-in
 # ---------------------------------------------------------------------------

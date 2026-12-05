@@ -1716,6 +1716,62 @@ law sql_status_advance_matches:
   {sql_status_advance(curr, next) == sql_status_guard(curr, next) : MsgStatus}
 
 # ---------------------------------------------------------------------------
+# T-16: the sidecar ships inside the app (BLUEPRINT 8C.4)
+# ---------------------------------------------------------------------------
+# Release builds embed the per-OS Go binary with include_bytes! and extract it
+# to the OS app-data dir on first use. Before EVERY spawn the file is hashed;
+# only a sha256 match runs as-is. A missing or tampered file is re-extracted
+# from the image (atomic tmp + rename), so a tampered binary is never executed.
+# A debug build may instead run a developer-built sidecar (env / next to the
+# exe); release builds have no filesystem override. Rust counterpart:
+# provider_sidecar::binary::sidecar_spawn_action, called by ensure_binary,
+# which spawn_for and Supervisor::spawn_child call on every spawn.
+
+type SidecarSource is Data:
+  SrcEmbedded{}
+  SrcOverride{}
+  SrcNone{}
+
+type SidecarFileState is Data:
+  FileMissing{}
+  FileMatches{}
+  FileDiffers{}
+
+type SidecarSpawnAction is Data:
+  SpawnRunExisting{}
+  SpawnExtractThenRun{}
+  SpawnRefuse{}
+
+def sidecar_spawn_action(source: SidecarSource, file: SidecarFileState) -> SidecarSpawnAction:
+  match source:
+    case SrcEmbedded{}:
+      match file:
+        case FileMatches{}:
+          SpawnRunExisting{}
+        case FileMissing{}:
+          SpawnExtractThenRun{}
+        case FileDiffers{}:
+          SpawnExtractThenRun{}
+    case SrcOverride{}:
+      SpawnRunExisting{}
+    case SrcNone{}:
+      SpawnRefuse{}
+
+law sidecar_spawn_runs_only_matching:
+  {sidecar_spawn_action(SrcEmbedded{}, FileMatches{}) == SpawnRunExisting{} : SidecarSpawnAction}
+
+law sidecar_spawn_reextracts_on_mismatch:
+  {sidecar_spawn_action(SrcEmbedded{}, FileDiffers{}) == SpawnExtractThenRun{} : SidecarSpawnAction}
+
+law sidecar_spawn_extracts_when_missing:
+  {sidecar_spawn_action(SrcEmbedded{}, FileMissing{}) == SpawnExtractThenRun{} : SidecarSpawnAction}
+
+law sidecar_spawn_override_runs:
+  {sidecar_spawn_action(SrcOverride{}, FileDiffers{}) == SpawnRunExisting{} : SidecarSpawnAction}
+
+law sidecar_spawn_refuses_without_source:
+  {sidecar_spawn_action(SrcNone{}, FileMissing{}) == SpawnRefuse{} : SidecarSpawnAction}
+
 # T-17: Slack one-click OAuth sign-in
 # ---------------------------------------------------------------------------
 # Idle -> AwaitingBrowser -> Exchanging -> Connected | Error. A callback for a
