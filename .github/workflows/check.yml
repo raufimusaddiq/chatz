@@ -1,0 +1,100 @@
+name: check
+
+# The gate on every pull request and every push to main. `gate-linux` runs the
+# full proof and is the required check; `build-windows` runs the same gate with
+# `--no-proofs` because hosted Windows runners have no WSL for Bend.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate-linux:
+    name: gate-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      - name: System libraries for rune/wgpu (and software Vulkan)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 mesa-utils
+
+      - name: Bend 2
+        env:
+          BEND_NO_TELEMETRY: "1"
+        run: curl -fsSL https://bend-lang.com/install.sh | sh
+
+      - name: Gate (proofs, scans, clippy, vet, build, smokes)
+        run: cargo xtask check
+
+  build-windows:
+    name: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      - name: MSYS2 UCRT64 binutils
+        id: msys2
+        uses: msys2/setup-msys2@d44ca8e88d8b43d56cf5670f91747359d5537f97 # v2.26.0
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-binutils
+
+      - name: Put UCRT64 binutils on PATH
+        shell: pwsh
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" |
+            Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # No WSL on hosted Windows runners, so Bend cannot run here; the Linux
+      # job proves the laws. `--no-proofs` still scans, lints, vets, builds and
+      # runs every smoke, and refuses to run outside CI.
+      - name: Gate (scans, clippy, vet, build, smokes; no Bend)
+        run: cargo xtask check --no-proofs

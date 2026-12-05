@@ -1,5 +1,7 @@
 # chatz
 
+[![check](https://github.com/raufimusaddiq/chatz/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/raufimusaddiq/chatz/actions/workflows/check.yml)
+
 A native desktop chat app that puts Telegram, WhatsApp, Slack and Instagram DMs in one window. It is built for Windows first, and also runs on Linux and macOS. It is written in Rust. There is no WebView, Electron or server; the app talks to each platform directly from your PC.
 
 The full design is in [BLUEPRINT.md](BLUEPRINT.md).
@@ -58,7 +60,7 @@ can set the same two variables later.
 cargo xtask check
 ```
 
-This proves the laws, runs clippy, `go vet` and the build, then every `crates/*/examples/*_smoke.rs`. It must print `GATE PASSED`. A missing tool fails the gate.
+This proves the laws, runs clippy, `go vet` and the build, then every `crates/*/examples/*_smoke.rs`. It must print `GATE PASSED`. A missing tool fails the gate. CI (`.github/workflows/check.yml`) runs it on every PR: `gate-linux` runs the full gate (Bend native) as the required check, and `build-windows` runs `cargo xtask check --no-proofs` because hosted Windows runners have no WSL for Bend.
 
 ## Layout
 

@@ -51,17 +51,39 @@ fn run() -> Result<(), GateError> {
     let command = match args.next().as_deref() {
         Some(command) => command.to_owned(),
         None => {
-            eprintln!("usage: cargo xtask check | scan");
+            eprintln!("usage: cargo xtask check [--no-proofs] | scan");
             return Err(GateError::new("xtask", 2));
         }
     };
+    let mut no_proofs = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-proofs" => no_proofs = true,
+            other => {
+                eprintln!("unknown argument: {other}");
+                return Err(GateError::new("xtask", 2));
+            }
+        }
+    }
     let root = workspace_root();
     match command.as_str() {
         "check" => {
+            // `--no-proofs` exists for hosted Windows runners, which cannot run
+            // Bend: it drops only the Bend proof, never the scans or the smokes.
+            // Refuse it anywhere but CI so a local run cannot hide a broken law.
+            if no_proofs && !ci_allows_no_proofs() {
+                eprintln!(
+                    "--no-proofs is only allowed when CI=true and GITHUB_ACTIONS=true; \
+                     run the full proof locally"
+                );
+                return Err(GateError::new("xtask", 2));
+            }
             step_laws(&root)?;
             step_no_tests(&root)?;
             step_banned(&root)?;
-            step_bend(&root)?;
+            if !no_proofs {
+                step_bend(&root)?;
+            }
             step_clippy()?;
             step_go_vet(&root)?;
             step_build()?;
@@ -82,6 +104,13 @@ fn run() -> Result<(), GateError> {
             Err(GateError::new("xtask", 2))
         }
     }
+}
+
+/// The only place `--no-proofs` may run: a hosted CI job that cannot install
+/// Bend (Windows), which still runs every scan, lint, build and smoke.
+fn ci_allows_no_proofs() -> bool {
+    env::var("CI").as_deref() == Ok("true")
+        && env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
 }
 
 fn workspace_root() -> PathBuf {
