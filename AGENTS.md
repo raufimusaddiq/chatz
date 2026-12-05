@@ -13,7 +13,7 @@ Read BLUEPRINT.md first. It is the spec.
 
 - No unit tests: no `#[test]`, no `proptest`, no `tests/`. Runtime checks go in `crates/*/examples/*_smoke.rs`; `cargo xtask check` discovers and runs every one.
 - No `unwrap`, `expect`, `panic!` or slice indexing. The lints deny them.
-- No `unsafe`, except in `crates/provider-sidecar/src/win32_job.rs`, where each block needs a `// SAFETY:` comment.
+- No `unsafe`, except in `crates/provider-sidecar/src/win32_job.rs` and `crates/provider-sidecar/src/linux_job.rs`, where each block needs a `// SAFETY:` comment.
 - `AppState` changes only through `AppState::reduce`. The UI only borrows it. No `Arc<Mutex<AppState>>`, no `RefCell`.
 - Channels must be bounded (`mpsc::channel(256)`). Never use `unbounded_channel`.
 - Never commit secrets or session files (API keys, tokens, `*.session`).

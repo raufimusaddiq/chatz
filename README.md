@@ -10,8 +10,8 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 |---|---|---|
 | 0 | Workspace, laws (Bend), `chat-core`, check gate | done |
 | 1 | UI skeleton (rune), mock data | done |
-| 2 | Telegram | in progress |
-| 3 | WhatsApp (Go sidecar) | planned |
+| 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9]) | in progress |
+| 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
 | 4 | Search, notifications, tray, Slack | planned |
 
 ## Requirements
@@ -63,12 +63,12 @@ This proves the laws, runs clippy, `go vet` and the build, then every `crates/*/
 ## Layout
 
 ```
-spec/        LAWS.bend, PROOF.bend
+spec/        LAWS.bend (types + laws), PROOF.bend (proofs)
 crates/
-  chat-core/          state, events, SQLite store
+  chat-core/          state, events, SQLite store (examples/store_smoke.rs)
   app-ui/             the app (rune UI)
-  provider-telegram/  Telegram
-  provider-sidecar/   runs the Go sidecar
+  provider-telegram/  Telegram + encrypted session (examples/*_smoke.rs)
+  provider-sidecar/   runs the Go sidecar (examples/sidecar_smoke.rs)
   xtask/              cargo xtask check (cross-platform gate)
 sidecar-go/  WhatsApp bridge (Go)
 ```
