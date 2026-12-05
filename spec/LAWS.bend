@@ -511,3 +511,140 @@ law isolation_crashed_disconnects:
 law isolation_other_untouched:
   for s: Slots
   {slots_second(crash_first(s)) == slots_second(s) : AuthState}
+
+# ---------------------------------------------------------------------------
+# T-8: Session file safety
+# ---------------------------------------------------------------------------
+# The Telegram session holds the MTProto auth key, so the file is encrypted at
+# rest and migrated from legacy plaintext exactly once. This state machine is
+# the whole at-rest rule set; Rust counterpart:
+# provider_telegram::session::next_session_file (called from load_session and
+# FileSession::persist).
+
+type SessionFileState is Data:
+  Missing{}
+  Plain{}
+  Encrypted{}
+  Corrupt{}
+
+type SessionFileEvent is Data:
+  Load{}
+  Save{}
+  LoadFails{}
+
+def next_session_file(state: SessionFileState, event: SessionFileEvent) -> SessionFileState:
+  match state:
+    case Missing{}:
+      match event:
+        case Load{}:
+          Missing{}
+        case Save{}:
+          Encrypted{}
+        case LoadFails{}:
+          Missing{}
+    case Plain{}:
+      match event:
+        case Load{}:
+          Encrypted{}
+        case Save{}:
+          Encrypted{}
+        case LoadFails{}:
+          Plain{}
+    case Encrypted{}:
+      match event:
+        case Load{}:
+          Encrypted{}
+        case Save{}:
+          Encrypted{}
+        case LoadFails{}:
+          Encrypted{}
+    case Corrupt{}:
+      match event:
+        case Load{}:
+          Corrupt{}
+        case Save{}:
+          Encrypted{}
+        case LoadFails{}:
+          Corrupt{}
+
+# A failed read/decrypt (or a corrupt/foreign file) leaves the file as it was.
+law session_load_fails_keeps_file:
+  for state: SessionFileState
+  {next_session_file(state, LoadFails{}) == state : SessionFileState}
+
+# A legacy plaintext session is migrated to Encrypted on the first load.
+law session_plain_migrates:
+  {next_session_file(Plain{}, Load{}) == Encrypted{} : SessionFileState}
+
+# Saving always yields an encrypted file, never plaintext.
+law session_save_encrypts:
+  for state: SessionFileState
+  {next_session_file(state, Save{}) == Encrypted{} : SessionFileState}
+
+# ---------------------------------------------------------------------------
+# T-9: Credential resolution order
+# ---------------------------------------------------------------------------
+# env wins over file, file wins over baked, a half pair is an error, and no
+# source gives MissingCredentials. Rust counterpart:
+# provider_telegram::resolve_source, called from
+# TelegramConfig::resolve_credentials.
+
+type CredPair is Data:
+  PairAbsent{}
+  PairHalf{}
+  PairPresent{}
+
+type CredResolution is Data:
+  CredNone{}
+  CredHalf{}
+  CredEnv{}
+  CredFile{}
+  CredBaked{}
+
+def resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution:
+  match env:
+    case PairPresent{}:
+      CredEnv{}
+    case PairHalf{}:
+      CredHalf{}
+    case PairAbsent{}:
+      match file:
+        case PairPresent{}:
+          CredFile{}
+        case PairHalf{}:
+          CredHalf{}
+        case PairAbsent{}:
+          match baked:
+            case PairPresent{}:
+              CredBaked{}
+            case PairHalf{}:
+              CredHalf{}
+            case PairAbsent{}:
+              CredNone{}
+
+law cred_env_wins:
+  for file: CredPair
+  for baked: CredPair
+  {resolve_source(PairPresent{}, file, baked) == CredEnv{} : CredResolution}
+
+law cred_file_beats_baked:
+  for baked: CredPair
+  {resolve_source(PairAbsent{}, PairPresent{}, baked) == CredFile{} : CredResolution}
+
+law cred_baked_last_resort:
+  {resolve_source(PairAbsent{}, PairAbsent{}, PairPresent{}) == CredBaked{} : CredResolution}
+
+law cred_env_half_is_error:
+  for file: CredPair
+  for baked: CredPair
+  {resolve_source(PairHalf{}, file, baked) == CredHalf{} : CredResolution}
+
+law cred_file_half_is_error:
+  for baked: CredPair
+  {resolve_source(PairAbsent{}, PairHalf{}, baked) == CredHalf{} : CredResolution}
+
+law cred_baked_half_is_error:
+  {resolve_source(PairAbsent{}, PairAbsent{}, PairHalf{}) == CredHalf{} : CredResolution}
+
+law cred_none_missing:
+  {resolve_source(PairAbsent{}, PairAbsent{}, PairAbsent{}) == CredNone{} : CredResolution}

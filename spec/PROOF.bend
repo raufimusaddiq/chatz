@@ -273,3 +273,81 @@ def Laws.isolation_other_untouched(s):
   match s:
     case Laws.MkSlots{a, +b}:
       {==}
+
+# ---------------------------------------------------------------------------
+# T-8: Session file safety
+# ---------------------------------------------------------------------------
+
+def Laws.session_load_fails_keeps_file(state):
+  match state:
+    case Laws.Missing{}:
+      {==}
+    case Laws.Plain{}:
+      {==}
+    case Laws.Encrypted{}:
+      {==}
+    case Laws.Corrupt{}:
+      {==}
+
+def Laws.session_plain_migrates():
+  {==}
+
+def Laws.session_save_encrypts(state):
+  match state:
+    case Laws.Missing{}:
+      {==}
+    case Laws.Plain{}:
+      {==}
+    case Laws.Encrypted{}:
+      {==}
+    case Laws.Corrupt{}:
+      {==}
+
+# ---------------------------------------------------------------------------
+# T-9: Credential resolution order
+# ---------------------------------------------------------------------------
+
+def Laws.cred_env_wins(file, baked):
+  match file:
+    case Laws.PairAbsent{}:
+      {==}
+    case Laws.PairHalf{}:
+      {==}
+    case Laws.PairPresent{}:
+      {==}
+
+def Laws.cred_file_beats_baked(baked):
+  match baked:
+    case Laws.PairAbsent{}:
+      {==}
+    case Laws.PairHalf{}:
+      {==}
+    case Laws.PairPresent{}:
+      {==}
+
+def Laws.cred_baked_last_resort():
+  {==}
+
+def Laws.cred_env_half_is_error(file, baked):
+  match file:
+    case Laws.PairAbsent{}:
+      {==}
+    case Laws.PairHalf{}:
+      {==}
+    case Laws.PairPresent{}:
+      {==}
+
+def Laws.cred_file_half_is_error(baked):
+  match baked:
+    case Laws.PairAbsent{}:
+      {==}
+    case Laws.PairHalf{}:
+      {==}
+    case Laws.PairPresent{}:
+      {==}
+
+def Laws.cred_baked_half_is_error():
+  {==}
+
+def Laws.cred_none_missing():
+  {==}

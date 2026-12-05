@@ -109,6 +109,26 @@ fn failures_are_safe(dir: &Path) -> Result<(), Box<dyn Error>> {
         "a decrypt failure must not wipe or rewrite the session",
     )?;
 
+    // Tampered header: flip the first magic byte of an encrypted file. The
+    // load must fail cleanly and leave the file alone on every OS path.
+    let tampered = dir.join("header.session");
+    save_session(&tampered, FAKE_PLAINTEXT.as_bytes())?;
+    let mut raw = fs::read(&tampered)?;
+    if let Some(byte) = raw.first_mut() {
+        *byte ^= 0xff;
+    } else {
+        return Err("encrypted file must not be empty".into());
+    }
+    fs::write(&tampered, &raw)?;
+    check(
+        load_session(&tampered).is_err(),
+        "a tampered header must fail cleanly",
+    )?;
+    check(
+        fs::read(&tampered)? == raw,
+        "a tampered header must not be rewritten",
+    )?;
+
     // Unrecognized file: not encrypted, not legacy JSON. Must not be replaced.
     let foreign = dir.join("foreign.session");
     fs::write(&foreign, b"not a chatmux session")?;

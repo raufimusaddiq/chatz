@@ -102,6 +102,56 @@ impl From<SessionData> for SessionSnapshot {
     }
 }
 
+/// At-rest state of the session file. Rust mirror of
+/// `spec/LAWS.bend` `SessionFileState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionFileState {
+    Missing,
+    Plain,
+    Encrypted,
+    Corrupt,
+}
+
+/// Event applied to the session file. Rust mirror of
+/// `spec/LAWS.bend` `SessionFileEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionFileEvent {
+    Load,
+    Save,
+    LoadFails,
+}
+
+/// One-to-one Rust mirror of `next_session_file` in `spec/LAWS.bend`.
+/// Laws: `session_load_fails_keeps_file`, `session_plain_migrates`,
+/// `session_save_encrypts`.
+pub(crate) fn next_session_file(
+    state: SessionFileState,
+    event: SessionFileEvent,
+) -> SessionFileState {
+    match state {
+        SessionFileState::Missing => match event {
+            SessionFileEvent::Load => SessionFileState::Missing,
+            SessionFileEvent::Save => SessionFileState::Encrypted,
+            SessionFileEvent::LoadFails => SessionFileState::Missing,
+        },
+        SessionFileState::Plain => match event {
+            SessionFileEvent::Load => SessionFileState::Encrypted,
+            SessionFileEvent::Save => SessionFileState::Encrypted,
+            SessionFileEvent::LoadFails => SessionFileState::Plain,
+        },
+        SessionFileState::Encrypted => match event {
+            SessionFileEvent::Load => SessionFileState::Encrypted,
+            SessionFileEvent::Save => SessionFileState::Encrypted,
+            SessionFileEvent::LoadFails => SessionFileState::Encrypted,
+        },
+        SessionFileState::Corrupt => match event {
+            SessionFileEvent::Load => SessionFileState::Corrupt,
+            SessionFileEvent::Save => SessionFileState::Encrypted,
+            SessionFileEvent::LoadFails => SessionFileState::Corrupt,
+        },
+    }
+}
+
 /// File-backed session. grammers' SQLite storage pulls a second bundled libsql
 /// SQLite into the binary, which collides at link time with chat-core's
 /// rusqlite. A JSON snapshot of the same `SessionData` avoids that and still
@@ -110,22 +160,29 @@ impl From<SessionData> for SessionSnapshot {
 pub(crate) struct FileSession {
     path: PathBuf,
     data: Mutex<SessionSnapshot>,
+    /// Mirrors the on-disk transition through `next_session_file`.
+    state: Mutex<SessionFileState>,
 }
 
 impl FileSession {
     pub(crate) fn open(path: PathBuf) -> Result<Self, SessionFileError> {
-        let data = match load_session(&path)? {
-            Some(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| SessionFileError::Json(error.to_string()))?,
-            // A missing file is a fresh login. Any other read error (locked,
-            // permission denied, ...) must fail loudly: treating it as empty
-            // would let the next persist overwrite the real session and lose
-            // the login.
-            None => SessionSnapshot::default(),
+        let (data, state) = match load_session(&path)? {
+            Some(raw) => (
+                serde_json::from_slice(&raw)
+                    .map_err(|error| SessionFileError::Json(error.to_string()))?,
+                // A successful load leaves an encrypted file.
+                SessionFileState::Encrypted,
+            ),
+            // No file yet: a fresh login. `load_session` above already fails
+            // loudly on any read error, so None cannot hide a permission or
+            // lock problem that would let the next persist overwrite a real
+            // session.
+            None => (SessionSnapshot::default(), SessionFileState::Missing),
         };
         Ok(Self {
             path,
             data: Mutex::new(data),
+            state: Mutex::new(state),
         })
     }
 
@@ -135,7 +192,12 @@ impl FileSession {
     fn persist(&self, data: &SessionSnapshot) -> Result<(), SessionFileError> {
         let raw =
             serde_json::to_vec(data).map_err(|error| SessionFileError::Json(error.to_string()))?;
-        save_session(&self.path, &raw)
+        let mut state = self.state.lock().map_err(|_| SessionFileError::Poisoned)?;
+        // `session_save_encrypts`: Save yields Encrypted for every prior state.
+        let next = next_session_file(*state, SessionFileEvent::Save);
+        save_session(&self.path, &raw)?;
+        *state = next;
+        Ok(())
     }
 }
 
@@ -232,6 +294,8 @@ impl Session for FileSession {
 }
 
 /// Encrypt `plaintext` and replace `path` atomically.
+/// Mirrors `session_save_encrypts` in `spec/LAWS.bend`: the result is always
+/// `SessionFileState::Encrypted`, never plaintext.
 pub fn save_session(path: &Path, plaintext: &[u8]) -> Result<(), SessionFileError> {
     let mut file_bytes = Vec::with_capacity(MAGIC.len().saturating_add(plaintext.len() + 64));
     file_bytes.extend_from_slice(MAGIC);
@@ -242,32 +306,67 @@ pub fn save_session(path: &Path, plaintext: &[u8]) -> Result<(), SessionFileErro
 
 /// Read and decrypt a session. Returns `None` only when the file does not
 /// exist. A legacy plaintext JSON file is migrated in place.
+///
+/// The branch below is the Rust mirror of `next_session_file(_, Load)` and
+/// `next_session_file(_, LoadFails)` in `spec/LAWS.bend`. Laws:
+/// `session_load_fails_keeps_file`, `session_plain_migrates`.
 pub fn load_session(path: &Path) -> Result<Option<Vec<u8>>, SessionFileError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match next_session_file(SessionFileState::Missing, SessionFileEvent::Load) {
+                SessionFileState::Missing => Ok(None),
+                _ => Err(SessionFileError::Format(String::from(
+                    "session state machine: missing load did not stay missing",
+                ))),
+            };
+        }
         Err(error) => return Err(SessionFileError::Io(error.to_string())),
     };
 
-    if let Some(payload) = bytes.strip_prefix(MAGIC) {
-        return decrypt(payload).map(Some);
-    }
+    let observed = if bytes.strip_prefix(MAGIC).is_some() {
+        SessionFileState::Encrypted
+    } else if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| value.is_object())
+    {
+        SessionFileState::Plain
+    } else {
+        SessionFileState::Corrupt
+    };
 
-    // Legacy plaintext session. Only migrate bytes that actually parse as a
-    // JSON object; anything else is left untouched with a clear error so a
-    // corrupt or foreign file is never overwritten.
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
-        SessionFileError::Format(String::from(
-            "session file is neither encrypted by this app nor legacy JSON; refusing to overwrite it",
-        ))
-    })?;
-    if !value.is_object() {
-        return Err(SessionFileError::Format(String::from(
-            "legacy session file is not a JSON object; refusing to overwrite it",
-        )));
+    match observed {
+        SessionFileState::Missing => Err(SessionFileError::Format(String::from(
+            "session state machine: a present file cannot load as missing",
+        ))),
+        SessionFileState::Encrypted => {
+            // `next_session_file(Encrypted, Load)` is Encrypted.
+            let _after = next_session_file(observed, SessionFileEvent::Load);
+            let payload = bytes.strip_prefix(MAGIC).ok_or_else(|| {
+                SessionFileError::Format(String::from("encrypted session is truncated"))
+            })?;
+            decrypt(payload).map(Some).inspect_err(|_| {
+                // `session_load_fails_keeps_file`: the error path writes nothing.
+                let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
+            })
+        }
+        SessionFileState::Plain => {
+            // `session_plain_migrates`: Load turns Plain into Encrypted.
+            let _after = next_session_file(observed, SessionFileEvent::Load);
+            save_session(path, &bytes).inspect_err(|_| {
+                // `session_load_fails_keeps_file`: a failed migration leaves
+                // the original file in place (atomic write never replaced it).
+                let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
+            })?;
+            Ok(Some(bytes))
+        }
+        SessionFileState::Corrupt => {
+            // `session_load_fails_keeps_file`: never overwrite a corrupt or
+            // foreign file.
+            let _unchanged = next_session_file(observed, SessionFileEvent::LoadFails);
+            Err(SessionFileError::Format(String::from(
+                "session file is neither encrypted by this app nor legacy JSON; refusing to overwrite it",
+            )))
+        }
     }
-    save_session(path, &bytes)?;
-    Ok(Some(bytes))
 }
 
 #[cfg(windows)]
@@ -293,9 +392,19 @@ fn decrypt(payload: &[u8]) -> Result<Vec<u8>, SessionFileError> {
     })
 }
 
+/// Header bytes authenticated as AEAD associated data, so tampering with the
+/// magic or backend byte makes decryption fail instead of being accepted.
+#[cfg(not(windows))]
+fn aad() -> Vec<u8> {
+    let mut header = Vec::with_capacity(MAGIC.len().saturating_add(1));
+    header.extend_from_slice(MAGIC);
+    header.push(BACKEND);
+    header
+}
+
 #[cfg(not(windows))]
 fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::aead::{Aead, Payload};
     use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 
     let key = keyring_key()?;
@@ -303,8 +412,15 @@ fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SessionFileError> {
     let mut nonce = [0_u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce)
         .map_err(|error| SessionFileError::Crypto(format!("session nonce: {error}")))?;
+    let header = aad();
     let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
         .map_err(|_| SessionFileError::Crypto(String::from("session encryption failed")))?;
 
     let mut payload = Vec::with_capacity(NONCE_LEN.saturating_add(ciphertext.len()));
@@ -315,7 +431,7 @@ fn encrypt(plaintext: &[u8]) -> Result<Vec<u8>, SessionFileError> {
 
 #[cfg(not(windows))]
 fn decrypt(payload: &[u8]) -> Result<Vec<u8>, SessionFileError> {
-    use chacha20poly1305::aead::Aead;
+    use chacha20poly1305::aead::{Aead, Payload};
     use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 
     let (backend, rest) = payload
@@ -334,8 +450,15 @@ fn decrypt(payload: &[u8]) -> Result<Vec<u8>, SessionFileError> {
         .ok_or_else(|| SessionFileError::Format(String::from("encrypted session is truncated")))?;
     let key = keyring_key()?;
     let cipher = XChaCha20Poly1305::new(&key.into());
+    let header = aad();
     cipher
-        .decrypt(XNonce::from_slice(nonce), ciphertext)
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &header,
+            },
+        )
         .map_err(|_| {
             SessionFileError::Crypto(String::from(
                 "session decrypt failed (wrong OS keychain key or corrupted file); refusing to overwrite it",

@@ -161,8 +161,81 @@ fn validate_credentials(
     Ok((api_id, hash.to_owned()))
 }
 
+/// Pair presence for one credential source. Rust mirror of `CredPair` in
+/// `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredPair {
+    Absent,
+    Half,
+    Present,
+}
+
+/// Winning source (or the half/none errors). Rust mirror of `CredResolution`
+/// in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredResolution {
+    None,
+    Half,
+    Env,
+    File,
+    Baked,
+}
+
+/// One-to-one Rust mirror of `resolve_source` in `spec/LAWS.bend`.
+/// Laws: `cred_env_wins`, `cred_file_beats_baked`, `cred_baked_last_resort`,
+/// `cred_env_half_is_error`, `cred_file_half_is_error`,
+/// `cred_baked_half_is_error`, `cred_none_missing`.
+fn resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution {
+    match env {
+        CredPair::Present => CredResolution::Env,
+        CredPair::Half => CredResolution::Half,
+        CredPair::Absent => match file {
+            CredPair::Present => CredResolution::File,
+            CredPair::Half => CredResolution::Half,
+            CredPair::Absent => match baked {
+                CredPair::Present => CredResolution::Baked,
+                CredPair::Half => CredResolution::Half,
+                CredPair::Absent => CredResolution::None,
+            },
+        },
+    }
+}
+
+fn pair_of(id: bool, hash: bool) -> CredPair {
+    match (id, hash) {
+        (true, true) => CredPair::Present,
+        (false, false) => CredPair::Absent,
+        _ => CredPair::Half,
+    }
+}
+
+/// Presence of the two JSON keys in `telegram.json`. A JSON object with both
+/// keys is Present, exactly one key is Half (law `cred_file_half_is_error`), and
+/// an unreadable shape stays Present so the parse in the File arm reports the
+/// real syntax/strictness error.
+fn file_presence(raw: Option<&str>) -> CredPair {
+    match raw {
+        None => CredPair::Absent,
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => {
+                let id = value.get("api_id").is_some();
+                let hash = value.get("api_hash").is_some();
+                match (id, hash) {
+                    (true, true) => CredPair::Present,
+                    (false, false) => CredPair::Present,
+                    _ => CredPair::Half,
+                }
+            }
+            Err(_) => CredPair::Present,
+        },
+    }
+}
+
 /// Credential order: runtime env, then the app-data file, then the values baked
 /// into the binary. Env and file are developer overrides; end users have none.
+///
+/// The branch selection is `resolve_source` above, the Rust mirror of
+/// `spec/LAWS.bend`.
 ///
 /// Inputs are explicit so the smoke can prove the order with fake values
 /// without mutating the process environment.
@@ -172,33 +245,59 @@ pub fn resolve_credentials(
     baked: Option<(&str, &str)>,
 ) -> Result<(i32, String), TelegramError> {
     let env_value = |key: &str| env(key).filter(|value| !value.trim().is_empty());
-    match (env_value("TG_API_ID"), env_value("TG_API_HASH")) {
-        (Some(id), Some(hash)) => {
-            return validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH");
-        }
-        (None, None) => {}
-        _ => {
-            return Err(TelegramError::Config(String::from(
-                "set both TG_API_ID and TG_API_HASH, or neither",
-            )));
-        }
-    }
+    let env_id = env_value("TG_API_ID");
+    let env_hash = env_value("TG_API_HASH");
+    let env_pair = pair_of(env_id.is_some(), env_hash.is_some());
 
-    let path = data_dir.join("telegram.json");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => {
+    // Only consult the file when env cannot win, so an env override still
+    // works even when telegram.json is missing or unreadable.
+    let file_raw = if env_pair == CredPair::Absent {
+        match std::fs::read_to_string(data_dir.join("telegram.json")) {
+            Ok(raw) => Some(raw),
+            // No override file: fall through to the build-time pair.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(TelegramError::Io(error.to_string())),
+        }
+    } else {
+        None
+    };
+    // A file with both keys is Present, exactly one key is Half
+    // (`cred_file_half_is_error`), and a malformed file stays Present so the
+    // parse in the File arm reports the real error.
+    let file_pair = file_presence(file_raw.as_deref());
+    let baked_pair = if baked.is_some() {
+        CredPair::Present
+    } else {
+        CredPair::Absent
+    };
+
+    match resolve_source(env_pair, file_pair, baked_pair) {
+        CredResolution::Env => match (env_id, env_hash) {
+            (Some(id), Some(hash)) => validate_credentials(&id, &hash, "TG_API_ID/TG_API_HASH"),
+            // The Half arm below owns this case; keep a clear error if the
+            // mirror ever changes.
+            _ => Err(TelegramError::Config(String::from(
+                "set both TG_API_ID and TG_API_HASH, or neither",
+            ))),
+        },
+        CredResolution::File => {
+            let raw = file_raw.ok_or_else(|| {
+                TelegramError::Config(String::from("telegram.json: file disappeared"))
+            })?;
             let file: FileConfig = serde_json::from_str(&raw)
                 .map_err(|error| TelegramError::Config(format!("telegram.json: {error}")))?;
-            return validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json");
+            validate_credentials(&file.api_id.to_string(), &file.api_hash, "telegram.json")
         }
-        // No override file: fall through to the build-time pair.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(TelegramError::Io(error.to_string())),
-    }
-
-    match baked {
-        Some((id, hash)) => validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH"),
-        None => Err(TelegramError::MissingCredentials),
+        CredResolution::Baked => match baked {
+            Some((id, hash)) => {
+                validate_credentials(id, hash, "CHATZ_TG_API_ID/CHATZ_TG_API_HASH")
+            }
+            None => Err(TelegramError::MissingCredentials),
+        },
+        CredResolution::Half => Err(TelegramError::Config(String::from(
+            "an incomplete credential source: set both values (TG_API_ID/TG_API_HASH, telegram.json api_id/api_hash, or the baked pair)",
+        ))),
+        CredResolution::None => Err(TelegramError::MissingCredentials),
     }
 }
 
