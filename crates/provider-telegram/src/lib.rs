@@ -120,8 +120,8 @@ impl std::fmt::Debug for TelegramConfig {
 
 /// Compile-time developer credentials, baked by release builds. option_env!
 /// reads the build environment only, so nothing lands in a tracked file.
-pub const BAKED_API_ID: Option<&str> = option_env!("CHATZ_TG_API_ID");
-pub const BAKED_API_HASH: Option<&str> = option_env!("CHATZ_TG_API_HASH");
+const BAKED_API_ID: Option<&str> = option_env!("CHATZ_TG_API_ID");
+const BAKED_API_HASH: Option<&str> = option_env!("CHATZ_TG_API_HASH");
 
 /// True when this binary carries a valid baked pair, i.e. end users only need
 /// phone + code. The UI uses it to hide the developer-only credentials hint.

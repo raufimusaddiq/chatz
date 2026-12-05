@@ -15,7 +15,7 @@ use chat_core::{
 };
 use provider_telegram::{
     TelegramCommand, TelegramConfig, TelegramError, TelegramMark, TelegramProvider,
-    resolve_credentials,
+    has_baked_credentials, resolve_credentials,
 };
 
 /// Fake values only. The real developer credentials are never read here.
@@ -187,10 +187,28 @@ fn config_child(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
             Err(TelegramError::Config(message)) if message.contains("both") => {}
             other => return Err(format!("half an env pair must fail, got {other:?}").into()),
         },
-        Some("none") => match loaded {
-            Err(TelegramError::MissingCredentials) => {}
-            other => return Err(format!("empty sources must fail clearly, got {other:?}").into()),
-        },
+        // Depends on how this binary was built, not on the runtime env: a
+        // release build has CHATZ_TG_* baked in, so "none" resolves the baked
+        // pair; a developer build has nothing and must fail clearly. Never
+        // print the baked values.
+        Some("none") => {
+            if has_baked_credentials() {
+                let config = loaded?;
+                check(
+                    config.api_id > 0,
+                    "baked builds must resolve the compile-time pair",
+                )?;
+            } else {
+                match loaded {
+                    Err(TelegramError::MissingCredentials) => {}
+                    other => {
+                        return Err(
+                            format!("empty sources must fail clearly, got {other:?}").into()
+                        );
+                    }
+                }
+            }
+        }
         other => return Err(format!("unknown config child mode: {other:?}").into()),
     }
     println!("auth_flow_smoke: config child {mode:?} OK");
