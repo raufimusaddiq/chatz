@@ -53,10 +53,10 @@ jobs:
             artifact: chatz-windows-x64
           - os: ubuntu-latest
             artifact: chatz-linux-x64
-          - os: macos-15-intel
-            artifact: chatz-macos-x64
+          # One macOS job on the arm64 runner builds a universal app; there is
+          # no Intel runner and no separate arm64 artifact.
           - os: macos-latest
-            artifact: chatz-macos-arm64
+            artifact: chatz-macos-universal
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -137,9 +137,41 @@ jobs:
           echo "::warning::this build has NO baked Telegram or Slack credentials"
 
       - name: Build (release, embedded sidecar, unbaked)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: cargo build --release -p app-ui
+
+      # One universal macOS app: cross-compile app-ui for both Apple slices on
+      # the arm64 runner, embed one lipo'd universal sidecar, then lipo the two
+      # binaries into a single executable. No Intel runner, no 30-minute job.
+      - name: Build universal (release, embedded universal sidecar, unbaked)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Headroom check before the double build (hosted runners have ~14 GB).
+          df -h
+          go_dir="$RUNNER_TEMP/chatz-sidecar"
+          arm="$go_dir/wa-sidecar-arm64"
+          amd="$go_dir/wa-sidecar-amd64"
+          universal="$go_dir/wa-sidecar"
+          mkdir -p "$go_dir"
+          # Universal Go sidecar first: both arches lipo'd into one image.
+          ( cd sidecar-go && GOOS=darwin GOARCH=arm64 go build -trimpath -o "$arm" . )
+          ( cd sidecar-go && GOOS=darwin GOARCH=amd64 go build -trimpath -o "$amd" . )
+          lipo -create "$arm" "$amd" -output "$universal"
+          lipo -info "$universal"
+          # Both app-ui slices embed the SAME universal sidecar image, so its
+          # sha256 matches on either architecture.
+          export CHATZ_SIDECAR_IMAGE="$universal"
+          cargo build --release -p app-ui --target aarch64-apple-darwin
+          cargo build --release -p app-ui --target x86_64-apple-darwin
+          mkdir -p universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/app-ui \
+            target/x86_64-apple-darwin/release/app-ui \
+            -output universal/app-ui
+          lipo -info universal/app-ui
 
       # Windows signs in a fixed order: the sidecar BEFORE embedding, then
       # app-ui.exe, then the Inno installer. Dry runs always use the ephemeral
@@ -264,7 +296,7 @@ jobs:
           ls -l dist
           sha256sum dist/*
 
-      - name: Package (macOS .app in .dmg)
+      - name: Package (universal macOS .app in .dmg)
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -272,8 +304,9 @@ jobs:
           rm -rf build dist
           app="build/ChatMux.app"
           mkdir -p "$app/Contents/MacOS" dist
-          cp target/release/app-ui "$app/Contents/MacOS/chatz"
+          cp universal/app-ui "$app/Contents/MacOS/chatz"
           chmod +x "$app/Contents/MacOS/chatz"
+          lipo -info "$app/Contents/MacOS/chatz"
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -289,8 +322,11 @@ jobs:
           </dict>
           </plist>
           EOF
+          # Free the double build tree before hdiutil so space is never short.
+          rm -rf target universal "$RUNNER_TEMP/chatz-sidecar"
+          df -h
           hdiutil create -volname ChatMux -srcfolder "$app" -ov -format UDZO \
-            "dist/${{ matrix.artifact }}-${CHATZ_VERSION}.dmg"
+            "dist/chatz-macos-universal-${CHATZ_VERSION}.dmg"
           ls -lh dist
 
       # Dry-run artifacts only. They are unbaked, so a public-repo download is
@@ -303,7 +339,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Tag-only: open the GitHub Release up front so the four OS builds upload
+  # Tag-only: open the GitHub Release up front so the three OS builds upload
   # their assets concurrently without racing on create.
   create-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -340,10 +376,10 @@ jobs:
             artifact: chatz-windows-x64
           - os: ubuntu-latest
             artifact: chatz-linux-x64
-          - os: macos-15-intel
-            artifact: chatz-macos-x64
+          # One macOS job on the arm64 runner builds a universal app; there is
+          # no Intel runner and no separate arm64 artifact.
           - os: macos-latest
-            artifact: chatz-macos-arm64
+            artifact: chatz-macos-universal
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -437,9 +473,41 @@ jobs:
           fi
 
       - name: Build (release, embedded sidecar + baked keys)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: cargo build --release -p app-ui
+
+      # One universal macOS app: cross-compile app-ui for both Apple slices on
+      # the arm64 runner, embed one lipo'd universal sidecar, then lipo the two
+      # binaries into a single executable. No Intel runner, no 30-minute job.
+      - name: Build universal (release, embedded universal sidecar + baked keys)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Headroom check before the double build (hosted runners have ~14 GB).
+          df -h
+          go_dir="$RUNNER_TEMP/chatz-sidecar"
+          arm="$go_dir/wa-sidecar-arm64"
+          amd="$go_dir/wa-sidecar-amd64"
+          universal="$go_dir/wa-sidecar"
+          mkdir -p "$go_dir"
+          # Universal Go sidecar first: both arches lipo'd into one image.
+          ( cd sidecar-go && GOOS=darwin GOARCH=arm64 go build -trimpath -o "$arm" . )
+          ( cd sidecar-go && GOOS=darwin GOARCH=amd64 go build -trimpath -o "$amd" . )
+          lipo -create "$arm" "$amd" -output "$universal"
+          lipo -info "$universal"
+          # Both app-ui slices embed the SAME universal sidecar image, so its
+          # sha256 matches on either architecture.
+          export CHATZ_SIDECAR_IMAGE="$universal"
+          cargo build --release -p app-ui --target aarch64-apple-darwin
+          cargo build --release -p app-ui --target x86_64-apple-darwin
+          mkdir -p universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/app-ui \
+            target/x86_64-apple-darwin/release/app-ui \
+            -output universal/app-ui
+          lipo -info universal/app-ui
 
       - name: Build, sign and package (Windows)
         if: runner.os == 'Windows'
@@ -569,7 +637,7 @@ jobs:
           ls -l dist
           sha256sum dist/*
 
-      - name: Package (macOS .app in .dmg)
+      - name: Package (universal macOS .app in .dmg)
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -577,8 +645,9 @@ jobs:
           rm -rf build dist
           app="build/ChatMux.app"
           mkdir -p "$app/Contents/MacOS" dist
-          cp target/release/app-ui "$app/Contents/MacOS/chatz"
+          cp universal/app-ui "$app/Contents/MacOS/chatz"
           chmod +x "$app/Contents/MacOS/chatz"
+          lipo -info "$app/Contents/MacOS/chatz"
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -594,8 +663,11 @@ jobs:
           </dict>
           </plist>
           EOF
+          # Free the double build tree before hdiutil so space is never short.
+          rm -rf target universal "$RUNNER_TEMP/chatz-sidecar"
+          df -h
           hdiutil create -volname ChatMux -srcfolder "$app" -ov -format UDZO \
-            "dist/${{ matrix.artifact }}-${CHATZ_VERSION}.dmg"
+            "dist/chatz-macos-universal-${CHATZ_VERSION}.dmg"
           ls -lh dist
 
       # Baked binaries go straight to the approved Release; never through

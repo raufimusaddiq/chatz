@@ -3,4 +3,7 @@
 # rustup, so a new stable cannot change the lints under a green PR unnoticed.
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]
+# Both Apple slices, so the one arm64 macOS release job can cross-compile a
+# universal app without installing targets by hand. Harmless on other hosts.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 profile = "minimal"
