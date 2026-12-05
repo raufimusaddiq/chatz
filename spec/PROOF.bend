@@ -77,6 +77,22 @@ def Laws.unread_reset_from_any(curr):
   {==}
 
 # ---------------------------------------------------------------------------
+# L3 + L5: room open
+# ---------------------------------------------------------------------------
+
+def Laws.open_room_clears_unread(p):
+  match p:
+    case Laws.MkRoomPair{first, second}:
+      match first:
+        case Laws.MkRoom{+msgs, unread}:
+          {==}
+
+def Laws.open_room_other_platform_untouched(p):
+  match p:
+    case Laws.MkRoomPair{_, second}:
+      {==}
+
+# ---------------------------------------------------------------------------
 # L6
 # ---------------------------------------------------------------------------
 

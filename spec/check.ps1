@@ -3,6 +3,13 @@
 # Bend 2 runs inside WSL (it does not run natively on Windows); missing
 # optional tools are skipped with a warning so the rest of the gate can run.
 
+# Rune's Windows GNU build needs MSYS2 binutils (dlltool) on PATH. The MSVC
+# toolchain does not, so this is a no-op there; it never overrides an existing entry.
+$msysBin = 'C:\msys64\ucrt64\bin'
+if ((Test-Path $msysBin) -and (($env:PATH -split ';') -notcontains $msysBin)) {
+    $env:PATH = "$msysBin;$env:PATH"
+}
+
 $root = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path
 Set-Location $root
 
