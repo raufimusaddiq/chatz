@@ -1,0 +1,398 @@
+//! `slack-morphism` transport: Web API calls plus Socket Mode push events.
+//!
+//! This module is the only place the network library is touched. It maps Slack
+//! models into owned chat-core values so the rest of the app sees the same
+//! `ProviderEvent` stream as every other provider.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chat_core::{
+    MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
+};
+use slack_morphism::errors::SlackClientError;
+use slack_morphism::prelude::*;
+use tokio::sync::mpsc;
+
+use crate::{
+    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackTransport,
+    slack_error_class,
+};
+
+/// Socket Mode listener type for the Hyper connector.
+type SlackSocketListener = SlackClientSocketModeListener<SlackClientHyperHttpsConnector>;
+
+/// Everything the socket layer can hand back to `run_with`.
+enum TransportSignal {
+    Message(UnifiedMessage),
+    Failed(SlackError),
+}
+
+/// Callback context stored in the listener environment.
+#[derive(Clone)]
+struct SocketContext {
+    signals: mpsc::Sender<TransportSignal>,
+    self_user: Option<String>,
+    self_bot: Option<String>,
+    dropped: Arc<AtomicU64>,
+}
+
+/// Real transport. The token is held in memory only.
+pub struct MorphismTransport {
+    client: Arc<SlackHyperClient>,
+    token: SlackApiToken,
+    app_token: Option<SlackApiToken>,
+    self_user: Option<String>,
+    self_bot: Option<String>,
+    incoming_tx: mpsc::Sender<TransportSignal>,
+    incoming: mpsc::Receiver<TransportSignal>,
+    dropped: Arc<AtomicU64>,
+    listener: Option<SlackSocketListener>,
+}
+
+impl std::fmt::Debug for MorphismTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MorphismTransport")
+            .field("token", &"<redacted>")
+            .field("app_token", &self.app_token.as_ref().map(|_| "<redacted>"))
+            .field("self_user", &self.self_user)
+            .field("listener", &self.listener.is_some())
+            .finish()
+    }
+}
+
+impl MorphismTransport {
+    pub fn new(config: &SlackConfig) -> Result<Self, SlackError> {
+        let connector = SlackClientHyperConnector::new()
+            .map_err(|error| SlackError::Retryable {
+                detail: error.to_string(),
+            })?;
+        let client = Arc::new(SlackClient::new(connector));
+        let token = SlackApiToken::new(SlackApiTokenValue::from(config.token.clone()));
+        let app_token = config
+            .app_token
+            .as_ref()
+            .map(|value| SlackApiToken::new(SlackApiTokenValue::from(value.clone())));
+        let (incoming_tx, incoming) = mpsc::channel(CHANNEL_CAPACITY);
+        Ok(Self {
+            client,
+            token,
+            app_token,
+            self_user: None,
+            self_bot: None,
+            incoming_tx,
+            incoming,
+            dropped: Arc::new(AtomicU64::new(0)),
+            listener: None,
+        })
+    }
+
+    async fn start_socket(&mut self) -> Result<(), SlackError> {
+        let Some(app_token) = self.app_token.clone() else {
+            return Ok(());
+        };
+        let context = SocketContext {
+            signals: self.incoming_tx.clone(),
+            self_user: self.self_user.clone(),
+            self_bot: self.self_bot.clone(),
+            dropped: self.dropped.clone(),
+        };
+        let environment = SlackClientEventsListenerEnvironment::new(self.client.clone());
+        environment
+            .user_state
+            .write()
+            .await
+            .set_user_state(context);
+        let environment = Arc::new(environment.with_error_handler(socket_error));
+        let callbacks = SlackSocketModeListenerCallbacks::new().with_push_events(push_event);
+        let listener = SlackClientSocketModeListener::new(
+            &SlackClientSocketModeConfig::new(),
+            environment,
+            callbacks,
+        );
+        listener
+            .listen_for(&app_token)
+            .await
+            .map_err(map_error)?;
+        listener.start().await;
+        self.listener = Some(listener);
+        Ok(())
+    }
+}
+
+impl SlackTransport for MorphismTransport {
+    async fn connect(&mut self) -> Result<(), SlackError> {
+        // Reconnect replaces the dead socket; the old listener owns background
+        // WSS tasks, so shut them down before opening a replacement.
+        if let Some(listener) = self.listener.take() {
+            listener.shutdown().await;
+        }
+        let session = self.client.open_session(&self.token);
+        let auth = session.auth_test().await.map_err(map_error)?;
+        self.self_user = Some(auth.user_id.0.clone());
+        self.self_bot = auth.bot_id.as_ref().map(|bot| bot.0.clone());
+        self.start_socket().await
+    }
+
+    async fn rooms(&mut self) -> Result<Vec<Room>, SlackError> {
+        let session = self.client.open_session(&self.token);
+        let request = SlackApiConversationsListRequest::new()
+            .with_limit(200_u16)
+            .with_exclude_archived(true)
+            .with_types(vec![
+                SlackConversationType::Public,
+                SlackConversationType::Private,
+                SlackConversationType::Im,
+                SlackConversationType::Mpim,
+            ]);
+        let response = session
+            .conversations_list(&request)
+            .await
+            .map_err(map_error)?;
+        Ok(response
+            .channels
+            .iter()
+            .map(|channel| {
+                let id = channel.id.0.clone();
+                Room {
+                    id: RoomId::new(id.clone()),
+                    platform: Platform::Slack,
+                    name: channel.name.clone().unwrap_or(id),
+                }
+            })
+            .collect())
+    }
+
+    async fn history(
+        &mut self,
+        room: &RoomId,
+        before: Option<&MessageId>,
+        limit: u32,
+    ) -> Result<Vec<UnifiedMessage>, SlackError> {
+        let session = self.client.open_session(&self.token);
+        let mut request = SlackApiConversationsHistoryRequest::new()
+            .with_channel(SlackChannelId(room.as_str().to_owned()))
+            .with_limit(u16::try_from(limit).unwrap_or(100));
+        if let Some(before) = before {
+            request = request.with_latest(SlackTs(before.as_str().to_owned()));
+        }
+        let response = session
+            .conversations_history(&request)
+            .await
+            .map_err(map_error)?;
+        let self_user = self.self_user.as_deref();
+        let self_bot = self.self_bot.as_deref();
+        Ok(response
+            .messages
+            .iter()
+            .filter_map(|message| history_message(room, message, self_user, self_bot))
+            .collect())
+    }
+
+    async fn send_text(
+        &mut self,
+        room: &RoomId,
+        text: &str,
+    ) -> Result<UnifiedMessage, SlackError> {
+        let session = self.client.open_session(&self.token);
+        let request = SlackApiChatPostMessageRequest::new(
+            SlackChannelId(room.as_str().to_owned()),
+            SlackMessageContent::new().with_text(text.to_owned()),
+        );
+        let response = session
+            .chat_post_message(&request)
+            .await
+            .map_err(map_error)?;
+        let timestamp = response.ts.0.clone();
+        let mut message = UnifiedMessage::new(
+            Platform::Slack,
+            room.clone(),
+            MessageId::new(timestamp.clone()),
+            slack_ts_millis(&timestamp),
+            true,
+            MessageContent::Text(text.to_owned()),
+        );
+        message.advance_status(MessageStatus::Sent);
+        Ok(message)
+    }
+
+    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
+        match self.incoming.recv().await {
+            Some(TransportSignal::Message(message)) => Ok(Some(message)),
+            Some(TransportSignal::Failed(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+}
+
+fn map_error(error: SlackClientError) -> SlackError {
+    let kind = match &error {
+        SlackClientError::RateLimitError(_) => SlackErrorKind::RateLimit,
+        SlackClientError::ApiError(api) if fatal_code(&api.code) => SlackErrorKind::AuthFatal,
+        _ => SlackErrorKind::Transport,
+    };
+    match slack_error_class(kind) {
+        SlackErrorClass::Fatal => SlackError::Fatal {
+            detail: error.to_string(),
+        },
+        SlackErrorClass::RetryAfter => {
+            let retry_after = match &error {
+                SlackClientError::RateLimitError(rate) => rate
+                    .retry_after
+                    .map(|delay| u32::try_from(delay.as_secs()).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            SlackError::RateLimited { retry_after }
+        }
+        SlackErrorClass::Retryable => SlackError::Retryable {
+            detail: error.to_string(),
+        },
+    }
+}
+
+/// Slack codes that mean the token itself is bad. These never enter a retry
+/// loop; the user must supply a new token.
+fn fatal_code(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_auth" | "token_revoked" | "account_inactive" | "not_authed"
+    )
+}
+
+fn socket_error(
+    error: Box<dyn std::error::Error + Send + Sync>,
+    _client: Arc<SlackHyperClient>,
+    states: SlackClientEventsUserState,
+) -> HttpStatusCode {
+    eprintln!("chatmux: slack socket error: {error}");
+    let signal = TransportSignal::Failed(SlackError::Retryable {
+        detail: format!("socket: {error}"),
+    });
+    if let Ok(guard) = states.try_read()
+        && let Some(context) = guard.get_user_state::<SocketContext>()
+        && context.signals.try_send(signal).is_err()
+    {
+        note_drop(&context.dropped, "socket error");
+    }
+    HttpStatusCode::OK
+}
+
+async fn push_event(
+    event: SlackPushEventCallback,
+    _client: Arc<SlackHyperClient>,
+    states: SlackClientEventsUserState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let context = {
+        let guard = states.read().await;
+        guard.get_user_state::<SocketContext>().cloned()
+    };
+    let Some(context) = context else {
+        return Ok(());
+    };
+    if let Some(message) = event_message(
+        &event.event,
+        context.self_user.as_deref(),
+        context.self_bot.as_deref(),
+    ) {
+        // Never await / block the ACK path. A full queue drops the event; the
+        // L2 upsert makes Slack's redelivery harmless.
+        if context.signals.try_send(TransportSignal::Message(message)).is_err() {
+            note_drop(&context.dropped, "event");
+        }
+    }
+    Ok(())
+}
+
+fn note_drop(dropped: &AtomicU64, what: &str) {
+    let total = dropped.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    eprintln!("chatmux: slack {what} dropped (queue full, total {total})");
+}
+
+fn event_message(
+    body: &SlackEventCallbackBody,
+    self_user: Option<&str>,
+    self_bot: Option<&str>,
+) -> Option<UnifiedMessage> {
+    let SlackEventCallbackBody::Message(event) = body else {
+        return None;
+    };
+    let channel = event.origin.channel.as_ref()?;
+    let timestamp = event.origin.ts.0.clone();
+    let text = event
+        .content
+        .as_ref()
+        .and_then(|content| content.text.clone())
+        .unwrap_or_default();
+    let is_from_me = sender_is_me(
+        event.sender.user.as_ref().map(|user| user.0.as_str()),
+        event.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
+        self_user,
+        self_bot,
+    );
+    Some(UnifiedMessage::new(
+        Platform::Slack,
+        RoomId::new(channel.0.clone()),
+        MessageId::new(timestamp.clone()),
+        slack_ts_millis(&timestamp),
+        is_from_me,
+        text_content(text),
+    ))
+}
+
+fn history_message(
+    room: &RoomId,
+    message: &SlackHistoryMessage,
+    self_user: Option<&str>,
+    self_bot: Option<&str>,
+) -> Option<UnifiedMessage> {
+    let timestamp = message.origin.ts.0.clone();
+    let text = message.content.text.clone().unwrap_or_default();
+    let is_from_me = sender_is_me(
+        message.sender.user.as_ref().map(|user| user.0.as_str()),
+        message.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
+        self_user,
+        self_bot,
+    );
+    Some(UnifiedMessage::new(
+        Platform::Slack,
+        room.clone(),
+        MessageId::new(timestamp.clone()),
+        slack_ts_millis(&timestamp),
+        is_from_me,
+        text_content(text),
+    ))
+}
+
+fn sender_is_me(
+    sender_user: Option<&str>,
+    sender_bot: Option<&str>,
+    self_user: Option<&str>,
+    self_bot: Option<&str>,
+) -> bool {
+    sender_user.is_some_and(|user| Some(user) == self_user)
+        || sender_bot.is_some_and(|bot| Some(bot) == self_bot)
+}
+
+fn text_content(text: String) -> MessageContent {
+    if text.is_empty() {
+        MessageContent::Unsupported
+    } else {
+        MessageContent::Text(text)
+    }
+}
+
+/// Slack `ts` is `"seconds.fraction"`. Produce milliseconds without indexing or
+/// floats so an odd payload degrades to an epoch value instead of panicking.
+fn slack_ts_millis(ts: &str) -> i64 {
+    let (seconds, fraction) = ts.split_once('.').unwrap_or((ts, "0"));
+    let seconds = seconds.parse::<i64>().unwrap_or(0);
+    let digits: String = fraction.chars().take(3).collect();
+    let millis = match digits.len() {
+        0 => 0,
+        1 => digits.parse::<i64>().unwrap_or(0).saturating_mul(100),
+        2 => digits.parse::<i64>().unwrap_or(0).saturating_mul(10),
+        _ => digits.parse::<i64>().unwrap_or(0),
+    };
+    seconds.saturating_mul(1_000).saturating_add(millis)
+}

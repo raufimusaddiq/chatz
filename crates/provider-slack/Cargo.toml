@@ -1,0 +1,16 @@
+[package]
+name = "provider-slack"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chat-core = { path = "../chat-core" }
+slack-morphism = { version = "2.34", features = ["hyper"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

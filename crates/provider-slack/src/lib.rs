@@ -1,0 +1,694 @@
+#![forbid(unsafe_code)]
+#![allow(async_fn_in_trait)]
+
+//! Native Slack provider over `slack-morphism`.
+//!
+//! The provider owns the Socket Mode / Web API loop on a Tokio worker and
+//! reports owned `ProviderEvent`s over a bounded mpsc(256) to the UI thread,
+//! which is the only owner of `AppState` and SQLite. `send_text` is gated by
+//! chat-core's `ConnectedToken` (L4). The token comes from the process
+//! environment (`CHATMUX_SLACK_TOKEN` or `SLACK_BOT_TOKEN`/`SLACK_USER_TOKEN`)
+//! and is never written to disk by this crate, so there is no token at rest to
+//! encrypt here. Notifications use the existing `notify_decision` / live
+//! watermark path in the UI: Slack emits plain `MessageReceived` events.
+
+mod morphism;
+
+pub use morphism::MorphismTransport;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chat_core::{
+    AuthState, ChatProvider, ConnectedToken, CoreError, MessageId, Platform, ProviderEvent, Room,
+    RoomId, UnifiedMessage,
+};
+use tokio::sync::mpsc;
+
+/// Bounded provider -> UI channel (BLUEPRINT 7D).
+pub const CHANNEL_CAPACITY: usize = 256;
+
+/// Largest page `conversations.history` may request. Mirrors `100n` in
+/// spec/LAWS.bend.
+pub const HISTORY_PAGE_MAX: u32 = 100;
+
+/// Wakes the rune event loop after an event is queued.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Marker for the Slack platform capability token.
+#[derive(Debug, Clone, Copy)]
+pub struct SlackMark;
+
+/// Auth outcome from the pure transition. Mirrors `SlackAuth` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackAuth {
+    Connected,
+    Disconnected,
+    Error,
+}
+
+impl SlackAuth {
+    fn to_state(self) -> AuthState {
+        match self {
+            Self::Connected => AuthState::Connected,
+            Self::Disconnected => AuthState::Disconnected,
+            Self::Error => AuthState::Error,
+        }
+    }
+}
+
+/// One-to-one Rust mirror of `slack_auth_transition` in spec/LAWS.bend.
+///
+/// LAW: slack_token_connects
+/// LAW: slack_no_token_disconnects
+/// LAW: slack_transport_failure_errors
+pub fn slack_auth_transition(has_token: bool, transport_ok: bool) -> SlackAuth {
+    match has_token {
+        false => SlackAuth::Disconnected,
+        true => match transport_ok {
+            true => SlackAuth::Connected,
+            false => SlackAuth::Error,
+        },
+    }
+}
+
+/// Reconnect delay ladder. Mirrors `SlackBackoff` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackBackoff {
+    SB1,
+    SB2,
+    SB4,
+    SB8,
+    SB16,
+    SB30,
+}
+
+impl SlackBackoff {
+    pub fn millis(self) -> u64 {
+        match self {
+            Self::SB1 => 1_000,
+            Self::SB2 => 2_000,
+            Self::SB4 => 4_000,
+            Self::SB8 => 8_000,
+            Self::SB16 => 16_000,
+            Self::SB30 => 30_000,
+        }
+    }
+}
+
+/// First delay after a successful connect is irrelevant; a dropped socket
+/// starts the ladder at one second. Mirrors `slack_initial_backoff`.
+///
+/// LAW: slack_backoff_starts_small
+pub fn slack_initial_backoff() -> SlackBackoff {
+    SlackBackoff::SB1
+}
+
+/// Capped exponential growth for reconnect attempts. Mirrors
+/// `slack_bump_backoff` in spec/LAWS.bend.
+///
+/// LAW: slack_backoff_doubles
+/// LAW: slack_backoff_grows
+/// LAW: slack_backoff_capped
+pub fn slack_bump_backoff(current: SlackBackoff) -> SlackBackoff {
+    match current {
+        SlackBackoff::SB1 => SlackBackoff::SB2,
+        SlackBackoff::SB2 => SlackBackoff::SB4,
+        SlackBackoff::SB4 => SlackBackoff::SB8,
+        SlackBackoff::SB8 => SlackBackoff::SB16,
+        SlackBackoff::SB16 => SlackBackoff::SB30,
+        SlackBackoff::SB30 => SlackBackoff::SB30,
+    }
+}
+
+/// A successful connect resets the ladder. Mirrors `slack_backoff_after`.
+///
+/// LAW: slack_backoff_resets_on_connect
+pub fn slack_backoff_after(connected: bool, current: SlackBackoff) -> SlackBackoff {
+    match connected {
+        true => slack_initial_backoff(),
+        false => current,
+    }
+}
+
+/// Honor Slack's `Retry-After`, floored at one second and capped at one hour.
+/// Mirrors `slack_retry_after` in spec/LAWS.bend.
+///
+/// LAW: slack_retry_floor_one
+/// LAW: slack_retry_honors_server
+/// LAW: slack_retry_capped
+pub fn slack_retry_after(server_seconds: u32) -> u32 {
+    server_seconds.clamp(1, 3600)
+}
+
+/// Clamp a history request to Slack's `1..=100` range. Mirrors
+/// `slack_history_limit` in spec/LAWS.bend.
+///
+/// LAW: slack_history_zero_is_one
+/// LAW: slack_history_keeps
+/// LAW: slack_history_caps
+pub fn slack_history_limit(requested: u32) -> u32 {
+    requested.clamp(1, HISTORY_PAGE_MAX)
+}
+
+/// Errors are classified before any retry decision. Mirrors
+/// `SlackErrorKind` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackErrorKind {
+    AuthFatal,
+    Transport,
+    RateLimit,
+}
+
+/// Retry policy class. Mirrors `SlackErrorClass` in spec/LAWS.bend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlackErrorClass {
+    Fatal,
+    Retryable,
+    RetryAfter,
+}
+
+/// One-to-one Rust mirror of `slack_error_class` in spec/LAWS.bend. Called by
+/// `map_error` and `SlackError::class`, so a raw Slack error cannot skip the
+/// fatal/retryable/rate-limit split.
+///
+/// LAW: slack_auth_error_is_fatal
+/// LAW: slack_transport_error_is_retryable
+/// LAW: slack_rate_limit_is_retry_after
+pub fn slack_error_class(kind: SlackErrorKind) -> SlackErrorClass {
+    match kind {
+        SlackErrorKind::AuthFatal => SlackErrorClass::Fatal,
+        SlackErrorKind::Transport => SlackErrorClass::Retryable,
+        SlackErrorKind::RateLimit => SlackErrorClass::RetryAfter,
+    }
+}
+
+/// Whether the class may enter a retry/backoff path. Fatal auth errors never
+/// retry. Mirrors `slack_should_retry` in spec/LAWS.bend.
+///
+/// LAW: slack_fatal_does_not_retry
+/// LAW: slack_transport_retries
+/// LAW: slack_rate_limit_retries
+pub fn slack_should_retry(class: SlackErrorClass) -> bool {
+    match class {
+        SlackErrorClass::Fatal => false,
+        SlackErrorClass::Retryable | SlackErrorClass::RetryAfter => true,
+    }
+}
+
+/// A dropped socket reports Disconnected before reconnect. Mirrors
+/// `slack_socket_disconnect_state` in spec/LAWS.bend.
+///
+/// LAW: slack_socket_disconnect_emits
+pub fn slack_socket_disconnect_state() -> SlackAuth {
+    SlackAuth::Disconnected
+}
+
+/// Failures inside the provider.
+#[derive(Debug, thiserror::Error)]
+pub enum SlackError {
+    #[error(
+        "no Slack token: set CHATMUX_SLACK_TOKEN (or SLACK_BOT_TOKEN / SLACK_USER_TOKEN)"
+    )]
+    MissingToken,
+    #[error("slack auth failed: {detail}")]
+    Fatal { detail: String },
+    #[error("slack transport: {detail}")]
+    Retryable { detail: String },
+    #[error("slack rate limited: retry after {retry_after}s")]
+    RateLimited { retry_after: u32 },
+    #[error("slack command queue is full")]
+    QueueFull,
+}
+
+impl SlackError {
+    pub fn kind(&self) -> SlackErrorKind {
+        match self {
+            Self::Fatal { .. } | Self::MissingToken => SlackErrorKind::AuthFatal,
+            Self::RateLimited { .. } => SlackErrorKind::RateLimit,
+            Self::Retryable { .. } | Self::QueueFull => SlackErrorKind::Transport,
+        }
+    }
+
+    pub fn class(&self) -> SlackErrorClass {
+        slack_error_class(self.kind())
+    }
+}
+
+/// Loaded Slack credentials. Never persisted and never formatted.
+#[derive(Clone)]
+pub struct SlackConfig {
+    pub(crate) token: String,
+    pub(crate) app_token: Option<String>,
+}
+
+impl std::fmt::Debug for SlackConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackConfig")
+            .field("token", &"<redacted>")
+            .field("app_token", &self.app_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl SlackConfig {
+    /// Build a config from explicit values (tests, embedders). The token is
+    /// held in memory only.
+    pub fn new(token: impl Into<String>, app_token: Option<String>) -> Self {
+        Self {
+            token: token.into(),
+            app_token: app_token.filter(|value| !value.trim().is_empty()),
+        }
+    }
+
+    /// Resolve the token from the environment. The token is never read from a
+    /// tracked file and never written back, so nothing sensitive is at rest.
+    pub fn load() -> Result<Self, SlackError> {
+        let token = resolve_token(|key| std::env::var(key).ok()).ok_or(SlackError::MissingToken)?;
+        let app_token = first_env(
+            |key| std::env::var(key).ok(),
+            &[
+                "CHATMUX_SLACK_APP_TOKEN",
+                "SLACK_APP_TOKEN",
+            ],
+        );
+        Ok(Self { token, app_token })
+    }
+}
+
+/// First non-empty token from env, ignoring blank values. Socket Mode needs a
+/// second app-level token; the bot/user token is the API capability.
+pub fn resolve_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    first_env(
+        env,
+        &[
+            "CHATMUX_SLACK_TOKEN",
+            "SLACK_BOT_TOKEN",
+            "SLACK_USER_TOKEN",
+        ],
+    )
+}
+
+fn first_env(env: impl Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| env(key).filter(|value| !value.trim().is_empty()))
+        .map(|value| value.trim().to_owned())
+}
+
+/// Everything the UI can ask the Slack worker to do.
+#[derive(Debug)]
+pub enum SlackCommand {
+    SendText {
+        room: RoomId,
+        text: String,
+        req_id: MessageId,
+    },
+    FetchHistory {
+        room: RoomId,
+        before: Option<MessageId>,
+        limit: u32,
+    },
+    MarkRead {
+        room: RoomId,
+    },
+}
+
+/// UI-side handle. Cheap to clone; all calls enqueue on the bounded channel.
+#[derive(Debug, Clone)]
+pub struct SlackProvider {
+    commands: mpsc::Sender<SlackCommand>,
+}
+
+impl SlackProvider {
+    pub fn new(commands: mpsc::Sender<SlackCommand>) -> Self {
+        Self { commands }
+    }
+
+    pub fn fetch_history(
+        &self,
+        room: RoomId,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<(), SlackError> {
+        self.commands
+            .try_send(SlackCommand::FetchHistory {
+                room,
+                before,
+                limit,
+            })
+            .map_err(|_| SlackError::QueueFull)
+    }
+
+    pub fn mark_read(&self, room: RoomId) -> Result<(), SlackError> {
+        self.commands
+            .try_send(SlackCommand::MarkRead { room })
+            .map_err(|_| SlackError::QueueFull)
+    }
+}
+
+/// L4: sending is impossible without a `ConnectedToken` issued by chat-core.
+impl ChatProvider for SlackProvider {
+    type Platform = SlackMark;
+
+    fn send_text(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        text: &str,
+    ) -> Result<(), CoreError> {
+        if token.platform() != Platform::Slack {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        self.commands
+            .try_send(SlackCommand::SendText {
+                room: room.clone(),
+                text: text.to_owned(),
+                req_id: next_req_id(),
+            })
+            .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))
+    }
+}
+
+fn next_req_id() -> MessageId {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    MessageId::new(format!(
+        "slack-req-{}",
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// The network boundary. The real implementation uses `slack-morphism`; the
+/// smoke uses an offline fake, so no test needs a Slack workspace or network.
+pub trait SlackTransport {
+    async fn connect(&mut self) -> Result<(), SlackError>;
+    async fn rooms(&mut self) -> Result<Vec<Room>, SlackError>;
+    async fn history(
+        &mut self,
+        room: &RoomId,
+        before: Option<&MessageId>,
+        limit: u32,
+    ) -> Result<Vec<UnifiedMessage>, SlackError>;
+    async fn send_text(&mut self, room: &RoomId, text: &str) -> Result<UnifiedMessage, SlackError>;
+    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError>;
+
+    async fn mark_read(&mut self, _room: &RoomId) -> Result<(), SlackError> {
+        Ok(())
+    }
+}
+
+/// Drive the provider until the UI drops its command handle.
+pub async fn run(
+    config: SlackConfig,
+    events: mpsc::Sender<ProviderEvent>,
+    commands: mpsc::Receiver<SlackCommand>,
+    wake: Wake,
+) -> Result<(), SlackError> {
+    let transport = MorphismTransport::new(&config)?;
+    run_with(config, transport, events, commands, wake).await
+}
+
+/// Transport-agnostic loop: auth, room sync, commands, socket events and
+/// reconnect/rate-limit backoff. One-to-one with the T-6 laws. Retry waits are
+/// select-branch timers, never inline sleeps, so incoming Socket Mode events
+/// keep draining while a command or connect is waiting.
+pub async fn run_with<T: SlackTransport>(
+    config: SlackConfig,
+    mut transport: T,
+    events: mpsc::Sender<ProviderEvent>,
+    mut commands: mpsc::Receiver<SlackCommand>,
+    wake: Wake,
+) -> Result<(), SlackError> {
+    let has_token = !config.token.trim().is_empty();
+    if !has_token {
+        let state = slack_auth_transition(false, false);
+        let _ = emit_auth(&events, &wake, state, None).await;
+        return Err(SlackError::MissingToken);
+    }
+
+    // Initial connect: fatal auth errors stop immediately; transport and rate
+    // limit failures retry with the same capped backoff ladder as reconnects.
+    let mut backoff = slack_initial_backoff();
+    loop {
+        match transport.connect().await {
+            Ok(()) => {
+                backoff = slack_backoff_after(true, backoff);
+                let state = slack_auth_transition(true, true);
+                let _ = emit_auth(&events, &wake, state, None).await;
+                break;
+            }
+            Err(error) => {
+                let state = slack_auth_transition(true, false);
+                let detail = error.to_string();
+                let _ = emit_auth(&events, &wake, state, Some(detail)).await;
+                if !slack_should_retry(error.class()) {
+                    return Err(error);
+                }
+                let seconds = retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                backoff = slack_bump_backoff(backoff);
+            }
+        }
+    }
+    announce_rooms(&mut transport, &events, &wake).await;
+
+    let mut reconnecting = false;
+    let mut reconnect_due: Option<tokio::time::Instant> = None;
+    let mut pending: Vec<PendingSend> = Vec::new();
+
+    loop {
+        let mut deadline = pending.iter().map(|send| send.due).min();
+        if let Some(due) = reconnect_due {
+            deadline = Some(deadline.map_or(due, |current| current.min(due)));
+        }
+        let timer = async {
+            match deadline {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let step = tokio::select! {
+            command = commands.recv() => Step::Command(command),
+            result = transport.next_message(), if !reconnecting => Step::Message(result),
+            _ = timer => Step::Timer,
+        };
+        match step {
+            Step::Command(Some(SlackCommand::SendText { room, text, req_id })) => {
+                match transport.send_text(&room, &text).await {
+                    Ok(message) => {
+                        let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                            .await;
+                    }
+                    Err(error) => {
+                        let class = error.class();
+                        if slack_should_retry(class) {
+                            let seconds =
+                                retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                            pending.push(PendingSend {
+                                room,
+                                text,
+                                req_id,
+                                due: tokio::time::Instant::now()
+                                    + Duration::from_secs(seconds),
+                            });
+                        } else {
+                            let _ = emit(
+                                &events,
+                                &wake,
+                                ProviderEvent::MessageStatusUpdated {
+                                    platform: Platform::Slack,
+                                    room_id: room,
+                                    message_id: req_id,
+                                    status: chat_core::MessageStatus::Failed,
+                                },
+                            )
+                            .await;
+                            let detail = error.to_string();
+                            let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
+                        }
+                    }
+                }
+            }
+            Step::Command(Some(SlackCommand::FetchHistory {
+                room,
+                before,
+                limit,
+            })) => {
+                let limit = slack_history_limit(limit);
+                if let Ok(messages) = transport.history(&room, before.as_ref(), limit).await {
+                    for message in messages {
+                        if !emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                            .await
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Step::Command(Some(SlackCommand::MarkRead { room })) => {
+                let _ = transport.mark_read(&room).await;
+            }
+            Step::Command(None) => break,
+            Step::Message(Ok(Some(message))) => {
+                let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
+            }
+            Step::Message(Ok(None)) => break,
+            // A dropped socket moves the slot to Disconnected, then reconnects
+            // after the current backoff. Sleep before bumping, so the first
+            // retry matches slack_backoff_starts_small (1 s).
+            Step::Message(Err(error)) => {
+                if !slack_should_retry(error.class()) {
+                    let detail = error.to_string();
+                    let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
+                    return Ok(());
+                }
+                let state = slack_socket_disconnect_state();
+                let detail = error.to_string();
+                let _ = emit_auth(&events, &wake, state, Some(detail)).await;
+                let seconds = retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                reconnect_due =
+                    Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
+                backoff = slack_bump_backoff(backoff);
+                reconnecting = true;
+            }
+            Step::Timer => {
+                let now = tokio::time::Instant::now();
+                if reconnect_due.is_some_and(|due| due <= now) {
+                    reconnect_due = None;
+                    match transport.connect().await {
+                        Ok(()) => {
+                            backoff = slack_backoff_after(true, backoff);
+                            let state = slack_auth_transition(true, true);
+                            let _ = emit_auth(&events, &wake, state, None).await;
+                            announce_rooms(&mut transport, &events, &wake).await;
+                            reconnecting = false;
+                        }
+                        Err(error) => {
+                            let detail = error.to_string();
+                            let _ =
+                                emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
+                            if !slack_should_retry(error.class()) {
+                                return Ok(());
+                            }
+                            let seconds =
+                                retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                            reconnect_due = Some(
+                                tokio::time::Instant::now() + Duration::from_secs(seconds),
+                            );
+                            backoff = slack_bump_backoff(backoff);
+                        }
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if let Some(index) = pending.iter().position(|send| send.due <= now) {
+                    let send = pending.swap_remove(index);
+                    match transport.send_text(&send.room, &send.text).await {
+                        Ok(message) => {
+                            let _ =
+                                emit(&events, &wake, ProviderEvent::MessageReceived { message })
+                                    .await;
+                        }
+                        Err(error) => {
+                            let class = error.class();
+                            if slack_should_retry(class) {
+                                let seconds =
+                                    retry_seconds(&error).unwrap_or(backoff.millis() / 1_000);
+                                pending.push(PendingSend {
+                                    due: tokio::time::Instant::now()
+                                        + Duration::from_secs(seconds),
+                                    ..send
+                                });
+                            } else {
+                                let _ = emit(
+                                    &events,
+                                    &wake,
+                                    ProviderEvent::MessageStatusUpdated {
+                                        platform: Platform::Slack,
+                                        room_id: send.room,
+                                        message_id: send.req_id,
+                                        status: chat_core::MessageStatus::Failed,
+                                    },
+                                )
+                                .await;
+                                let detail = error.to_string();
+                                let _ = emit_auth(
+                                    &events,
+                                    &wake,
+                                    SlackAuth::Error,
+                                    Some(detail),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Step {
+    Command(Option<SlackCommand>),
+    Message(Result<Option<UnifiedMessage>, SlackError>),
+    Timer,
+}
+
+/// A send that hit a retryable error, waiting for its timer branch.
+struct PendingSend {
+    room: RoomId,
+    text: String,
+    req_id: MessageId,
+    due: tokio::time::Instant,
+}
+
+fn retry_seconds(error: &SlackError) -> Option<u64> {
+    match error {
+        SlackError::RateLimited { retry_after } => Some(u64::from(slack_retry_after(*retry_after))),
+        _ => None,
+    }
+}
+
+async fn announce_rooms<T: SlackTransport>(
+    transport: &mut T,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+) {
+    if let Ok(rooms) = transport.rooms().await {
+        for room in rooms {
+            if !emit(events, wake, ProviderEvent::RoomUpserted { room }).await {
+                return;
+            }
+        }
+    }
+}
+
+async fn emit(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    event: ProviderEvent,
+) -> bool {
+    if events.send(event).await.is_err() {
+        return false;
+    }
+    wake();
+    true
+}
+
+async fn emit_auth(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    state: SlackAuth,
+    detail: Option<String>,
+) -> bool {
+    emit(
+        events,
+        wake,
+        ProviderEvent::AuthChanged {
+            platform: Platform::Slack,
+            state: state.to_state(),
+            detail,
+        },
+    )
+    .await
+}
