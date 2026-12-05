@@ -19,12 +19,16 @@
 //! Instagram logs in with pasted session cookies (no QR). They are persisted by
 //! [`cookies`] with the shared `session-crypto` at-rest scheme before `Start`.
 //!
-//! Distribution: the Go binary is **not** embedded with `include_bytes!`. It is
-//! looked up in this order: `CHATMUX_SIDECAR`, next to the running executable,
-//! `sidecar-go/wa-sidecar(.exe)` in the working directory, then
-//! `target/debug/wa-sidecar(.exe)`. The data directory comes from the
-//! `directories` crate (`data_local_dir()/ChatMux`), never a hard-coded path.
+//! Distribution (T-16, BLUEPRINT 8C.4): release builds embed the per-OS Go
+//! binary in `app-ui` and hand it here through [`SidecarConfig::resolve_embedded`].
+//! It is extracted to `<data_local_dir>/ChatMux/bin` on first use and its sha256
+//! is checked before every spawn; a mismatch re-extracts. A debug build may
+//! instead run a developer-built sidecar found by `find_binary`
+//! (`CHATMUX_SIDECAR`, next to the executable, `sidecar-go/`, `target/debug/`).
+//! The data directory comes from the `directories` crate, never a hard-coded
+//! path.
 
+pub mod binary;
 pub mod ipc;
 
 #[cfg(target_os = "linux")]
@@ -281,7 +285,7 @@ pub enum SidecarError {
 }
 
 /// How to launch one sidecar.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SidecarConfig {
     pub binary: PathBuf,
     pub data_dir: PathBuf,
@@ -289,6 +293,21 @@ pub struct SidecarConfig {
     /// Extra environment variables for the child. Used by the smoke test to
     /// exercise the bounded reader; normally empty.
     pub env: Vec<(OsString, OsString)>,
+    /// Embedded image (release builds); `None` for the debug override and the
+    /// smoke tests, which pass an explicit binary.
+    image: Option<&'static [u8]>,
+}
+
+impl std::fmt::Debug for SidecarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SidecarConfig")
+            .field("binary", &self.binary)
+            .field("data_dir", &self.data_dir)
+            .field("platform", &self.platform)
+            .field("env", &self.env)
+            .field("image_bytes", &self.image.map(<[u8]>::len))
+            .finish()
+    }
 }
 
 impl SidecarConfig {
@@ -298,18 +317,41 @@ impl SidecarConfig {
             data_dir,
             platform: Platform::WhatsApp,
             env: Vec::new(),
+            image: None,
         }
     }
 
-    /// Standard-location config: `CHATMUX_SIDECAR` or a known binary location,
-    /// and `directories::ProjectDirs` for the session data directory.
-    pub fn resolve() -> Result<Self, SidecarError> {
-        let data_dir = directories::ProjectDirs::from("", "", "ChatMux")
-            .map(|dirs| dirs.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".chatmux"));
-        let binary = find_binary().ok_or(SidecarError::BinaryNotFound)?;
-        Ok(Self::new(binary, data_dir))
+    /// Standard-location config: the embedded image is extracted under
+    /// `<data_local_dir>/ChatMux/bin`. A debug build prefers a developer-built
+    /// sidecar from [`find_binary`] (`CHATMUX_SIDECAR`, next to the exe, ...).
+    pub fn resolve_embedded(image: &'static [u8]) -> Result<Self, SidecarError> {
+        let data_dir = data_dir();
+        #[cfg(debug_assertions)]
+        if let Some(binary) = find_binary() {
+            return Ok(Self::new(binary, data_dir));
+        }
+        let binary = data_dir.join("bin").join(binary_name());
+        Ok(Self {
+            binary,
+            data_dir,
+            platform: Platform::WhatsApp,
+            env: Vec::new(),
+            image: Some(image),
+        })
     }
+
+    /// Verifies the sha256 of the on-disk binary against the embedded image and
+    /// re-extracts on a miss. Called before every spawn (law
+    /// `sidecar_spawn_runs_only_matching`).
+    pub fn ensure_ready(&self) -> Result<(), SidecarError> {
+        binary::ensure_binary(&self.binary, self.image)
+    }
+}
+
+fn data_dir() -> PathBuf {
+    directories::ProjectDirs::from("", "", "ChatMux")
+        .map(|dirs| dirs.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".chatmux"))
 }
 
 fn binary_name() -> &'static str {
@@ -320,6 +362,10 @@ fn binary_name() -> &'static str {
     }
 }
 
+/// Debug-only developer override: run a sidecar built by hand instead of the
+/// embedded image. Release builds do not compile this, so a shipped app always
+/// verifies the embedded binary.
+#[cfg(debug_assertions)]
 fn find_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CHATMUX_SIDECAR") {
         let path = PathBuf::from(path);
@@ -551,9 +597,9 @@ pub fn spawn_for<M: PlatformMark>(
     events: mpsc::Sender<ProviderEvent>,
     wake: Wake,
 ) -> Result<SidecarProvider<M>, SidecarError> {
-    if !config.binary.is_file() {
-        return Err(SidecarError::BinaryNotFound);
-    }
+    // Verify / extract now so the caller gets a clean error, and again before
+    // every respawn inside the supervisor.
+    config.ensure_ready()?;
     let data_dir = config.data_dir.clone();
     let (commands, command_rx) = mpsc::channel::<SidecarCommand>(CHANNEL_CAPACITY);
     let child = Arc::new(Mutex::new(None));
@@ -781,6 +827,8 @@ impl Supervisor {
     }
 
     fn spawn_child(&self) -> Result<(Child, LifecycleGuard), SidecarError> {
+        // LAW: sidecar_spawn_runs_only_matching — verify before every spawn.
+        self.config.ensure_ready()?;
         let mut command = Command::new(&self.config.binary);
         command
             .stdin(Stdio::piped())

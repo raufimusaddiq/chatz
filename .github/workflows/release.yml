@@ -1,0 +1,246 @@
+name: release
+
+# Cut a release by pushing a version tag (`v1.2.3`); it runs the full gate,
+# builds one self-contained app per OS (the Go sidecar is embedded), packages a
+# native installer, and attaches it to the GitHub Release.
+#
+# Dry run: Actions -> Run workflow with publish=false. It builds and packages
+# everything and uploads workflow artifacts, but creates no Release. On a fork
+# the secrets are absent, so it builds unbaked and warns.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create a GitHub Release (false = dry run)"
+        type: boolean
+        default: false
+
+# Minimal by default; only the release job below gets contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # gate-linux runs the full proofs; build-windows runs the scans. No release
+    # ships without this passing (same workflow as every PR).
+    uses: ./.github/workflows/check.yml
+
+  build:
+    needs: gate
+    name: build-${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: chatz-windows-x64
+          - os: ubuntu-latest
+            artifact: chatz-linux-x64
+          - os: macos-15-intel
+            artifact: chatz-macos-x64
+          - os: macos-latest
+            artifact: chatz-macos-arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      - name: System libraries for rune/wgpu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 mesa-utils
+
+      # Rune's Windows GNU build needs MSYS2 UCRT64 binutils (same step as the
+      # check gate).
+      - name: MSYS2 UCRT64 binutils
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msys = "C:\msys64"
+          $bin = "$msys\ucrt64\bin"
+          if (-not (Test-Path "$msys\usr\bin\pacman.exe")) {
+            throw "MSYS2 pacman not found at $msys (expected on windows-latest)"
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            foreach ($repo in @("mingw32", "mingw64", "ucrt64", "clang64", "clangarm64")) {
+              Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.$repo" `
+                -Value "Server = https://mirror.msys2.org/mingw/$repo/" -Encoding ascii
+            }
+            Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.msys" `
+              -Value 'Server = https://mirror.msys2.org/msys/$arch/' -Encoding ascii
+            $env:MSYSTEM = "UCRT64"
+            $env:PATH = "$msys\usr\bin;$env:PATH"
+            & "$msys\usr\bin\pacman.exe" -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) {
+              throw "pacman failed with exit code $LASTEXITCODE"
+            }
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            throw "MSYS2 UCRT64 binutils not found at $bin after install"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "CHATZ_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "CHATZ_VERSION=0.0.0-dry.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          fi
+
+      # Secrets are never echoed. Missing ones only downgrade the build to
+      # unbaked, with a loud warning so a real release is obviously wrong.
+      - name: Warn when credentials are missing
+        shell: bash
+        env:
+          TG_ID: ${{ secrets.CHATZ_TG_API_ID }}
+          TG_HASH: ${{ secrets.CHATZ_TG_API_HASH }}
+          SLACK_ID: ${{ secrets.CHATZ_SLACK_CLIENT_ID }}
+          SLACK_SECRET: ${{ secrets.CHATZ_SLACK_CLIENT_SECRET }}
+        run: |
+          if [ -z "$TG_ID" ] || [ -z "$TG_HASH" ]; then
+            echo "::warning::CHATZ_TG_API_ID/CHATZ_TG_API_HASH not set: this build has NO baked Telegram credentials"
+          fi
+          if [ -z "$SLACK_ID" ] || [ -z "$SLACK_SECRET" ]; then
+            echo "::warning::CHATZ_SLACK_CLIENT_ID/CHATZ_SLACK_CLIENT_SECRET not set: this build has NO baked Slack app credentials"
+          fi
+
+      - name: Build (release, embedded sidecar + baked keys)
+        shell: bash
+        env:
+          CHATZ_TG_API_ID: ${{ secrets.CHATZ_TG_API_ID }}
+          CHATZ_TG_API_HASH: ${{ secrets.CHATZ_TG_API_HASH }}
+          CHATZ_SLACK_CLIENT_ID: ${{ secrets.CHATZ_SLACK_CLIENT_ID }}
+          CHATZ_SLACK_CLIENT_SECRET: ${{ secrets.CHATZ_SLACK_CLIENT_SECRET }}
+        run: cargo build --release -p app-ui
+
+      - name: Package (Windows installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $src = "target/release/app-ui.exe"
+          if (-not (Test-Path $src)) { throw "missing $src" }
+          $iscc = @(
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found on the runner" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $iscc "/DMyAppVersion=$env:CHATZ_VERSION" "/DSourceExe=$pwd\$src" "/DOutputDir=$pwd\dist" ".github/installer/chatz.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          Get-ChildItem dist | ForEach-Object { "{0} ({1:N0} bytes)" -f $_.Name, $_.Length }
+
+      - name: Package (Linux tar.gz + .desktop)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/chatz
+          install -Dm755 target/release/app-ui dist/chatz/chatz
+          cat > dist/chatz/chatz.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=ChatMux
+          Comment=Telegram, WhatsApp, Slack and Instagram in one window
+          Exec=chatz
+          Terminal=false
+          Categories=Network;InstantMessaging;
+          EOF
+          tar -C dist -czf dist/chatz-linux-x64.tar.gz chatz
+          rm -rf dist/chatz
+          ls -l dist
+          sha256sum dist/*
+
+      - name: Package (macOS .app in .dmg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          app="build/ChatMux.app"
+          mkdir -p "$app/Contents/MacOS" dist
+          cp target/release/app-ui "$app/Contents/MacOS/chatz"
+          chmod +x "$app/Contents/MacOS/chatz"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>ChatMux</string>
+            <key>CFBundleDisplayName</key><string>ChatMux</string>
+            <key>CFBundleIdentifier</key><string>com.chatmux.app</string>
+            <key>CFBundleExecutable</key><string>chatz</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${CHATZ_VERSION}</string>
+            <key>CFBundleVersion</key><string>${CHATZ_VERSION}</string>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname ChatMux -srcfolder "$app" -ov -format UDZO \
+            "dist/${{ matrix.artifact }}-${CHATZ_VERSION}.dmg"
+          ls -lh dist
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # A tag push publishes; workflow_dispatch only when publish=true. A dry run
+    # stops here, with the packaged artifacts left on the run.
+    if: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_type == 'tag' && github.ref_name || format('dry-{0}', github.run_number) }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "$tag" --generate-notes
+          fi
+          echo "Attached artifacts:"
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
