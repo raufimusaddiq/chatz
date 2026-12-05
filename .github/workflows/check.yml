@@ -52,10 +52,29 @@ jobs:
             libvulkan1 mesa-vulkan-drivers vulkan-tools \
             libegl1 libgl1 mesa-utils gnome-keyring
 
-      - name: Bend 2
+      # Pinned release + verified sha256, extracted as the official installer
+      # does (bin/bend, bend2/ and guide/ under ~/.bend). No curl | sh.
+      - name: Bend 2.0.40 (sha256 verified)
         env:
           BEND_NO_TELEMETRY: "1"
-        run: curl -fsSL https://bend-lang.com/install.sh | sh
+          BEND_VERSION: "2.0.40"
+          BEND_SHA256: "c9ff8d67bd903fb6ad9a26b43d8a62c01021de82a44d55ce4a3dcd4732113d6b"
+        run: |
+          set -euo pipefail
+          name="bend-${BEND_VERSION}-linux-x64.tar.gz"
+          url="https://github.com/bendlang/bend/releases/download/v${BEND_VERSION}/${name}"
+          home="${BEND_HOME:-$HOME/.bend}"
+          mkdir -p "$home/bin"
+          tmp="$(mktemp -d "$home/tmp.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/$name" "$url"
+          echo "$BEND_SHA256  $tmp/$name" | sha256sum -c -
+          tar -xzf "$tmp/$name" -C "$tmp"
+          rm -rf "$home/app" "$home/current" "$home/id" "$home/last" \
+            "$home/rep" "$home/bad" "$home/bend2" "$home/guide"
+          mv "$tmp/bend/bend2" "$tmp/bend/guide" "$home/"
+          mv -f "$tmp/bend/bin/bend" "$home/bin/bend"
+          "$home/bin/bend" version
 
       # `bend <file> --verdict` rechecks the file with the proven BendTT kernel,
       # which it builds with Lean 4.34.0 the first time. Bend's installer does

@@ -34,8 +34,14 @@ impl GateError {
 }
 
 fn main() -> ExitCode {
+    // A no-proofs run never prints the full-gate verdict, so nobody can quote it
+    // as a green gate.
     match run() {
-        Ok(()) => {
+        Ok(true) => {
+            println!("GATE PASSED (NO PROOFS)");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
             println!("GATE PASSED");
             ExitCode::SUCCESS
         }
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), GateError> {
+fn run() -> Result<bool, GateError> {
     let mut args = env::args().skip(1);
     let command = match args.next().as_deref() {
         Some(command) => command.to_owned(),
@@ -78,6 +84,12 @@ fn run() -> Result<(), GateError> {
                 );
                 return Err(GateError::new("xtask", 2));
             }
+            if no_proofs {
+                eprintln!(
+                    "WARNING: --no-proofs: Bend proofs SKIPPED. This is NOT a full gate; \
+                     gate-linux is the required proof."
+                );
+            }
             step_laws(&root)?;
             step_no_tests(&root)?;
             step_banned(&root)?;
@@ -88,7 +100,7 @@ fn run() -> Result<(), GateError> {
             step_go_vet(&root)?;
             step_build()?;
             step_smoke(&root)?;
-            Ok(())
+            Ok(no_proofs)
         }
         // The source scans alone: fast, no build, so a deliberate violation in a
         // scratch copy can be shown failing.
@@ -97,7 +109,7 @@ fn run() -> Result<(), GateError> {
             step_no_tests(&root)?;
             step_banned(&root)?;
             println!("SCAN PASSED");
-            Ok(())
+            Ok(false)
         }
         other => {
             eprintln!("unknown xtask: {other}");

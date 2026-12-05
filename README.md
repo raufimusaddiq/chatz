@@ -62,6 +62,8 @@ cargo xtask check
 
 This proves the laws, runs clippy, `go vet` and the build, then every `crates/*/examples/*_smoke.rs`. It must print `GATE PASSED`. A missing tool fails the gate. CI (`.github/workflows/check.yml`) runs it on every PR: `gate-linux` runs the full gate (Bend native) as the required check, and `build-windows` runs `cargo xtask check --no-proofs` because hosted Windows runners have no WSL for Bend.
 
+`--no-proofs` is CI-only for that Windows job. The `CI`/`GITHUB_ACTIONS` guard is advisory, it prints `GATE PASSED (NO PROOFS)` rather than `GATE PASSED`, it never counts as done, and `gate-linux` (full proofs) is the required check.
+
 ## Layout
 
 ```

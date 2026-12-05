@@ -18,6 +18,7 @@ Read BLUEPRINT.md first. It is the spec.
 - Channels must be bounded (`mpsc::channel(256)`). Never use `unbounded_channel`.
 - Never commit secrets or session files (API keys, tokens, `*.session`).
 - Don't edit BLUEPRINT.md outside an explicit ticket that allows it.
+- `cargo xtask check --no-proofs` is CI-only (the Windows job, which has no WSL/Bend). Its env guard is advisory, it never counts as done, and `gate-linux` (full proofs) is the required check.
 
 ## Done means
 
