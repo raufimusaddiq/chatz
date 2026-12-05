@@ -291,41 +291,106 @@ fn step_laws(root: &Path) -> Result<(), GateError> {
                 &format!("law {name} is tagged on more than one function"),
             ));
         }
-        let calls = call_sites(&sources, &tag.function);
-        let Some((call_file, call_line)) = calls.first() else {
+        let calls = call_sites(root, &sources, &tag.function);
+        let Some(site) = calls.iter().find(|site| site.production) else {
+            let only = calls
+                .first()
+                .map(|call| format!("{}:{}", display(root, &call.file), call.line))
+                .unwrap_or_else(|| String::from("nowhere"));
             return Err(fail(
                 &display(root, &tag.file),
                 tag.line,
-                &format!("law {name}: `{}` is never called outside its definition", tag.function),
+                &format!(
+                    "law {name}: `{}` has no call site in production src (only {only}; examples do not count)",
+                    tag.function
+                ),
             ));
         };
         println!(
             "{name} -> {} -> {}:{}",
             tag.function,
-            display(root, call_file),
-            call_line
+            display(root, &site.file),
+            site.line
         );
+        for call in calls.iter().filter(|call| !call.production) {
+            println!(
+                "    example: {}:{}",
+                display(root, &call.file),
+                call.line
+            );
+        }
     }
     Ok(())
 }
 
-fn call_sites(sources: &[SourceFile], function: &str) -> Vec<(PathBuf, usize)> {
+struct CallSite {
+    file: PathBuf,
+    line: usize,
+    production: bool,
+}
+
+/// A call in `crates/*/src/**`, excluding the gate's own sources.
+fn is_production(rel: &str) -> bool {
+    rel.starts_with("crates/") && rel.contains("/src/") && !rel.starts_with("crates/xtask/")
+}
+
+fn call_sites(root: &Path, sources: &[SourceFile], function: &str) -> Vec<CallSite> {
     let needle = format!("{function}(");
     let mut found = Vec::new();
     for source in sources {
+        let code = code_only(&source.text);
+        let bodies: Vec<(usize, usize)> = code
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| fn_name(line).is_some_and(|name| name == function))
+            .filter_map(|(index, _)| body_range(&code, index))
+            .collect();
+        let rel = display(root, &source.path);
         for (index, line) in source.lines.iter().enumerate() {
-            if line.trim_start().starts_with("//") || line.trim_start().starts_with("///") {
+            let line_no = index + 1;
+            if bodies
+                .iter()
+                .any(|(start, end)| line_no >= *start && line_no <= *end)
+            {
+                continue;
+            }
+            if line.trim_start().starts_with("//") {
                 continue;
             }
             if fn_name(line).is_some_and(|name| name == function) {
                 continue;
             }
             if contains_call(line, &needle) {
-                found.push((source.path.clone(), index + 1));
+                found.push(CallSite {
+                    file: source.path.clone(),
+                    line: line_no,
+                    production: is_production(&rel),
+                });
             }
         }
     }
     found
+}
+
+/// 1-based inclusive line range of the function body that opens at `fn_line`
+/// (0-based). Recursive calls in this range are the fn's own body, not callers.
+fn body_range(code: &[String], fn_line: usize) -> Option<(usize, usize)> {
+    let mut depth = 0_i32;
+    let mut started = false;
+    for (index, line) in code.iter().enumerate().skip(fn_line) {
+        for c in line.chars() {
+            if c == '{' {
+                depth += 1;
+                started = true;
+            } else if c == '}' && started {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((fn_line + 1, index + 1));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn next_match(haystack: &str, needle: &str, from: usize) -> Option<usize> {

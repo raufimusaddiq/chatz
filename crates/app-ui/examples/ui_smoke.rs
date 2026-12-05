@@ -27,5 +27,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!("ui_smoke: {} elements, {drawn} drawn", elements.len());
+    println!("ui_smoke: OK");
     ExitCode::SUCCESS
 }
