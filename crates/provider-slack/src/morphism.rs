@@ -39,8 +39,20 @@ struct SocketContext {
     ignored: Arc<IgnoredEvents>,
 }
 
+/// At most this many distinct event types are remembered for once-per-type
+/// logging. Past the cap we only count, so memory cannot grow with Slack's
+/// ever-expanding type list (BLUEPRINT 7D bounded memory).
+const IGNORED_TYPE_MAX: usize = 64;
+/// Each remembered type name is truncated to this many chars. Char-safe, so a
+/// hostile multi-byte name cannot be split.
+const IGNORED_TYPE_KEY_CHARS: usize = 64;
+
 /// Unparseable/unknown events are harmless, so they are only counted and
 /// logged once per type (T-15). No state change, no reconnect.
+///
+/// Bounded: `count` is a single saturating `AtomicU64`, and `seen` holds at
+/// most `IGNORED_TYPE_MAX` keys of at most `IGNORED_TYPE_KEY_CHARS` chars. No
+/// per-type counters exist, so per-type state is bounded to one set entry.
 #[derive(Default)]
 struct IgnoredEvents {
     count: AtomicU64,
@@ -53,13 +65,18 @@ impl IgnoredEvents {
             .count
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        let key: String = event_type.chars().take(IGNORED_TYPE_KEY_CHARS).collect();
         let first = match self.seen.lock() {
-            Ok(mut seen) => seen.insert(event_type.to_owned()),
+            Ok(mut seen) => {
+                !seen.contains(&key)
+                    && seen.len() < IGNORED_TYPE_MAX
+                    && seen.insert(key.clone())
+            }
             Err(_) => false,
         };
         if first {
             eprintln!(
-                "chatmux: slack ignored unknown event type `{event_type}` (total {total})"
+                "chatmux: slack ignored unknown event type `{key}` (total {total})"
             );
         }
     }
