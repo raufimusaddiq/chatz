@@ -182,9 +182,14 @@ enum CredResolution {
 }
 
 /// One-to-one Rust mirror of `resolve_source` in `spec/LAWS.bend`.
-/// Laws: `cred_env_wins`, `cred_file_beats_baked`, `cred_baked_last_resort`,
-/// `cred_env_half_is_error`, `cred_file_half_is_error`,
-/// `cred_baked_half_is_error`, `cred_none_missing`.
+///
+/// LAW: cred_env_wins
+/// LAW: cred_file_beats_baked
+/// LAW: cred_baked_last_resort
+/// LAW: cred_env_half_is_error
+/// LAW: cred_file_half_is_error
+/// LAW: cred_baked_half_is_error
+/// LAW: cred_none_missing
 fn resolve_source(env: CredPair, file: CredPair, baked: CredPair) -> CredResolution {
     match env {
         CredPair::Present => CredResolution::Env,

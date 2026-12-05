@@ -271,6 +271,14 @@ impl UnifiedMessage {
 
 /// Total, monotonic status transition. One-to-one with `transition_status` in
 /// `spec/LAWS.bend` and its L1 predicates.
+///
+/// LAW: status_read_terminal
+/// LAW: status_failed_terminal
+/// LAW: status_sending_progresses
+/// LAW: status_sent_no_regress
+/// LAW: status_delivered_no_regress
+/// LAW: status_sent_to_delivered
+/// LAW: status_delivered_to_read
 pub fn transition_status(current: MessageStatus, next: MessageStatus) -> MessageStatus {
     match current {
         // Terminal states ignore everything.

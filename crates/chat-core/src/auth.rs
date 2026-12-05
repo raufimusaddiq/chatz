@@ -12,6 +12,18 @@ use crate::event::{AuthInput, AuthState};
 /// `auth_password_waits`, the mismatch no-ops, and `auth_error_retries_phone`.
 /// L4: no user input can yield `Connected`; only the provider's confirmed
 /// `AuthChanged(Connected)` (applied by `reduce_event`) does.
+///
+/// LAW: auth_phone_requests_code
+/// LAW: auth_code_requests_password
+/// LAW: auth_password_waits
+/// LAW: auth_input_connected_only_if_connected
+/// LAW: auth_phone_ignores_code
+/// LAW: auth_code_ignores_phone
+/// LAW: auth_password_ignores_code
+/// LAW: auth_error_retries_phone
+/// LAW: auth_error_ignores_code
+/// LAW: auth_connected_terminal
+/// LAW: auth_disconnected_ignores
 pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
     match current {
         AuthState::WaitingForPhone => match input {
@@ -36,4 +48,15 @@ pub fn next_auth(current: AuthState, input: &AuthInput) -> AuthState {
         },
         AuthState::Disconnected | AuthState::WaitingForQr | AuthState::Connected => current,
     }
+}
+
+/// L4 send gate: only a confirmed connection may send. Rust mirror of
+/// `can_send` in `spec/LAWS.bend`.
+///
+/// LAW: auth_connected_may_send
+/// LAW: auth_disconnected_blocks
+/// LAW: auth_waiting_blocks
+/// LAW: auth_error_blocks
+pub fn can_send(state: AuthState) -> bool {
+    state == AuthState::Connected
 }

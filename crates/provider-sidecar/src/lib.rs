@@ -71,6 +71,12 @@ pub enum SidecarSignal {
 
 /// Mirrors `phase_transition` in `spec/LAWS.bend`. A stopped supervisor is
 /// terminal: no signal can revive it.
+///
+/// LAW: crash_from_running_enters_backoff
+/// LAW: crash_after_stop_stays_stopped
+/// LAW: restart_returns_running
+/// LAW: stop_from_running_is_terminal
+/// LAW: stop_from_backoff_is_terminal
 pub fn phase_transition(phase: SidecarPhase, signal: SidecarSignal) -> SidecarPhase {
     match phase {
         SidecarPhase::Stopped => SidecarPhase::Stopped,
@@ -83,12 +89,19 @@ pub fn phase_transition(phase: SidecarPhase, signal: SidecarSignal) -> SidecarPh
 }
 
 /// Mirrors `phase_allows_spawn` in `spec/LAWS.bend`.
+///
+/// LAW: stopped_cannot_spawn
+/// LAW: backoff_may_spawn
 pub fn phase_allows_spawn(phase: SidecarPhase) -> bool {
     !matches!(phase, SidecarPhase::Stopped)
 }
 
 /// Mirrors `should_attach` in `spec/LAWS.bend`: only a missing provider or a
 /// stopped one needs a fresh supervisor. Running/Backoff already have one.
+///
+/// LAW: attach_after_stop
+/// LAW: no_attach_while_running
+/// LAW: no_attach_while_backoff
 pub fn should_attach(phase: Option<SidecarPhase>) -> bool {
     match phase {
         None => true,
@@ -108,6 +121,16 @@ pub enum WhatsAppAuthSignal {
 
 /// Mirrors `wa_auth_transition` in `spec/LAWS.bend`. Connected is only
 /// reachable through PairOk (QR pairing) or RestoredOk (stored session).
+///
+/// LAW: wa_pair_connects
+/// LAW: wa_restored_connects_from_disconnected
+/// LAW: wa_restored_connects_from_waiting
+/// LAW: wa_qr_waits_after_restart
+/// LAW: wa_crash_disconnects
+/// LAW: wa_qr_never_connects
+/// LAW: wa_error_blocks_send
+/// LAW: wa_crash_blocks_send
+/// LAW: wa_connected_not_from_qr
 pub fn whatsapp_auth_transition(_prev: AuthState, signal: WhatsAppAuthSignal) -> AuthState {
     match signal {
         WhatsAppAuthSignal::QrWait => AuthState::WaitingForQr,
@@ -121,6 +144,9 @@ pub fn whatsapp_auth_transition(_prev: AuthState, signal: WhatsAppAuthSignal) ->
 pub const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
 /// Mirrors `backoff_after_run` in `spec/LAWS.bend`.
+///
+/// LAW: healthy_run_resets_backoff
+/// LAW: short_run_keeps_backoff
 pub fn backoff_after_run(current: Backoff, healthy: bool) -> Backoff {
     if healthy { Backoff::initial() } else { current }
 }
@@ -137,10 +163,17 @@ pub enum Backoff {
 }
 
 impl Backoff {
+    /// LAW: backoff_starts_small
     pub fn initial() -> Self {
         Self::B250
     }
 
+    /// LAW: backoff_250_grows
+    /// LAW: backoff_500_grows
+    /// LAW: backoff_1000_grows
+    /// LAW: backoff_2000_grows
+    /// LAW: backoff_4000_grows
+    /// LAW: backoff_is_capped
     pub fn bump(self) -> Self {
         match self {
             Self::B250 => Self::B500,
