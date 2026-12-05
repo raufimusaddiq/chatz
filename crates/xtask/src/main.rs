@@ -249,7 +249,12 @@ struct Smoke {
 }
 
 fn step_smoke(root: &Path) -> Result<(), GateError> {
-    for smoke in smoke_examples(root)? {
+    let smokes = smoke_examples(root)?;
+    if smokes.is_empty() {
+        eprintln!("no smoke examples found");
+        return Err(GateError::new("smoke examples", 1));
+    }
+    for smoke in smokes {
         run_status(
             child("cargo").args([
                 "run",
