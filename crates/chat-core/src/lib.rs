@@ -4,12 +4,14 @@
 //! fields, typestate capabilities, deterministic `BTreeMap` ordering and a pure
 //! single-owner reducer. No unit tests; see `spec/LAWS.bend`.
 
+pub mod auth;
 pub mod event;
 pub mod model;
 pub mod provider;
 pub mod state;
 pub mod store;
 
+pub use auth::next_auth;
 pub use event::{AppAction, AuthInput, AuthState, ProviderEvent, SidecarCommand};
 pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,

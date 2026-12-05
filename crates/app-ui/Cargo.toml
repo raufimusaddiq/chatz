@@ -8,5 +8,6 @@ workspace = true
 
 [dependencies]
 chat-core = { path = "../chat-core" }
+provider-telegram = { path = "../provider-telegram" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "8b877aa2bb055a26a9f53d7021f3afb414b2c6a0", default-features = true }
 tokio = { version = "1", features = ["rt", "sync", "time"] }

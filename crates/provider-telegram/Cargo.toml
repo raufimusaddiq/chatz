@@ -5,3 +5,12 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+chat-core = { path = "../chat-core" }
+grammers-client = "0.12"
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

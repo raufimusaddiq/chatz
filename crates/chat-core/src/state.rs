@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::auth::next_auth;
 use crate::event::{AppAction, AuthState, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
@@ -155,13 +156,22 @@ impl AppState {
             AppAction::RoomOpened { platform, room_id } => {
                 self.mark_read(platform, &room_id);
             }
+            // The only auth mutation path. Mirrors `next_auth` in spec/LAWS.bend.
+            AppAction::AuthInput { platform, input } => {
+                let slot = self.slot_mut(platform);
+                slot.auth = next_auth(slot.auth, &input);
+            }
             AppAction::Provider(event) => self.reduce_event(event),
         }
     }
 
     fn reduce_event(&mut self, event: ProviderEvent) {
         match event {
-            ProviderEvent::AuthChanged { platform, state } => {
+            ProviderEvent::AuthChanged {
+                platform,
+                state,
+                detail: _,
+            } => {
                 self.slot_mut(platform).auth = state;
             }
             // L5: only the crashed platform's slot is touched.

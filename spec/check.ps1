@@ -50,5 +50,9 @@ if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo build --workspace' $LASTEXITCODE }
 & cargo run -p chat-core --example store_smoke
 if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo run -p chat-core --example store_smoke' $LASTEXITCODE }
 
+# 6. Runtime auth state machine + provider wiring check (LDD rule -> reducer).
+& cargo run -p provider-telegram --example auth_flow_smoke
+if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo run -p provider-telegram --example auth_flow_smoke' $LASTEXITCODE }
+
 Write-Host 'GATE PASSED' -ForegroundColor Green
 exit 0

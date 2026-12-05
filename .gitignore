@@ -1,3 +1,7 @@
 target/
 .rig/
 *.exe
+# Telegram credentials and MTProto session state (never commit)
+telegram.json
+*.session
+.chatmux/

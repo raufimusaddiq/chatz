@@ -36,6 +36,10 @@ pub enum ProviderEvent {
     AuthChanged {
         platform: Platform,
         state: AuthState,
+        /// Optional short diagnostic for an `Error` transition. Never carries
+        /// message bodies or key material.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     RoomUpserted {
         room: Room,
@@ -72,6 +76,12 @@ pub enum AppAction {
     RoomOpened {
         platform: Platform,
         room_id: RoomId,
+    },
+    /// Auth UI submitted one factor. `AppState::reduce` runs
+    /// `auth::next_auth`, so the waiting-state machine has one mutation path.
+    AuthInput {
+        platform: Platform,
+        input: AuthInput,
     },
 }
 

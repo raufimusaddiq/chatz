@@ -140,6 +140,111 @@ def Laws.order_arrival_tiebreak():
   {==}
 
 # ---------------------------------------------------------------------------
+# Auth flow
+# ---------------------------------------------------------------------------
+def Laws.auth_phone_requests_code():
+  {==}
+
+def Laws.auth_code_requests_password():
+  {==}
+
+def Laws.auth_password_waits():
+  {==}
+
+def Laws.auth_phone_ignores_code():
+  {==}
+
+def Laws.auth_code_ignores_phone():
+  {==}
+
+def Laws.auth_password_ignores_code():
+  {==}
+
+def Laws.auth_error_retries_phone():
+  {==}
+
+def Laws.auth_error_ignores_code():
+  {==}
+
+def Laws.auth_input_connected_only_if_connected(curr, input):
+  match curr:
+    case Laws.Disconnected{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.WaitingForQr{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.WaitingForPhone{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.WaitingForCode{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.WaitingForPassword{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.Connected{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+    case Laws.Error{}:
+      match input:
+        case Laws.Phone{}:
+          {==}
+        case Laws.Code{}:
+          {==}
+        case Laws.Password{}:
+          {==}
+
+
+def Laws.auth_connected_terminal(input):
+  match input:
+    case Laws.Phone{}:
+      {==}
+    case Laws.Code{}:
+      {==}
+    case Laws.Password{}:
+      {==}
+
+def Laws.auth_disconnected_ignores(input):
+  match input:
+    case Laws.Phone{}:
+      {==}
+    case Laws.Code{}:
+      {==}
+    case Laws.Password{}:
+      {==}
+
+# ---------------------------------------------------------------------------
 # L4
 # ---------------------------------------------------------------------------
 
