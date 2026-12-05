@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
     MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
-    should_notify,
+    burst_individual, burst_summary, is_live_message, should_notify,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
@@ -74,6 +75,9 @@ pub struct Ui {
     search_error: Option<String>,
     /// Muted rooms are silent; the tray can flip this while the window is away.
     muted: bool,
+    /// Per-platform live watermark: app start or the latest connect. Messages
+    /// at/after it are live; old sync/replay is backfill and never toasts.
+    live_since: BTreeMap<Platform, i64>,
     /// Native window handle, used for the taskbar unread badge.
     window: Option<WindowHandle>,
     /// Owns the tray icon/thread for the app's lifetime.
@@ -222,6 +226,7 @@ fn headless_init() -> Ui {
         search_done: true,
         search_error: None,
         muted: false,
+        live_since: BTreeMap::new(),
         window: None,
         tray: None,
         last_unread: 0,
@@ -237,6 +242,7 @@ fn setup(_s: &mut Ui, waker: Waker) {
 /// between frames, never inside `view`.
 fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
+    let mut eligible: Vec<UnifiedMessage> = Vec::new();
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
         // so SQLite and RAM apply the same idempotent upsert. A failure must be
@@ -250,15 +256,30 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             s.store_error = Some(text);
         }
         // Gate native toasts: never our own message, never the open room, never
-        // while muted. `should_notify` is the one-law gate.
+        // while muted, and never backfill. The watermark makes login/sync/start
+        // replay old messages silent.
         if let ProviderEvent::MessageReceived { message } = &event {
             let active = s.selected.as_ref().is_some_and(|(platform, room_id)| {
                 *platform == message.platform()
                     && room_id.as_str() == message.room_id().as_str()
             });
-            if should_notify(message.is_from_me(), active, s.muted) {
-                notify_incoming(&s.app, message);
+            // ponytail: providers do not label backfill batches yet; old
+            // timestamps are the signal, and the flag stays for a future marker.
+            let is_history = false;
+            let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
+            let live = is_live_message(message.timestamp(), watermark, is_history);
+            if should_notify(message.is_from_me(), active, s.muted, live) {
+                eligible.push(message.clone());
             }
+        }
+        // A connect (re)sets the live watermark: pre-connect sync is backfill.
+        if let ProviderEvent::AuthChanged {
+            platform,
+            state: AuthState::Connected,
+            ..
+        } = &event
+        {
+            s.live_since.insert(*platform, now_ms());
         }
         if let ProviderEvent::AuthChanged {
             state: AuthState::Error,
@@ -286,8 +307,24 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         s.app.reduce(event);
         changed = true;
     }
+    show_notifications(&s.app, &eligible);
     publish_unread(s);
     changed
+}
+
+/// Shows at most `INDIVIDUAL_TOASTS` individual toasts and collapses the rest
+/// into one summary, so a poll produces `TOAST_BUDGET` toasts at most.
+fn show_notifications(app: &AppState, messages: &[UnifiedMessage]) {
+    let mut shown = 0_usize;
+    for (index, message) in messages.iter().enumerate() {
+        if burst_individual(index) {
+            notify_incoming(app, message);
+            shown = shown.saturating_add(1);
+        }
+    }
+    if burst_summary(messages.len()) {
+        notify_summary(messages.len().saturating_sub(shown));
+    }
 }
 
 /// Pushes the summed unread count to the tray tooltip and the taskbar badge.
@@ -346,6 +383,22 @@ fn notify_incoming(app: &AppState, message: &UnifiedMessage) {
     }
 }
 
+/// One toast for everything a burst collapsed.
+fn notify_summary(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let body = format!("{count} new messages");
+    if let Err(error) = notify_rust::Notification::new()
+        .appname("ChatMux")
+        .summary("ChatMux")
+        .body(&body)
+        .show()
+    {
+        eprintln!("chatmux: notification failed: {error}");
+    }
+}
+
 fn init() -> Ui {
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
@@ -382,11 +435,22 @@ fn init() -> Ui {
         search_done: true,
         search_error: None,
         muted: false,
+        live_since: BTreeMap::new(),
         window: None,
         tray: None,
         last_unread: 0,
         highlight: None,
     };
+    // Everything already on disk or in a provider backlog predates this launch.
+    let started = now_ms();
+    for platform in [
+        Platform::Telegram,
+        Platform::WhatsApp,
+        Platform::Instagram,
+        Platform::Slack,
+    ] {
+        ui.live_since.insert(platform, started);
+    }
     // The initially shown room counts as opened: clear its badge through reduce.
     if let Some((platform, room_id)) = first_room(&ui.app, Platform::Telegram) {
         open_room(&mut ui, platform, room_id);

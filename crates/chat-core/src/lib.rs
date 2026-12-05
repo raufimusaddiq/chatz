@@ -18,7 +18,10 @@ pub use model::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
     transition_status,
 };
-pub use notify::should_notify;
+pub use notify::{
+    INDIVIDUAL_TOASTS, TOAST_BUDGET, burst_individual, burst_summary, is_live_message,
+    should_notify,
+};
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
 pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, unread_total};
 pub use store::{SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size};

@@ -914,10 +914,13 @@ law search_offset_starts_at_zero:
 # T-5: Notification gating
 # ---------------------------------------------------------------------------
 # A native toast is shown for an incoming message only when it is not ours,
-# not in the room the user is looking at, and notifications are not muted.
-# Rust counterpart: chat_core::should_notify, called from app_ui::poll.
+# not in the room the user is looking at, notifications are not muted, and the
+# message is LIVE. A live message is at or after the platform's connect /
+# app-start watermark and is not a known history/backfill event; replaying a
+# room after login, sync or restart must never toast. Rust counterparts:
+# chat_core::notify::{should_notify, is_live_message}, called from app_ui::poll.
 
-def should_notify(from_me: Bool, active: Bool, muted: Bool) -> Bool:
+def should_notify(from_me: Bool, active: Bool, muted: Bool, live: Bool) -> Bool:
   match from_me:
     case True{}:
       False{}
@@ -930,22 +933,101 @@ def should_notify(from_me: Bool, active: Bool, muted: Bool) -> Bool:
             case True{}:
               False{}
             case False{}:
-              True{}
+              match live:
+                case True{}:
+                  True{}
+                case False{}:
+                  False{}
 
 law notify_self_never:
   for active: Bool
   for muted: Bool
-  {should_notify(True{}, active, muted) == False{} : Bool}
+  for live: Bool
+  {should_notify(True{}, active, muted, live) == False{} : Bool}
 
 law notify_active_room_never:
   for muted: Bool
-  {should_notify(False{}, True{}, muted) == False{} : Bool}
+  for live: Bool
+  {should_notify(False{}, True{}, muted, live) == False{} : Bool}
 
 law notify_muted_never:
-  {should_notify(False{}, False{}, True{}) == False{} : Bool}
+  for live: Bool
+  {should_notify(False{}, False{}, True{}, live) == False{} : Bool}
 
-law notify_other_room_when_unmuted:
-  {should_notify(False{}, False{}, False{}) == True{} : Bool}
+law notify_backfill_never:
+  for active: Bool
+  for muted: Bool
+  {should_notify(False{}, active, muted, False{}) == False{} : Bool}
+
+law notify_live_other_room_when_unmuted:
+  {should_notify(False{}, False{}, False{}, True{}) == True{} : Bool}
+
+# A message is live when its timestamp is at/after the platform's watermark
+# (connected-at or app start) and the caller did not mark it as history.
+def live_ts(history: Bool, r: Cmp) -> Bool:
+  match history:
+    case True{}:
+      False{}
+    case False{}:
+      match r:
+        case LT{}:
+          False{}
+        case _:
+          True{}
+
+def is_live_message(ts: Nat, watermark: Nat, history: Bool) -> Bool:
+  live_ts(history, Nat.cmp(ts, watermark))
+
+law live_history_never:
+  for ts: Nat
+  for watermark: Nat
+  {is_live_message(ts, watermark, True{}) == False{} : Bool}
+
+law live_before_watermark_never:
+  {is_live_message(5n, 10n, False{}) == False{} : Bool}
+
+law live_at_watermark_ok:
+  {is_live_message(10n, 10n, False{}) == True{} : Bool}
+
+law live_after_watermark_ok:
+  {is_live_message(11n, 10n, False{}) == True{} : Bool}
+
+# Burst cap: at most 3 individual toasts per poll. A 4th or later eligible
+# message is collapsed into one "N new messages" summary, so a poll shows at
+# most 4 toasts. Rust counterparts: chat_core::notify::{burst_individual,
+# burst_summary}, called from app_ui::show_notifications.
+
+def burst_individual_choose(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case _:
+      False{}
+
+def burst_individual(index: Nat) -> Bool:
+  burst_individual_choose(Nat.cmp(index, 3n))
+
+def burst_summary_choose(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      True{}
+    case _:
+      False{}
+
+def burst_summary(eligible: Nat) -> Bool:
+  burst_summary_choose(Nat.cmp(eligible, 3n))
+
+law burst_first_individual:
+  {burst_individual(0n) == True{} : Bool}
+
+law burst_cap_collapses:
+  {burst_individual(3n) == False{} : Bool}
+
+law burst_no_summary_at_cap:
+  {burst_summary(3n) == False{} : Bool}
+
+law burst_summary_over_cap:
+  {burst_summary(4n) == True{} : Bool}
 
 # ---------------------------------------------------------------------------
 # T-5: Tray unread totals

@@ -7,8 +7,9 @@
 use std::error::Error;
 
 use chat_core::{
-    AppAction, AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage, search_next_offset, search_page_size,
+    AppAction, AppState, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus, Platform,
+    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET, UnifiedMessage,
+    burst_individual, burst_summary, is_live_message, search_next_offset, search_page_size,
     should_notify, unread_total,
 };
 
@@ -105,18 +106,44 @@ fn main() -> Result<(), Box<dyn Error>> {
     if search_next_offset(2, 3) != 5 || search_next_offset(0, 0) != 0 {
         return Err(String::from("search next offset does not advance by rows").into());
     }
-    // Notification gate: only an unmuted, non-self message in another room.
-    if !should_notify(false, false, false) {
-        return Err(String::from("notification gate dropped a valid toast").into());
+    // Notification gate: only a live, unmuted, non-self message in another room.
+    if !should_notify(false, false, false, true) {
+        return Err(String::from("notification gate dropped a valid live toast").into());
     }
-    for (from_me, active, muted) in [(true, false, false), (false, true, false), (false, false, true)]
-    {
-        if should_notify(from_me, active, muted) {
+    for (from_me, active, muted, live) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
+    ] {
+        if should_notify(from_me, active, muted, live) {
             return Err(format!(
-                "notification gate allowed self={from_me} active={active} muted={muted}"
+                "notification gate allowed self={from_me} active={active} muted={muted} live={live}"
             )
             .into());
         }
+    }
+    // Live vs backfill: an old timestamp, a history flag or pre-watermark is silent.
+    let watermark = 1_700_000_000_000_i64;
+    if is_live_message(watermark - 1, watermark, false)
+        || is_live_message(watermark, watermark, true)
+        || !is_live_message(watermark, watermark, false)
+        || !is_live_message(watermark + 1, watermark, false)
+    {
+        return Err(String::from("live/backfill watermark logic is wrong").into());
+    }
+    // Burst cap: at most INDIVIDUAL_TOASTS individual plus one summary.
+    let eligible = INDIVIDUAL_TOASTS + 5;
+    let individual = (0..eligible).filter(|index| burst_individual(*index)).count();
+    if individual != INDIVIDUAL_TOASTS
+        || !burst_summary(eligible)
+        || burst_summary(INDIVIDUAL_TOASTS)
+        || individual + 1 > TOAST_BUDGET
+    {
+        return Err(format!(
+            "burst cap wrong: {individual} individual toasts for {eligible} messages"
+        )
+        .into());
     }
     // Tray totals sum every room's counter.
     if unread_total([2, 3, 0]) != 5 || unread_total(std::iter::empty()) != 0 {
