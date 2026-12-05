@@ -7,7 +7,8 @@
 use std::error::Error;
 
 use chat_core::{
-    MessageContent, MessageId, MessageStatus, Platform, RoomId, Store, UnifiedMessage,
+    AppState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, RoomId, Store,
+    UnifiedMessage,
 };
 
 fn message(
@@ -86,6 +87,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     let older = store.page_before(platform, &room, Some((10, &id)), 10)?;
     if !older.is_empty() {
         return Err(format!("page_before returned {} unexpected rows", older.len()).into());
+    }
+
+    // RAM replay check: a duplicate MessageReceived must not roll Read back to
+    // Sending (the id->ts index path used to replace the whole message).
+    let mut state = AppState::default();
+    state.reduce(ProviderEvent::MessageReceived {
+        message: first.clone(),
+    });
+    state.reduce(ProviderEvent::MessageStatusUpdated {
+        platform,
+        room_id: room.clone(),
+        message_id: id.clone(),
+        status: MessageStatus::Read,
+    });
+    state.reduce(ProviderEvent::MessageReceived {
+        message: first.clone(),
+    });
+    let ram_status = state
+        .room(platform, &room)
+        .and_then(|room_state| room_state.messages().find(|stored| stored.id() == &id))
+        .map(UnifiedMessage::status)
+        .ok_or_else(|| String::from("RAM reducer dropped the replayed message"))?;
+    if ram_status != MessageStatus::Read {
+        return Err(format!(
+            "L1 RAM failed: replayed message status is {ram_status:?}, expected Read"
+        )
+        .into());
     }
 
     println!("store_smoke: OK");

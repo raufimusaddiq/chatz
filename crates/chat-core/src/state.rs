@@ -65,14 +65,24 @@ impl RoomState {
         let key = (message.timestamp(), id.clone());
         let is_from_me = message.is_from_me();
 
-        let existed = if let Some(previous_ts) = self.index.remove(&id) {
-            self.messages.remove(&(previous_ts, id.clone()));
-            true
-        } else {
-            false
+        // On an existing id, keep the stored message (and therefore its status)
+        // and refresh only payload fields. A replayed MessageReceived must not
+        // regress Read/Delivered/Sent (L1); only MessageStatusUpdated advances
+        // status, through advance_status.
+        let previous = self
+            .index
+            .remove(&id)
+            .and_then(|previous_ts| self.messages.remove(&(previous_ts, id.clone())));
+        let existed = previous.is_some();
+        let stored = match previous {
+            Some(mut old) => {
+                old.refresh_content(message.content().clone(), key.0);
+                old
+            }
+            None => message,
         };
 
-        self.messages.insert(key.clone(), message);
+        self.messages.insert(key.clone(), stored);
         self.index.insert(id, key.0);
 
         if !existed && !is_from_me && self.is_newer_than_watermark(&key) {

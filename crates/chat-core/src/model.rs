@@ -254,6 +254,13 @@ impl UnifiedMessage {
         self.status
     }
 
+    /// L2: only payload fields follow a re-delivered event; status is never
+    /// overwritten here, so it can only move through `advance_status`.
+    pub(crate) fn refresh_content(&mut self, content: MessageContent, timestamp: i64) {
+        self.content = content;
+        self.timestamp = timestamp;
+    }
+
     /// L1: only advance through the total transition function. Late events that
     /// would regress the status are ignored by `transition_status`.
     pub fn advance_status(&mut self, next: MessageStatus) -> MessageStatus {
