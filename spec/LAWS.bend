@@ -1299,3 +1299,79 @@ def slack_socket_disconnect_state() -> SlackAuth:
 
 law slack_socket_disconnect_emits:
   {slack_socket_disconnect_state() == SADisconnected{} : SlackAuth}
+
+# ---------------------------------------------------------------------------
+# T-13: History paging (BLUEPRINT 7D)
+# ---------------------------------------------------------------------------
+# Scrolling up loads older messages from SQLite into the RAM window. The window
+# is capped at 200 messages; loading a page merges in (timestamp, id) order and
+# never duplicates an id; loading history never changes unread; and reaching
+# the top of SQLite asks the provider for at most one fetch_history per room at
+# a time. Rust counterparts: chat_core::state::{window_capacity,
+# window_trim_len, insert_history, history_unread} and
+# chat_core::history_fetch_allowed, called from RoomState::apply_history,
+# RoomState::trim_window and app_ui::load_older.
+
+def window_capacity() -> Nat:
+  200n
+
+law history_window_capacity:
+  {window_capacity() == 200n : Nat}
+
+def window_trim_high(r: Cmp, +len: Nat) -> Nat:
+  match r:
+    case GT{}:
+      200n
+    case _:
+      len
+
+def window_trim_len(+len: Nat) -> Nat:
+  window_trim_high(Nat.cmp(len, 200n), len)
+
+law history_window_trims_over:
+  {window_trim_len(250n) == 200n : Nat}
+
+law history_window_keeps_within:
+  {window_trim_len(200n) == 200n : Nat}
+
+law history_window_keeps_empty:
+  {window_trim_len(0n) == 0n : Nat}
+
+# Fold a page of older keys into an already ordered key list. BTreeMap insert in
+# Rust has the same equal-replaces contract as ordered_insert.
+def history_merge(+page: +List<Key>, +ks: +List<Key>) -> +List<Key>:
+  match page:
+    case Nil{}:
+      ks
+    case Con{+h, +t}:
+      history_merge(t, ordered_insert(h, ks))
+
+law history_merge_keeps_order:
+  {history_merge(Con{MkKey{2n, 0n}, Con{MkKey{4n, 0n}, Nil{}}},
+   Con{MkKey{1n, 0n}, Con{MkKey{3n, 0n}, Nil{}}}) ==
+   Con{MkKey{1n, 0n}, Con{MkKey{2n, 0n}, Con{MkKey{3n, 0n}, Con{MkKey{4n, 0n}, Nil{}}}}} : +List<Key>}
+
+law history_reinsert_no_dup:
+  {history_merge(Con{MkKey{5n, 1n}, Nil{}},
+   history_merge(Con{MkKey{5n, 1n}, Nil{}}, Nil{})) ==
+   history_merge(Con{MkKey{5n, 1n}, Nil{}}, Nil{}) : +List<Key>}
+
+def history_unread(curr: Nat) -> Nat:
+  curr
+
+law history_unread_unchanged:
+  for curr: Nat
+  {history_unread(curr) == curr : Nat}
+
+def history_fetch_allowed(in_flight: Bool) -> Bool:
+  match in_flight:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+law history_fetch_one_in_flight:
+  {history_fetch_allowed(True{}) == False{} : Bool}
+
+law history_fetch_when_idle:
+  {history_fetch_allowed(False{}) == True{} : Bool}

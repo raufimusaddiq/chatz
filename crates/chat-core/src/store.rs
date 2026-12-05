@@ -83,6 +83,15 @@ ORDER BY ts DESC, id DESC
 LIMIT ?5
 "#;
 
+const AT_SQL: &str = r#"
+SELECT platform, room_id, id, ts, is_from_me, content_json, status
+FROM messages
+WHERE platform = ?1 AND room_id = ?2
+  AND (ts < ?3 OR (ts = ?3 AND id <= ?4))
+ORDER BY ts DESC, id DESC
+LIMIT ?5
+"#;
+
 const SEARCH_SQL: &str = r#"
 SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.content_json, m.status
 FROM messages_fts
@@ -242,6 +251,38 @@ impl Store {
                 .map_err(store_err)?;
             decode_rows(stored)?
         };
+        messages.reverse();
+        Ok(messages)
+    }
+
+    /// Window ending at `at` (inclusive), oldest-first. Used when a search hit
+    /// is older than the RAM window: load the page that contains it, then
+    /// scroll to the hit. Same order contract as [`Store::page_before`].
+    pub fn page_at(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        at: (i64, &MessageId),
+        limit: u32,
+    ) -> Result<Vec<UnifiedMessage>, CoreError> {
+        let (timestamp, message_id) = at;
+        let mut statement = self.conn.prepare(AT_SQL).map_err(store_err)?;
+        let rows = statement
+            .query_map(
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    timestamp,
+                    message_id.as_str(),
+                    limit
+                ],
+                read_stored,
+            )
+            .map_err(store_err)?;
+        let stored = rows
+            .collect::<rusqlite::Result<Vec<StoredRow>>>()
+            .map_err(store_err)?;
+        let mut messages = decode_rows(stored)?;
         messages.reverse();
         Ok(messages)
     }

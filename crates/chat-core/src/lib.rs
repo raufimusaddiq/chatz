@@ -23,5 +23,8 @@ pub use notify::{
     is_live_message, notify_decision, should_notify, toast_preview,
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
-pub use state::{AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, unread_total};
+pub use state::{
+    AppState, PlatformSlot, RAM_ROOM_WINDOW, RoomState, history_fetch_allowed, unread_total,
+    window_capacity, window_trim_len,
+};
 pub use store::{SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size};

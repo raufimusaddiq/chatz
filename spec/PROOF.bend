@@ -608,3 +608,31 @@ def Laws.slack_rate_limit_retries():
 
 def Laws.slack_socket_disconnect_emits():
   {==}
+
+# T-13: History paging.
+def Laws.history_window_capacity():
+  {==}
+
+def Laws.history_window_trims_over():
+  {==}
+
+def Laws.history_window_keeps_within():
+  {==}
+
+def Laws.history_window_keeps_empty():
+  {==}
+
+def Laws.history_merge_keeps_order():
+  {==}
+
+def Laws.history_reinsert_no_dup():
+  {==}
+
+def Laws.history_unread_unchanged(curr):
+  {==}
+
+def Laws.history_fetch_one_in_flight():
+  {==}
+
+def Laws.history_fetch_when_idle():
+  {==}

@@ -18,6 +18,39 @@ use crate::provider::ConnectedToken;
 /// paged back in on demand (BLUEPRINT 7D).
 pub const RAM_ROOM_WINDOW: usize = 200;
 
+/// The RAM window cap. Mirrors `window_capacity` in spec/LAWS.bend.
+///
+/// LAW: history_window_capacity
+pub fn window_capacity() -> usize {
+    RAM_ROOM_WINDOW
+}
+
+/// Clamp a window length to the RAM cap. Mirrors `window_trim_len` in
+/// spec/LAWS.bend.
+///
+/// LAW: history_window_trims_over
+/// LAW: history_window_keeps_within
+/// LAW: history_window_keeps_empty
+pub fn window_trim_len(len: usize) -> usize {
+    len.min(window_capacity())
+}
+
+/// L3: a history page never touches unread. Mirrors `history_unread`.
+///
+/// LAW: history_unread_unchanged
+fn history_unread(current: u32) -> u32 {
+    current
+}
+
+/// Whether the top of SQLite may ask the provider for one more page. Mirrors
+/// `history_fetch_allowed`; one fetch per room is in flight at most.
+///
+/// LAW: history_fetch_one_in_flight
+/// LAW: history_fetch_when_idle
+pub fn history_fetch_allowed(in_flight: bool) -> bool {
+    !in_flight
+}
+
 /// L6 ordering key: `(timestamp, message id)`, same as `Key` in spec/LAWS.bend.
 pub type MessageKey = (i64, MessageId);
 
@@ -47,6 +80,27 @@ fn insert_message(
     message: UnifiedMessage,
 ) {
     messages.insert(key, message);
+}
+
+/// L6/L2: an older history page merges into the same ordered map, so a page
+/// (or a replay) can neither reorder nor duplicate an id. Mirrors
+/// `history_merge` in spec/LAWS.bend.
+///
+/// LAW: history_merge_keeps_order
+/// LAW: history_reinsert_no_dup
+fn insert_history(
+    messages: &mut BTreeMap<MessageKey, UnifiedMessage>,
+    index: &mut BTreeMap<MessageId, i64>,
+    message: UnifiedMessage,
+) {
+    let id = message.id().clone();
+    let key = (message.timestamp(), id.clone());
+    // A moved timestamp under the same id must not leave a stale key behind.
+    if let Some(previous_ts) = index.remove(&id) {
+        messages.remove(&(previous_ts, id.clone()));
+    }
+    insert_message(messages, key.clone(), message);
+    index.insert(id, key.0);
 }
 
 /// L2: presence by id, the Rust `contains_msg`. Mirrors `contains_msg`.
@@ -163,6 +217,17 @@ impl RoomState {
         is_new
     }
 
+    /// L3/L6/L2: merge one older SQLite page into the RAM window. Unread is
+    /// untouched, insertion is the same idempotent ordered map, and the window
+    /// shifts upward by dropping its newest entries when the page overflows it.
+    pub(crate) fn apply_history(&mut self, messages: Vec<UnifiedMessage>) {
+        for message in messages {
+            insert_history(&mut self.messages, &mut self.index, message);
+        }
+        self.unread_count = history_unread(self.unread_count);
+        self.trim_window(false);
+    }
+
     /// L1: late/duplicate status events go through `advance_status`, so they can
     /// never regress the stored status.
     pub(crate) fn advance_status(&mut self, id: &MessageId, next: MessageStatus) {
@@ -184,25 +249,37 @@ impl RoomState {
             .is_none_or(|watermark| key_cmp(key, watermark) == Ordering::Greater)
     }
 
-    /// Enforce the bounded RAM window without indexing. Evictions raise the
-    /// watermark so a replay cannot be counted as unread twice.
-    fn prune_window(&mut self) {
-        while self.messages.len() > RAM_ROOM_WINDOW {
-            let Some(oldest) = self.messages.keys().next().cloned() else {
+    /// Enforce the bounded RAM window without indexing. Evicting the oldest
+    /// raises the watermark so a replay cannot be counted as unread twice;
+    /// evicting the newest (a history shift) has no watermark effect.
+    fn trim_window(&mut self, drop_oldest: bool) {
+        let target = window_trim_len(self.messages.len());
+        while self.messages.len() > target {
+            let evicted = if drop_oldest {
+                self.messages.keys().next().cloned()
+            } else {
+                self.messages.keys().next_back().cloned()
+            };
+            let Some(key) = evicted else {
                 break;
             };
-            self.messages.remove(&oldest);
-            self.index.remove(&oldest.1);
-            // Never lower the high-water mark, even when an old replay is
-            // inserted while the window is full.
-            if self
-                .watermark
-                .as_ref()
-                .is_none_or(|previous| key_cmp(&oldest, previous) == Ordering::Greater)
+            self.messages.remove(&key);
+            self.index.remove(&key.1);
+            if drop_oldest
+                && self
+                    .watermark
+                    .as_ref()
+                    .is_none_or(|previous| key_cmp(&key, previous) == Ordering::Greater)
             {
-                self.watermark = Some(oldest);
+                // Never lower the high-water mark, even when an old replay is
+                // inserted while the window is full.
+                self.watermark = Some(key);
             }
         }
+    }
+
+    fn prune_window(&mut self) {
+        self.trim_window(true);
     }
 }
 
@@ -244,6 +321,17 @@ impl AppState {
             AppAction::AuthInput { platform, input } => {
                 let slot = self.slot_mut(platform);
                 slot.auth = next_auth(slot.auth, &input);
+                false
+            }
+            AppAction::HistoryLoaded {
+                platform,
+                room_id,
+                messages,
+            } => {
+                self.room_states
+                    .entry((platform, room_id))
+                    .or_default()
+                    .apply_history(messages);
                 false
             }
             AppAction::Provider(event) => self.reduce_event(event),

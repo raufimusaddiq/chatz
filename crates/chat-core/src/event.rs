@@ -83,6 +83,13 @@ pub enum AppAction {
         platform: Platform,
         input: AuthInput,
     },
+    /// One older SQLite page for a room, loaded when the user scrolls to the
+    /// top (BLUEPRINT 7D). History never changes unread and never duplicates.
+    HistoryLoaded {
+        platform: Platform,
+        room_id: RoomId,
+        messages: Vec<UnifiedMessage>,
+    },
 }
 
 impl From<ProviderEvent> for AppAction {

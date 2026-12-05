@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, MessageContent, MessageId,
     MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, UnifiedMessage,
-    burst_individual, burst_summary, is_live_message, notify_decision, toast_preview,
+    burst_individual, burst_summary, history_fetch_allowed, is_live_message, notify_decision,
+    toast_preview,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
 use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
@@ -34,6 +35,9 @@ use tokio::sync::mpsc;
 
 /// Bounded provider -> UI channel (BLUEPRINT 7D: no unbounded channels).
 const CHANNEL_CAPACITY: usize = 256;
+
+/// Messages per older-history page (BLUEPRINT 7D).
+const HISTORY_PAGE: u32 = 50;
 
 /// Mock provider -> UI events, applied by `poll` on the UI thread.
 static WAKER: OnceLock<Waker> = OnceLock::new();
@@ -88,6 +92,16 @@ pub struct Ui {
     last_unread: u32,
     /// Message a search result jumped to, highlighted in the chat.
     highlight: Option<MessageId>,
+    /// Room whose top visible row asked for an older page; loaded by `poll`
+    /// off the render path so SQLite never blocks a frame.
+    history_wanted: Option<(Platform, RoomId)>,
+    /// Rooms with a provider `fetch_history` request outstanding (one max).
+    history_in_flight: BTreeSet<(Platform, RoomId)>,
+    /// Rooms whose SQLite history is exhausted; provider fallback may run.
+    history_exhausted: BTreeSet<(Platform, RoomId)>,
+    /// Oldest id already requested from the provider, so an unchanged top does
+    /// not request the same page again.
+    history_fetch_cursor: BTreeMap<(Platform, RoomId), MessageId>,
 }
 
 impl std::fmt::Debug for Ui {
@@ -234,6 +248,10 @@ fn headless_init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        history_wanted: None,
+        history_in_flight: BTreeSet::new(),
+        history_exhausted: BTreeSet::new(),
+        history_fetch_cursor: BTreeMap::new(),
     }
 }
 
@@ -257,6 +275,15 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             let text = format!("store upsert failed: {error}");
             eprintln!("chatmux: {text}");
             s.store_error = Some(text);
+        }
+        // Provider history arrives as MessageReceived at/behind the live
+        // watermark. The first one means the single in-flight fetch answered.
+        if let ProviderEvent::MessageReceived { message } = &event {
+            let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
+            if message.timestamp() < watermark {
+                s.history_in_flight
+                    .remove(&(message.platform(), message.room_id().clone()));
+            }
         }
         // Gather what a toast would need before the reducer consumes the event.
         let mut incoming: Option<(bool, bool, UnifiedMessage)> = None;
@@ -312,6 +339,11 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         {
             eligible.push(message);
         }
+        changed = true;
+    }
+    // SQLite paging runs here, between frames, never inside `view`.
+    if let Some((platform, room_id)) = s.history_wanted.take() {
+        load_older(s, platform, room_id);
         changed = true;
     }
     show_notifications(&s.app, &eligible);
@@ -452,6 +484,10 @@ fn init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        history_wanted: None,
+        history_in_flight: BTreeSet::new(),
+        history_exhausted: BTreeSet::new(),
+        history_fetch_cursor: BTreeMap::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -502,6 +538,121 @@ fn load_search_page(s: &mut Ui) {
             s.search_error = Some(format!("search failed: {error}"));
             s.search_done = true;
         }
+    }
+}
+
+/// Loads one older page for a room. SQLite first; when SQLite has no more,
+/// ask the provider for history at most once per room and per cursor.
+fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    let key = (platform, room_id.clone());
+    let cursor = s
+        .app
+        .room(platform, &room_id)
+        .and_then(|state| state.messages().next())
+        .map(|message| (message.timestamp(), message.id().clone()));
+    let before = cursor.as_ref().map(|(timestamp, id)| (*timestamp, id));
+    let page = match s.store.as_ref() {
+        Some(_) if !s.history_exhausted.contains(&key) => {
+            match s.store.as_ref().map(|store| {
+                store.page_before(platform, &room_id, before, HISTORY_PAGE)
+            }) {
+                Some(Ok(messages)) => Some(messages),
+                Some(Err(error)) => {
+                    s.store_error = Some(format!("history page failed: {error}"));
+                    None
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(messages) = page
+        && !messages.is_empty()
+    {
+        s.history_in_flight.remove(&key);
+        s.app.reduce(AppAction::HistoryLoaded {
+            platform,
+            room_id,
+            messages,
+        });
+        return;
+    }
+    // Reached the top of SQLite: fall back to the provider, one fetch at a
+    // time. An unchanged top must not request the same page twice.
+    s.history_exhausted.insert(key.clone());
+    let oldest = cursor.map(|(_, id)| id);
+    if s.history_fetch_cursor.get(&key) == oldest.as_ref()
+        || !history_fetch_allowed(s.history_in_flight.contains(&key))
+    {
+        return;
+    }
+    if request_provider_history(s, platform, &room_id, oldest.clone()) {
+        s.history_in_flight.insert(key.clone());
+        if let Some(id) = oldest {
+            s.history_fetch_cursor.insert(key, id);
+        }
+    }
+}
+
+/// Sends one `fetch_history` over the provider's own bounded channel.
+fn request_provider_history(
+    s: &Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    before: Option<MessageId>,
+) -> bool {
+    match platform {
+        Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        Platform::Slack => s.slack.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
+            provider
+                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                .is_ok()
+        }),
+        // ponytail: Instagram is seeded by the mock only; a real provider adds
+        // its own fetch_history here.
+        Platform::Instagram => false,
+    }
+}
+
+/// Makes a search hit present in the RAM window. Hits come from SQLite, so an
+/// old hit loads the page ending at it before the caller scrolls into view.
+fn ensure_message_loaded(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    message: &UnifiedMessage,
+) {
+    let present = s
+        .app
+        .room(platform, room_id)
+        .is_some_and(|state| state.messages().any(|stored| stored.id() == message.id()));
+    if present {
+        return;
+    }
+    let at = (message.timestamp(), message.id());
+    let page = s
+        .store
+        .as_ref()
+        .map(|store| store.page_at(platform, room_id, at, HISTORY_PAGE));
+    match page {
+        Some(Ok(messages)) if !messages.is_empty() => {
+            s.app.reduce(AppAction::HistoryLoaded {
+                platform,
+                room_id: room_id.clone(),
+                messages,
+            });
+        }
+        Some(Err(error)) => s.store_error = Some(format!("history jump failed: {error}")),
+        _ => {}
     }
 }
 
@@ -1266,6 +1417,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
     let platform = hit.platform();
     let room_id = hit.room_id().clone();
     let message_id = hit.id().clone();
+    let target = hit.clone();
     let title = format!("{} - {}", platform_label(platform), room_name);
     let body = content_text(hit.content());
     row()
@@ -1281,6 +1433,9 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
         .on_press_tx(move |s: &mut Ui, tx| {
             s.highlight = Some(message_id.clone());
             open_room(s, platform, room_id.clone());
+            // An old hit sits outside the 200-message window: load its page
+            // through the reducer before asking the view to reveal it.
+            ensure_message_loaded(s, platform, &room_id, &target);
             tx.scroll_into_view(format!("msg-{}", message_id));
         })
         .child(
@@ -1690,11 +1845,33 @@ fn chat_area(s: &Ui, t: Theme) -> El {
         .map(|state| state.messages().cloned().collect())
         .unwrap_or_default();
 
-    let body = col()
+    let room_key = selected.map(|room| (room.platform, room.id.clone()));
+    let loading_history = room_key
+        .as_ref()
+        .is_some_and(|key| s.history_in_flight.contains(key));
+    let empty = messages.is_empty();
+    let row_keys = messages.clone();
+    let rows = messages;
+    let mut body = col()
         .key("chat-body")
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
+        .min_h(0.0);
+    if loading_history {
+        body = body.child(
+            row()
+                .key("history-loading")
+                .w_full()
+                .h(24.0)
+                .center()
+                .child(
+                    text("Loading older messages...")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    body = body
         .child(
             col()
                 .key("messages-scroll")
@@ -1702,7 +1879,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: true })
-                .child(if messages.is_empty() {
+                .child(if empty {
                     empty_hint("No messages yet", t)
                 } else {
                     col()
@@ -1711,13 +1888,38 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         .px(20.0)
                         .py(16.0)
                         .gap(space::S3)
-                        .children(messages.iter().map(|message| {
-                            let highlighted = s
-                                .highlight
-                                .as_ref()
-                                .is_some_and(|id| id == message.id());
-                            message_row(message, highlighted, t)
-                        }))
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            rows.len(),
+                            72.0,
+                            move |_s: &Ui, i| {
+                                row_keys.get(i).map_or(Cow::Borrowed("msg"), |message| {
+                                    Cow::Owned(format!("msg-{}", message.id()))
+                                })
+                            },
+                            move |s: &Ui, i| {
+                                let Some(message) = rows.get(i) else {
+                                    return el();
+                                };
+                                let highlighted = s
+                                    .highlight
+                                    .as_ref()
+                                    .is_some_and(|id| id == message.id());
+                                message_row(message, highlighted, t)
+                            },
+                        )
+                        // The first visible row is the oldest: reaching it asks
+                        // `poll` to page SQLite, off the render path.
+                        .on_visible_rows(|s: &mut Ui, range| {
+                            if range.start == 0
+                                && let Some(selected) = s.selected.clone()
+                                && !s.history_in_flight.contains(&selected)
+                            {
+                                s.history_wanted = Some(selected);
+                                return true;
+                            }
+                            false
+                        })
                 }),
         )
         .child(
