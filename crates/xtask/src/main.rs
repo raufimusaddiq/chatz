@@ -93,6 +93,7 @@ fn run() -> Result<bool, GateError> {
             step_laws(&root)?;
             step_no_tests(&root)?;
             step_banned(&root)?;
+            step_relay_allow_list(&root)?;
             if !no_proofs {
                 step_bend(&root)?;
             }
@@ -108,6 +109,7 @@ fn run() -> Result<bool, GateError> {
             step_laws(&root)?;
             step_no_tests(&root)?;
             step_banned(&root)?;
+            step_relay_allow_list(&root)?;
             println!("SCAN PASSED");
             Ok(false)
         }
@@ -779,6 +781,75 @@ fn safety_above(lines: &[String], index: usize) -> bool {
         break;
     }
     top.is_some_and(|text| text.starts_with("// SAFETY:"))
+}
+
+const RELAY_PAGE: &str = "docs/slack-callback/index.html";
+const OAUTH_SOURCE: &str = "crates/provider-slack/src/oauth.rs";
+
+/// The relay page's inline JS allow-list must match `LOOPBACK_PORTS` exactly.
+/// The page is static, so a drifting list is the only way its guard can rot.
+fn step_relay_allow_list(root: &Path) -> Result<(), GateError> {
+    let page = fs::read_to_string(root.join(RELAY_PAGE))
+        .map_err(|error| gate_io(RELAY_PAGE, error))?;
+    let oauth = fs::read_to_string(root.join(OAUTH_SOURCE))
+        .map_err(|error| gate_io(OAUTH_SOURCE, error))?;
+
+    let page_marker = page
+        .find("ALLOWED_PORTS")
+        .ok_or_else(|| fail(RELAY_PAGE, 1, "no `ALLOWED_PORTS` allow-list"))?;
+    let page_ports = numbers_between(&page, page_marker, RELAY_PAGE)
+        .map_err(|message| fail(RELAY_PAGE, 1, &message))?;
+
+    let rust_marker = oauth
+        .find("pub const LOOPBACK_PORTS")
+        .ok_or_else(|| fail(OAUTH_SOURCE, 1, "no `LOOPBACK_PORTS` allow-list"))?;
+    let equals = oauth
+        .get(rust_marker..)
+        .and_then(|tail| tail.find('='))
+        .map(|at| rust_marker + at)
+        .ok_or_else(|| fail(OAUTH_SOURCE, 1, "`LOOPBACK_PORTS` has no value"))?;
+    let rust_ports = numbers_between(&oauth, equals, OAUTH_SOURCE)
+        .map_err(|message| fail(OAUTH_SOURCE, 1, &message))?;
+
+    if page_ports != rust_ports {
+        return Err(fail(
+            RELAY_PAGE,
+            1,
+            &format!(
+                "ALLOWED_PORTS {page_ports:?} does not match LOOPBACK_PORTS {rust_ports:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Numbers inside the first `[...]` after `start_at`, e.g. a JS or Rust array.
+fn numbers_between(text: &str, start_at: usize, what: &str) -> Result<Vec<u16>, String> {
+    let open = text
+        .get(start_at..)
+        .and_then(|tail| tail.find('['))
+        .map(|at| start_at + at)
+        .ok_or_else(|| format!("{what}: no `[` after the allow-list marker"))?;
+    let close = text
+        .get(open..)
+        .and_then(|tail| tail.find(']'))
+        .map(|at| open + at)
+        .ok_or_else(|| format!("{what}: no `]` closing the allow-list"))?;
+    let inner = text
+        .get(open + 1..close)
+        .ok_or_else(|| format!("{what}: malformed allow-list"))?;
+    let mut ports = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let port = part
+            .parse::<u16>()
+            .map_err(|_| format!("{what}: `{part}` is not a port"))?;
+        ports.push(port);
+    }
+    Ok(ports)
 }
 
 // 2. Prove the laws first. Bend is required.

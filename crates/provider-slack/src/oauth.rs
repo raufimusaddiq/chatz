@@ -4,12 +4,15 @@
 //! The flow is a small state machine (laws `oauth_*` in `spec/LAWS.bend`):
 //! `Idle -> AwaitingBrowser -> Exchanging -> Connected | Error`. A one-shot
 //! loopback listener waits on one of the developer-registered fixed ports,
-//! `127.0.0.1:<port>/callback`; the random `state` is compared before the code
-//! is touched, and only a valid GET callback counts as served (probes get a
-//! 404 and the listener keeps waiting until the timeout). The code is
-//! exchanged with PKCE S256 (`base64url(sha256(verifier))`, verifier sent at
-//! exchange). Slack also requires the client secret for confidential apps, so
-//! both are sent when configured.
+//! `127.0.0.1:<port>/callback`. Release builds point Slack at the static HTTPS
+//! relay page (`RELAY_REDIRECT_URI`), which forwards the reply only to an
+//! allow-listed loopback port carried in `state` as `<port>.<random>`; the
+//! random part is compared before the code is touched. Debug builds may use
+//! the direct loopback redirect. Only a valid GET callback counts as served
+//! (probes get a 404 and the listener keeps waiting until the timeout). The
+//! code is exchanged with PKCE S256 (`base64url(sha256(verifier))`, verifier
+//! sent at exchange). Slack also requires the client secret for confidential
+//! apps, so both are sent when configured.
 //!
 //! Tokens are stored with `session-crypto` under their own [`MAGIC`] and
 //! keyring entry, are Debug-redacted, and are never logged.
@@ -48,6 +51,82 @@ const MAX_REQUEST_BYTES: u64 = 8 * 1024;
 /// including the port, so every one of these must be registered as
 /// `http://127.0.0.1:<port>/callback`. The first free one wins.
 pub const LOOPBACK_PORTS: &[u16] = &[53682, 53683, 53684, 53685, 53686];
+
+/// HTTPS relay page for Slack's public distribution. A static GitHub Pages
+/// page forwards the OAuth reply to the local loopback listener, because Slack
+/// requires HTTPS redirect URIs outside the loopback exception. The same value
+/// is sent to authorize and exchange; `cargo xtask check` keeps its port
+/// allow-list in sync with [`LOOPBACK_PORTS`].
+pub const RELAY_REDIRECT_URI: &str = "https://raufimusaddiq.github.io/chatz/slack-callback/";
+
+/// Where Slack sends the OAuth reply. Release builds use the HTTPS relay;
+/// debug builds keep the direct loopback redirect for local development.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectMode {
+    Relay,
+    Loopback,
+}
+
+impl RedirectMode {
+    /// Release builds default to the relay; developer builds to loopback.
+    pub fn default_for_build() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Loopback
+        } else {
+            Self::Relay
+        }
+    }
+}
+
+/// Only the fixed loopback ports may be a relay target. One-to-one Rust mirror
+/// of `relay_port_allowed` in `spec/LAWS.bend`; the page's inline JS mirrors
+/// the same list.
+///
+/// LAW: relay_port_allowed
+pub fn relay_port_allowed(port: u16) -> bool {
+    LOOPBACK_PORTS.contains(&port)
+}
+
+/// The only URL the relay may redirect to: `127.0.0.1` on an allow-listed
+/// port. A disallowed port has no destination, so the relay never redirects
+/// elsewhere. Rust mirror of `relay_never_redirects_elsewhere`.
+///
+/// LAW: relay_never_redirects_elsewhere
+pub fn relay_destination(port: u16) -> Option<String> {
+    relay_port_allowed(port).then(|| format!("http://127.0.0.1:{port}/callback"))
+}
+
+/// OAuth `state` value carrying the bound port: `"<port>.<random>"`. Rust
+/// mirror of `state_carries_bound_port`; the listener compares the full value.
+///
+/// LAW: state_carries_bound_port
+pub fn oauth_state_for(port: u16, random: &str) -> String {
+    format!("{port}.{random}")
+}
+
+/// Recover the port from a state value. Strict digits only, and the port must
+/// be an allow-listed loopback port; anything else is `None`.
+pub fn oauth_state_port(state: &str) -> Option<u16> {
+    let (head, rest) = state.split_once('.')?;
+    if head.is_empty() || rest.is_empty() || !head.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port = head.parse::<u16>().ok()?;
+    relay_port_allowed(port).then_some(port)
+}
+
+/// The single redirect URI used by both halves of the flow. Rust mirror of
+/// `redirect_uri_consistent`: authorize and exchange cannot drift.
+///
+/// LAW: redirect_uri_consistent
+pub fn redirect_uri_for(mode: RedirectMode, port: u16) -> Result<String, OAuthError> {
+    match mode {
+        RedirectMode::Relay => relay_port_allowed(port)
+            .then(|| RELAY_REDIRECT_URI.to_owned())
+            .ok_or(OAuthError::NoLoopbackPort),
+        RedirectMode::Loopback => relay_destination(port).ok_or(OAuthError::NoLoopbackPort),
+    }
+}
 
 /// PKCE method. S256 is the only method used; `plain` would expose the
 /// verifier in the authorize URL.
@@ -293,10 +372,17 @@ pub async fn run_flow(
     opener: &(dyn Fn(&str) -> Result<(), OAuthError> + Send + Sync),
 ) -> Result<StoredTokens, OAuthError> {
     let (listener, port) = bind_loopback()?;
-    // The same string goes to authorize and exchange, so Slack's byte-for-byte
-    // redirect match holds.
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let state = random_hex(16)?;
+    // One value for authorize and exchange, so Slack's byte-for-byte redirect
+    // match holds. In release builds it is the HTTPS relay page; debug builds
+    // may use the direct loopback redirect.
+    let redirect_uri = redirect_uri_for(app.redirect_mode, port)?;
+    let random = random_hex(16)?;
+    let state = oauth_state_for(port, &random);
+    if oauth_state_port(&state) != Some(port) {
+        return Err(OAuthError::Config(String::from(
+            "oauth state does not carry the bound port",
+        )));
+    }
     let verifier = random_hex(32)?;
     if !pkce_verifier_len_ok(verifier.len()) {
         return Err(OAuthError::Config(String::from(

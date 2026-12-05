@@ -1115,3 +1115,19 @@ def Laws.oauth_port_first_free():
 
 def Laws.oauth_port_none_errors():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-20: HTTPS relay page for public Slack distribution
+# ---------------------------------------------------------------------------
+
+def Laws.relay_port_allowed():
+  {==}
+
+def Laws.relay_never_redirects_elsewhere():
+  {==}
+
+def Laws.state_carries_bound_port():
+  {==}
+
+def Laws.redirect_uri_consistent():
+  {==}

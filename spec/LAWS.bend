@@ -2534,3 +2534,108 @@ law slack_cred_baked_last_resort:
 
 law slack_cred_none_missing:
   {slack_cred_source(False{}, False{}, False{}) == SCMissing{} : SlackCredSource}
+
+# ---------------------------------------------------------------------------
+# T-20: HTTPS relay page for public Slack distribution
+# ---------------------------------------------------------------------------
+# Slack's public distribution needs an HTTPS redirect URI. A static GitHub
+# Pages page (docs/slack-callback/index.html) forwards the OAuth reply to the
+# local loopback listener. The relay may only target 127.0.0.1 ports
+# 53682-53686, carried in the state as "<port>.<random>"; any other port is
+# refused and never redirected (no open redirect). The JS on the page mirrors
+# this same allow-list and `cargo xtask check` fails if the two drift. Rust
+# counterparts: provider_slack::oauth::{relay_port_allowed, relay_destination,
+# oauth_state_for, redirect_uri_for}, all called from the real run_flow driver.
+
+type RelayDestination is Data:
+  RDLoopback{port: Nat}
+  RDNone{}
+
+def relay_port_low(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def relay_port_high(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      False{}
+    case _:
+      True{}
+
+def relay_port_ok_low(r: Cmp, +port: Nat) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      relay_port_high(Nat.cmp(port, 53686n))
+
+def relay_port_ok(+port: Nat) -> Bool:
+  relay_port_ok_low(Nat.cmp(port, 53682n), port)
+
+type RelayBounds is Data:
+  MkRelayBounds{accept_lo: Bool, accept_hi: Bool, reject_lo: Bool, reject_hi: Bool}
+
+def relay_bounds() -> RelayBounds:
+  MkRelayBounds{relay_port_ok(53682n), relay_port_ok(53686n), relay_port_ok(53681n), relay_port_ok(53687n)}
+
+law relay_port_allowed:
+  {relay_bounds() == MkRelayBounds{True{}, True{}, False{}, False{}} : RelayBounds}
+
+def relay_destination_when(ok: Bool, +port: Nat) -> RelayDestination:
+  match ok:
+    case True{}:
+      RDLoopback{port}
+    case False{}:
+      RDNone{}
+
+def relay_destination_of(+port: Nat) -> RelayDestination:
+  relay_destination_when(relay_port_ok(port), port)
+
+type RelayPair is Data:
+  MkRelayPair{allowed: RelayDestination, refused: RelayDestination}
+
+def relay_pair() -> RelayPair:
+  MkRelayPair{relay_destination_of(53682n), relay_destination_of(53687n)}
+
+law relay_never_redirects_elsewhere:
+  {relay_pair() == MkRelayPair{RDLoopback{53682n}, RDNone{}} : RelayPair}
+
+# The OAuth state embeds the bound loopback port: state = "<port>.<random>".
+type StateValue is Data:
+  MkStateValue{port: Nat}
+
+def state_for(+port: Nat) -> StateValue:
+  MkStateValue{port}
+
+def state_port(v: StateValue) -> Nat:
+  match v:
+    case MkStateValue{port}:
+      port
+
+law state_carries_bound_port:
+  {state_port(state_for(53683n)) == 53683n : Nat}
+
+# Authorize and exchange use one computed redirect URI, so Slack's byte-for-
+# byte redirect match cannot drift between the two requests.
+type RedirectTarget is Data:
+  RTRelay{}
+  RTLoopback{port: Nat}
+
+def redirect_target(relay: Bool, port: Nat) -> RedirectTarget:
+  match relay:
+    case True{}:
+      RTRelay{}
+    case False{}:
+      RTLoopback{port}
+
+type RedirectPair is Data:
+  MkRedirectPair{authorize: RedirectTarget, exchange: RedirectTarget}
+
+def redirect_pair(+relay: Bool, +port: Nat) -> RedirectPair:
+  MkRedirectPair{redirect_target(relay, port), redirect_target(relay, port)}
+
+law redirect_uri_consistent:
+  {redirect_pair(True{}, 53682n) == MkRedirectPair{RTRelay{}, RTRelay{}} : RedirectPair}
