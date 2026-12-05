@@ -137,20 +137,6 @@ impl MessageStatus {
             _ => None,
         }
     }
-
-    /// Persistence-only rank used by the SQLite upsert so a stale write cannot
-    /// regress a status. Distinct from the in-memory `transition_status`, which
-    /// is the authoritative L1 rule. `Failed` is terminal, so it ranks highest
-    /// here even though it is only reachable from `Sending` in memory.
-    pub(crate) fn rank(self) -> i64 {
-        match self {
-            Self::Sending => 0,
-            Self::Sent => 1,
-            Self::Delivered => 2,
-            Self::Read => 3,
-            Self::Failed => 4,
-        }
-    }
 }
 
 /// Payload of a chat message.

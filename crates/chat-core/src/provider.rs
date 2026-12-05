@@ -1,27 +1,34 @@
 //! Provider boundary. L4 is enforced by the `ConnectedToken` capability: its
 //! constructor is private to this crate, the only issuer checks `AuthState`, and
-//! `ChatProvider::send_text` cannot be called without one.
+//! `ChatProvider::send_text` cannot be called without one. The token borrows the
+//! issuing `PlatformSlot`, so it cannot be held across a `reduce()` that
+//! disconnects the platform.
 
 use std::fmt;
 use std::marker::PhantomData;
 
 use crate::model::{Platform, RoomId};
+use crate::state::PlatformSlot;
 
-/// Proof that `platform` is currently connected. The type parameter `P` lets a
-/// provider pin the token to its own marker type, so a token minted for one
-/// provider is not interchangeable with another at the call site.
-pub struct ConnectedToken<P> {
+/// Proof that `platform` is currently connected.
+///
+/// It borrows the slot it was issued from, so Rust rejects any attempt to keep
+/// it alive across a `&mut AppState` call (including a disconnect). It is
+/// deliberately not `Clone` or `Copy`: one token per borrow, no stale copies.
+pub struct ConnectedToken<'a, P> {
     platform: Platform,
+    _slot: &'a PlatformSlot,
     _marker: PhantomData<fn() -> P>,
 }
 
-impl<P> ConnectedToken<P> {
+impl<'a, P> ConnectedToken<'a, P> {
     /// Sole constructor. `pub(crate)` so external crates cannot forge a token;
     /// [`crate::state::AppState::connected`] is the only gate and it checks the
     /// slot's auth state first.
-    pub(crate) fn grant(platform: Platform) -> Self {
+    pub(crate) fn grant(platform: Platform, slot: &'a PlatformSlot) -> Self {
         Self {
             platform,
+            _slot: slot,
             _marker: PhantomData,
         }
     }
@@ -31,7 +38,7 @@ impl<P> ConnectedToken<P> {
     }
 }
 
-impl<P> fmt::Debug for ConnectedToken<P> {
+impl<P> fmt::Debug for ConnectedToken<'_, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectedToken")
             .field("platform", &self.platform)
@@ -61,7 +68,7 @@ pub trait ChatProvider {
 
     fn send_text(
         &self,
-        token: &ConnectedToken<Self::Platform>,
+        token: &ConnectedToken<'_, Self::Platform>,
         room: &RoomId,
         text: &str,
     ) -> Result<(), CoreError>;

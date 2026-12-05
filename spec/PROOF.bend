@@ -26,6 +26,29 @@ def Laws.status_sent_to_delivered():
 def Laws.status_delivered_to_read():
   {==}
 
+def Laws.sql_status_guard_matches(curr, next):
+  match curr:
+    case Laws.Read{}:
+      {==}
+    case Laws.Failed{}:
+      {==}
+    case Laws.Sending{}:
+      {==}
+    case Laws.Sent{}:
+      match next:
+        case Laws.Delivered{}:
+          {==}
+        case Laws.Read{}:
+          {==}
+        case _:
+          {==}
+    case Laws.Delivered{}:
+      match next:
+        case Laws.Read{}:
+          {==}
+        case _:
+          {==}
+
 # ---------------------------------------------------------------------------
 # L3
 # ---------------------------------------------------------------------------

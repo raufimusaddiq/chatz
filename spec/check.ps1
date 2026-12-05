@@ -1,7 +1,7 @@
-# Phase 0 verification gate. Runs the four BLUEPRINT section 9 steps in order
-# and exits non-zero on the first failure. Bend 2 runs inside WSL (it does not
-# run natively on Windows); missing optional tools are skipped with a warning so
-# the rest of the gate can still run.
+# Phase 0 verification gate. Runs the BLUEPRINT section 9 steps in order,
+# plus a runtime SQL smoke check, and exits non-zero on the first failure.
+# Bend 2 runs inside WSL (it does not run natively on Windows); missing
+# optional tools are skipped with a warning so the rest of the gate can run.
 
 $root = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path
 Set-Location $root
@@ -47,6 +47,10 @@ if (Get-Command go -ErrorAction SilentlyContinue) {
 # 4. Release the workspace build.
 & cargo build --workspace
 if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo build --workspace' $LASTEXITCODE }
+
+# 5. Runtime SQL self-check (schema, L1 guard, L2 upsert, FTS5, paging).
+& cargo run -p chat-core --example store_smoke
+if ($LASTEXITCODE -ne 0) { Stop-Gate 'cargo run -p chat-core --example store_smoke' $LASTEXITCODE }
 
 Write-Host 'GATE PASSED' -ForegroundColor Green
 exit 0

@@ -85,6 +85,37 @@ def transition_status(curr: MsgStatus, next: MsgStatus) -> MsgStatus:
         case _:
           Delivered{}
 
+
+# The SQLite UPSERT CASE is modelled here. It must be exactly transition_status:
+# if it ever diverges, this law (and store_smoke) fail.
+def sql_status_guard(curr: MsgStatus, next: MsgStatus) -> MsgStatus:
+  match curr:
+    case Read{}:
+      Read{}
+    case Failed{}:
+      Failed{}
+    case Sending{}:
+      next
+    case Sent{}:
+      match next:
+        case Delivered{}:
+          Delivered{}
+        case Read{}:
+          Read{}
+        case _:
+          Sent{}
+    case Delivered{}:
+      match next:
+        case Read{}:
+          Read{}
+        case _:
+          Delivered{}
+
+law sql_status_guard_matches:
+  for curr: MsgStatus
+  for next: MsgStatus
+  {sql_status_guard(curr, next) == transition_status(curr, next) : MsgStatus}
+
 law status_read_terminal:
   for next: MsgStatus
   {transition_status(Read{}, next) == Read{} : MsgStatus}

@@ -1,12 +1,12 @@
 //! Single-owner UI state and the pure reducer.
 //!
-//! L2/L6: each room holds `BTreeMap<(i64, MessageId), UnifiedMessage>`, which is
-//! keyed and ordered by `(timestamp, id)` and deduplicates on upsert.
-//! L3: `unread_count` is a private `u32` mutated only by `apply_incoming` and
-//! `reset_unread`. L5: auth lives in one [`PlatformSlot`] per platform.
+//! L2/L6: each `(platform, room)` holds `BTreeMap<(i64, MessageId), _>` plus an
+//! id -> timestamp index, so a repeated message id moves in place instead of
+//! duplicating. L3: `unread_count` is a private `u32` mutated only by
+//! `apply_incoming` and `reset_unread`. L5: rooms and auth slots are keyed by
+//! platform, so same-named rooms on two networks never merge.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 
 use crate::event::{AuthState, ProviderEvent};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
@@ -33,15 +33,21 @@ impl PlatformSlot {
     }
 }
 
-/// Messages and unread counter for a single room.
+/// Messages and unread counter for a single `(platform, room)`.
 #[derive(Debug, Default)]
 pub struct RoomState {
     messages: BTreeMap<(i64, MessageId), UnifiedMessage>,
+    /// id -> timestamp of the stored entry, so re-delivery of an existing id
+    /// replaces/moves it instead of inserting a second copy.
+    index: BTreeMap<MessageId, i64>,
     unread_count: u32,
+    /// Highest key evicted by the RAM window. A replay at or below this key is
+    /// history, not a fresh arrival, so it never bumps unread again.
+    watermark: Option<(i64, MessageId)>,
 }
 
 impl RoomState {
-    /// Newest-first iteration is the caller's job; storage order is ascending.
+    /// Storage order is ascending by `(timestamp, id)` (L6).
     pub fn messages(&self) -> impl Iterator<Item = &UnifiedMessage> {
         self.messages.values()
     }
@@ -50,28 +56,39 @@ impl RoomState {
         self.unread_count
     }
 
-    /// L2: duplicate `MessageReceived` events leave the room byte-identical.
-    /// L3: only incoming, previously unseen messages bump unread.
+    /// L2: re-delivery of the same id updates the existing entry (moving it if
+    /// its timestamp changed) and never creates a duplicate. L3: only a newly
+    /// seen incoming message bumps unread, and only if it is newer than the
+    /// eviction watermark.
     pub(crate) fn apply_incoming(&mut self, message: UnifiedMessage) {
-        let key = (message.timestamp(), message.id().clone());
-        if let Entry::Vacant(entry) = self.messages.entry(key) {
-            let is_from_me = message.is_from_me();
-            entry.insert(message);
-            if !is_from_me {
-                self.unread_count = self.unread_count.saturating_add(1);
-            }
+        let id = message.id().clone();
+        let key = (message.timestamp(), id.clone());
+        let is_from_me = message.is_from_me();
+
+        let existed = if let Some(previous_ts) = self.index.remove(&id) {
+            self.messages.remove(&(previous_ts, id.clone()));
+            true
+        } else {
+            false
+        };
+
+        self.messages.insert(key.clone(), message);
+        self.index.insert(id, key.0);
+
+        if !existed && !is_from_me && self.is_newer_than_watermark(&key) {
+            self.unread_count = self.unread_count.saturating_add(1);
         }
+
         self.prune_window();
     }
 
     /// L1: late/duplicate status events go through `advance_status`, so they can
     /// never regress the stored status.
     pub(crate) fn advance_status(&mut self, id: &MessageId, next: MessageStatus) {
-        for message in self.messages.values_mut() {
-            if message.id() == id {
-                message.advance_status(next);
-                break;
-            }
+        if let Some(timestamp) = self.index.get(id).copied()
+            && let Some(message) = self.messages.get_mut(&(timestamp, id.clone()))
+        {
+            message.advance_status(next);
         }
     }
 
@@ -80,13 +97,30 @@ impl RoomState {
         self.unread_count = 0;
     }
 
-    /// Enforce the bounded RAM window without indexing.
+    fn is_newer_than_watermark(&self, key: &(i64, MessageId)) -> bool {
+        self.watermark
+            .as_ref()
+            .is_none_or(|watermark| key > watermark)
+    }
+
+    /// Enforce the bounded RAM window without indexing. Evictions raise the
+    /// watermark so a replay cannot be counted as unread twice.
     fn prune_window(&mut self) {
         while self.messages.len() > RAM_ROOM_WINDOW {
             let Some(oldest) = self.messages.keys().next().cloned() else {
                 break;
             };
             self.messages.remove(&oldest);
+            self.index.remove(&oldest.1);
+            // Never lower the high-water mark, even when an old replay is
+            // inserted while the window is full.
+            if self
+                .watermark
+                .as_ref()
+                .is_none_or(|previous| &oldest > previous)
+            {
+                self.watermark = Some(oldest);
+            }
         }
     }
 }
@@ -95,8 +129,8 @@ impl RoomState {
 /// `Arc<Mutex<_>>` or `RefCell` (BLUEPRINT 7B).
 #[derive(Debug, Default)]
 pub struct AppState {
-    rooms: BTreeMap<RoomId, Room>,
-    room_states: BTreeMap<RoomId, RoomState>,
+    rooms: BTreeMap<(Platform, RoomId), Room>,
+    room_states: BTreeMap<(Platform, RoomId), RoomState>,
     slots: BTreeMap<Platform, PlatformSlot>,
 }
 
@@ -113,24 +147,24 @@ impl AppState {
                 self.slot_mut(platform).auth = AuthState::Disconnected;
             }
             ProviderEvent::RoomUpserted { room } => {
-                let id = room.id.clone();
-                self.rooms.insert(id.clone(), room);
-                self.room_states.entry(id).or_default();
+                let key = (room.platform, room.id.clone());
+                self.rooms.insert(key.clone(), room);
+                self.room_states.entry(key).or_default();
             }
             ProviderEvent::MessageReceived { message } => {
-                let room_id = message.room_id().clone();
+                let key = (message.platform(), message.room_id().clone());
                 self.room_states
-                    .entry(room_id)
+                    .entry(key)
                     .or_default()
                     .apply_incoming(message);
             }
             ProviderEvent::MessageStatusUpdated {
+                platform,
                 room_id,
                 message_id,
                 status,
-                ..
             } => {
-                if let Some(room) = self.room_states.get_mut(&room_id) {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
                     room.advance_status(&message_id, status);
                 }
             }
@@ -142,17 +176,20 @@ impl AppState {
         self.rooms.values()
     }
 
-    pub fn room(&self, id: &RoomId) -> Option<&RoomState> {
-        self.room_states.get(id)
+    /// L5: rooms are platform-scoped, never merged by `RoomId` alone.
+    pub fn room(&self, platform: Platform, id: &RoomId) -> Option<&RoomState> {
+        self.room_states.get(&(platform, id.clone()))
     }
 
-    pub fn unread_count(&self, id: &RoomId) -> u32 {
-        self.room_states.get(id).map_or(0, RoomState::unread_count)
+    pub fn unread_count(&self, platform: Platform, id: &RoomId) -> u32 {
+        self.room_states
+            .get(&(platform, id.clone()))
+            .map_or(0, RoomState::unread_count)
     }
 
     /// L3: user opened the room; unread drops to zero, never below.
-    pub fn mark_read(&mut self, id: &RoomId) {
-        if let Some(room) = self.room_states.get_mut(id) {
+    pub fn mark_read(&mut self, platform: Platform, id: &RoomId) {
+        if let Some(room) = self.room_states.get_mut(&(platform, id.clone())) {
             room.reset_unread();
         }
     }
@@ -167,11 +204,13 @@ impl AppState {
         self.slots.get(&platform)
     }
 
-    /// L4: the only way to obtain a [`ConnectedToken`]. Returns `None` unless
-    /// the platform is connected, so `send_text` is uncallable while offline.
-    pub fn connected<P>(&self, platform: Platform) -> Option<ConnectedToken<P>> {
-        if self.auth_state(platform) == AuthState::Connected {
-            Some(ConnectedToken::grant(platform))
+    /// L4: the only way to obtain a [`ConnectedToken`]. The returned token
+    /// borrows this `AppState`, so it cannot be held across `reduce()`; there is
+    /// no way to send while disconnected or after a disconnect.
+    pub fn connected<P>(&self, platform: Platform) -> Option<ConnectedToken<'_, P>> {
+        let slot = self.slots.get(&platform)?;
+        if slot.is_connected() {
+            Some(ConnectedToken::grant(platform, slot))
         } else {
             None
         }
