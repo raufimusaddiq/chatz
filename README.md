@@ -33,6 +33,25 @@ Linux/macOS:
 cargo run -p app-ui
 ```
 
+## Telegram credentials
+
+End users only enter a phone number: release builds bake the developer's
+`api_id` / `api_hash` into the binary, so nothing is asked of them. The values
+are never committed; they come from the build environment:
+
+```powershell
+$env:CHATZ_TG_API_ID   = "<id from https://my.telegram.org>"
+$env:CHATZ_TG_API_HASH = "<hash from https://my.telegram.org>"
+cargo build --release -p app-ui
+```
+
+Resolution order is runtime env `TG_API_ID`/`TG_API_HASH`, then
+`%APPDATA%\ChatMux\telegram.json`, then the baked pair; the first two are
+developer overrides. A build without baked values still works for developers,
+and its Telegram panel says the build has no app credentials. See
+[provider-telegram](crates/provider-telegram/README.md). GitHub Actions secrets
+can set the same two variables later.
+
 ## Check
 
 ```bash

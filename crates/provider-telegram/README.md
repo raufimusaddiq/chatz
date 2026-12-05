@@ -6,15 +6,32 @@ Native Telegram provider: pure-Rust MTProto via [`grammers`](https://crates.io/c
 
 ## Credentials (never commit)
 
-Get an `api_id` / `api_hash` from <https://my.telegram.org> (API development
-tools). Provide them in either way:
+End users only do phone -> code -> (optional 2FA). Release builds bake the
+developer's app `api_id` / `api_hash` in at build time from the build
+environment:
 
-- Environment: `TG_API_ID` and `TG_API_HASH`.
-- Config file: `%APPDATA%\ChatMux\telegram.json`
-
-```json
-{ "api_id": 123456, "api_hash": "0123456789abcdef0123456789abcdef" }
+```powershell
+$env:CHATZ_TG_API_ID   = "..."
+$env:CHATZ_TG_API_HASH = "..."
+cargo build --release -p app-ui
 ```
+
+`TelegramConfig::load` resolves in this order and validates without panicking:
+
+1. Runtime env `TG_API_ID` / `TG_API_HASH` (developer override).
+2. `%APPDATA%\ChatMux\telegram.json` (`$XDG_CONFIG_HOME/ChatMux` or
+   `~/.config/ChatMux` elsewhere): `{ "api_id": 123456, "api_hash": "..." }`.
+3. Compile-time `option_env!("CHATZ_TG_API_ID") / option_env!("CHATZ_TG_API_HASH")`,
+   baked into the binary.
+
+If a source is invalid (non-numeric or non-positive id, empty hash) the error
+names the source and never prints the hash. With nothing configured the error
+says the build has no Telegram app credentials; the auth panel shows that only
+in builds without baked values. With baked values the panel goes straight to the
+phone number and never mentions `api_id` / `api_hash`.
+
+Nothing is written into tracked files: no `build.rs`, no `.cargo/config.toml`
+`[env]`. The values come from the release build environment (or CI secrets).
 
 Both the config and the MTProto session (`%APPDATA%\ChatMux\telegram.session`)
 are gitignored. **The session file is plaintext and equals full account access**
