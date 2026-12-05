@@ -48,7 +48,7 @@ jobs:
             libwayland-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan1 mesa-vulkan-drivers vulkan-tools \
-            libegl1 libgl1 mesa-utils
+            libegl1 libgl1 mesa-utils gnome-keyring
 
       - name: Bend 2
         env:
@@ -63,6 +63,12 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # The Telegram session smoke uses the OS keychain. A hosted runner has no
+      # desktop session, so start a headless Secret Service: the daemon creates
+      # and unlocks a login keyring with a throwaway password.
+      - name: Headless Secret Service (gnome-keyring)
+        run: gnome-keyring-daemon --components=secrets --daemonize --unlock <<< 'chatmux-ci'
 
       - name: Gate (proofs, scans, clippy, vet, build, smokes)
         run: cargo xtask check
