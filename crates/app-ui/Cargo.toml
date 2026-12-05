@@ -12,4 +12,5 @@ provider-telegram = { path = "../provider-telegram" }
 provider-sidecar = { path = "../provider-sidecar" }
 qrcodegen = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "8b877aa2bb055a26a9f53d7021f3afb414b2c6a0", default-features = true }
+notify-rust = "4"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
