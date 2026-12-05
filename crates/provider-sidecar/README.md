@@ -5,17 +5,24 @@ Supervisor for the Go `wa-sidecar` process, which serves **WhatsApp** and
 platform, selected by the `start` command's `platform` field: a crash on one
 never touches the other (L5).
 
-## Distribution
+## Distribution (T-16)
 
-The Go binary is **not embedded** with `include_bytes!`. `SidecarConfig::resolve`
-looks for it in this order:
+Release builds embed the Go binary in `app-ui` (`build.rs` runs `go build` and
+`src/lib.rs` uses `include_bytes!`). `SidecarConfig::resolve_embedded` extracts
+it to `data_local_dir()/ChatMux/bin` on first use. Before every spawn its sha256
+is checked against the embedded image; a missing or tampered file is rewritten
+with an atomic tmp+rename, so a tampered binary is never executed (law
+`sidecar_spawn_runs_only_matching`).
+
+Debug builds prefer a developer-built sidecar from `find_binary`:
 
 1. `CHATMUX_SIDECAR` environment variable.
 2. Next to the running `app-ui` executable (`wa-sidecar.exe` on Windows, `wa-sidecar` elsewhere).
 3. `sidecar-go/wa-sidecar(.exe)` in the working directory (development).
 4. `target/debug/wa-sidecar(.exe)`.
 
-Build it with Go 1.26+:
+`find_binary` is compiled only under `debug_assertions`; a release app has no
+filesystem override. Build the Go sidecar with Go 1.26+:
 
 ```
 cd sidecar-go && go build -o ../target/debug/wa-sidecar.exe .

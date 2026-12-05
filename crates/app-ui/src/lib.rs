@@ -47,6 +47,11 @@ const HISTORY_PAGE: u32 = 50;
 /// Backstop for a provider fetch that never reports done.
 const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
+/// one thing (T-16, BLUEPRINT 8C.4). `provider-sidecar` extracts and
+/// sha256-verifies it before every spawn.
+static SIDECAR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wa-sidecar-image"));
+
 /// Mock provider -> UI events, applied by `poll` on the UI thread.
 static WAKER: OnceLock<Waker> = OnceLock::new();
 
@@ -1936,7 +1941,7 @@ fn ensure_whatsapp(s: &mut Ui) {
         return;
     }
     s.whatsapp = None;
-    let config = match SidecarConfig::resolve() {
+    let config = match SidecarConfig::resolve_embedded(SIDECAR_IMAGE) {
         Ok(config) => config,
         Err(error) => {
             report_whatsapp_error(s, &format!("whatsapp sidecar: {error}"));
@@ -1968,7 +1973,7 @@ fn ensure_instagram(s: &mut Ui) {
         return;
     }
     s.instagram = None;
-    let config = match SidecarConfig::resolve() {
+    let config = match SidecarConfig::resolve_embedded(SIDECAR_IMAGE) {
         Ok(config) => config,
         Err(error) => {
             report_sidecar_error(
@@ -2009,7 +2014,7 @@ fn ensure_messenger(s: &mut Ui) {
         return;
     }
     s.messenger = None;
-    let config = match SidecarConfig::resolve() {
+    let config = match SidecarConfig::resolve_embedded(SIDECAR_IMAGE) {
         Ok(config) => config,
         Err(error) => {
             report_sidecar_error(

@@ -16,7 +16,38 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 | 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
 | 4 | Search, notifications, tray, Slack (one-click OAuth sign-in, T-17); Instagram + Messenger via the same Go sidecar (T-14, T-18) | done |
 
-## Requirements
+## Install
+
+Download the file for your OS from the
+[latest release](https://github.com/rafimusaddiq/chatz/releases/latest) and run
+it. You do not need Rust, Go, a separate sidecar, or any environment variables:
+the WhatsApp/Instagram sidecar is embedded in the app, and the developer's
+Telegram and Slack app keys are baked in at build time.
+
+- **Windows x64:** `ChatMux-<version>-x64.exe` (Inno Setup installer) or the
+  portable `chatz-windows-x64.exe`. The app, the embedded sidecar and the
+  installer are Authenticode-signed. With the
+  `WINDOWS_CERT_*` repository secrets the signature uses the official
+  code-signing certificate; without them each build is signed by a fresh
+  self-signed certificate, so SmartScreen shows *Unknown publisher* unless you
+  import `chatz-signing-public.cer` from the release. Never ignore a signature
+  warning.
+- **Linux x64:** `chatz-linux-x64.tar.gz`. Extract it and run `./chatz/chatz`;
+  `chatz.desktop` is included. The usual `wgpu` windowing libraries are needed.
+- **macOS:** `chatz-macos-arm64-<version>.dmg` or `chatz-macos-x64-<version>.dmg`.
+  Unsigned for now: right-click *ChatMux.app* -> *Open* the first time.
+
+Every release also ships `SHA256SUMS.txt`; verify a download with
+`sha256sum -c SHA256SUMS.txt` (Windows: compare `Get-FileHash -Algorithm SHA256`).
+The self-signed public certificate is `chatz-signing-public.cer` (present only
+when the build used the ephemeral certificate).
+
+Builds without the repository secrets ship unbaked and say so in the app; only
+official releases carry the keys.
+
+## Build from source
+
+### Requirements
 
 All platforms:
 - Rust 1.100.1 (pinned by `rust-toolchain.toml`; `rustup` installs it), Go 1.26+
@@ -29,13 +60,16 @@ Windows only:
 Linux/macOS:
 - No WSL or MSYS2; Bend and the build run natively. On Linux also install a C toolchain and the usual `wgpu` windowing libraries (X11/Wayland).
 
-## Run
+### Run
 
 ```powershell
 cargo run -p app-ui
 ```
 
-## Telegram credentials
+`app-ui/build.rs` runs `go build` and embeds the sidecar, so a missing Go
+toolchain fails the build with a clear message.
+
+### Telegram credentials
 
 End users only enter a phone number: release builds bake the developer's
 `api_id` / `api_hash` into the binary, so nothing is asked of them. The values
@@ -51,8 +85,26 @@ Resolution order is runtime env `TG_API_ID`/`TG_API_HASH`, then
 `%APPDATA%\ChatMux\telegram.json`, then the baked pair; the first two are
 developer overrides. A build without baked values still works for developers,
 and its Telegram panel says the build has no app credentials. See
-[provider-telegram](crates/provider-telegram/README.md). GitHub Actions secrets
-can set the same two variables later.
+[provider-telegram](crates/provider-telegram/README.md).
+
+### Release secrets
+
+`.github/workflows/release.yml` bakes these from GitHub Actions secrets (never
+echoed, never committed). A build with any of them missing still works and says
+so loudly in the log; only official releases carry all of them:
+
+| Secret | Purpose |
+|---|---|
+| `CHATZ_TG_API_ID` | Telegram app id (from https://my.telegram.org) |
+| `CHATZ_TG_API_HASH` | Telegram app hash |
+| `CHATZ_SLACK_CLIENT_ID` | Slack OAuth app client id (T-17) |
+| `CHATZ_SLACK_CLIENT_SECRET` | Slack OAuth app client secret (T-17) |
+| `CHATZ_SLACK_APP_TOKEN` | Slack Socket Mode app-level token (T-17) |
+| `WINDOWS_CERT_PFX_BASE64` | Base64 of the real Windows code-signing `.pfx` |
+| `WINDOWS_CERT_PASSWORD` | Password for that `.pfx` |
+
+Without the two `WINDOWS_CERT_*` secrets the Windows build is still signed, but
+with a per-release ephemeral self-signed certificate (public `.cer` attached).
 
 ## Slack sign-in
 
