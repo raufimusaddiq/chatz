@@ -12,13 +12,18 @@ creation by the user.
 
 1. The app opens `https://slack.com/oauth/v2/authorize` in the **system
    browser** (never a WebView) with the developer's baked client id, the bot
-   scopes, a random `state`, and a PKCE `code_challenge` (`plain`).
-2. Slack redirects to a one-shot loopback listener,
-   `http://127.0.0.1:<random port>/callback`.
-3. The listener accepts exactly one request (or times out after 120 s), checks
-   the `state`, closes, and the app exchanges the code for a bot token and, when
-   Slack returns one, the authed user token.
-4. The tokens are stored **encrypted at rest** by `crates/session-crypto` under
+   scopes, a random `state`, and a PKCE S256 `code_challenge`
+   (`base64url(sha256(verifier))`).
+2. Slack redirects to a one-shot loopback listener on the first free fixed
+   port, `http://127.0.0.1:53682..53686/callback`.
+3. Only a `GET /callback` carrying `code` or `error` counts. Favicons, probes
+   and silent connections get a 404 or a 5 s read timeout and the listener
+   keeps waiting until the 120 s deadline. The browser page is a neutral
+   "You can return to ChatMux", never reflected input.
+4. The listener checks the `state`, closes, and the app exchanges the code
+   (with the PKCE verifier) for a bot token and, when Slack returns one, the
+   authed user token.
+5. The tokens are stored **encrypted at rest** by `crates/session-crypto` under
    its own magic (`CHMXSLT1`) and keyring entry (`slack-tokens`): DPAPI on
    Windows, OS keychain + XChaCha20-Poly1305 on Linux/macOS. They are
    Debug-redacted and never logged.
@@ -36,10 +41,22 @@ mismatch/timeout errors, the one-shot listener, and the sign-out path.
 Do this once per Slack app; end users never see it.
 
 1. Create an app at <https://api.slack.com/apps>.
-2. **OAuth & Permissions**: add the loopback redirect
-   `http://127.0.0.1` (Slack allows local OAuth redirects; the app picks a
-   random port at sign-in, so there is no fixed port to register). Add the bot
-   scopes below.
+2. **OAuth & Permissions**: register **all five** loopback redirects. Slack
+   matches the redirect URI byte-for-byte, including the port:
+
+   ```
+   http://127.0.0.1:53682/callback
+   http://127.0.0.1:53683/callback
+   http://127.0.0.1:53684/callback
+   http://127.0.0.1:53685/callback
+   http://127.0.0.1:53686/callback
+   ```
+
+   The app tries them in order on `127.0.0.1` only and uses the first free
+   one. If all five are busy it shows an error; close the other app and retry.
+   Slack normally requires HTTPS redirects; `127.0.0.1` is the local OAuth
+   exception. If your workspace refuses plain-HTTP loopback redirects, Slack
+   OAuth cannot use this local flow. Add the bot scopes below.
 3. **Socket Mode**: turn it on and generate an app-level token with the
    `connections:write` scope (`xapp-...`).
 4. Bake the identity into release builds from the build environment (never
@@ -70,6 +87,12 @@ Do this once per Slack app; end users never see it.
    Resolution order is runtime env > `slack.json` > baked values. `slack.json`
    is gitignored. `CHATMUX_SLACK_TOKEN` / `SLACK_BOT_TOKEN` / `SLACK_USER_TOKEN`
    remain developer-only token overrides; end users should use sign-in.
+
+   **Known limit:** a `client_secret` baked into a distributed binary is
+   extractable by anyone who has the binary; treat it as public. PKCE S256
+   protects the code exchange but does not hide the secret. Rotate the secret
+   if it is abused, and use Slack's public-client/PKCE-only mode instead if a
+   future Slack app supports it.
 
 ## Socket errors: ignore unknown events, reconnect real failures
 

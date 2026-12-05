@@ -3,12 +3,13 @@
 //!
 //! The flow is a small state machine (laws `oauth_*` in `spec/LAWS.bend`):
 //! `Idle -> AwaitingBrowser -> Exchanging -> Connected | Error`. A one-shot
-//! loopback listener waits on `127.0.0.1:<random port>/callback`, the random
-//! `state` is compared before the code is touched, and the listener closes on
-//! the first request or the timeout. The code is exchanged with PKCE (S256 is
-//! unavailable without an extra dependency, so the spec's `plain` method is
-//! used; Slack also requires the client secret for confidential apps, so both
-//! are sent when configured).
+//! loopback listener waits on one of the developer-registered fixed ports,
+//! `127.0.0.1:<port>/callback`; the random `state` is compared before the code
+//! is touched, and only a valid GET callback counts as served (probes get a
+//! 404 and the listener keeps waiting until the timeout). The code is
+//! exchanged with PKCE S256 (`base64url(sha256(verifier))`, verifier sent at
+//! exchange). Slack also requires the client secret for confidential apps, so
+//! both are sent when configured.
 //!
 //! Tokens are stored with `session-crypto` under their own [`MAGIC`] and
 //! keyring entry, are Debug-redacted, and are never logged.
@@ -18,6 +19,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
 use slack_morphism::prelude::*;
 use url::Url;
 
@@ -32,6 +36,28 @@ const KEYRING_USER: &str = "slack-tokens";
 
 /// How long the loopback listener waits for the browser redirect.
 pub const CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Every accepted connection gets this read/write timeout, so a silent client
+/// cannot hold the listener past the deadline.
+pub const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A probe cannot make the listener buffer an unbounded request line.
+const MAX_REQUEST_BYTES: u64 = 8 * 1024;
+
+/// Fixed loopback ports. Slack matches the redirect URI byte-for-byte,
+/// including the port, so every one of these must be registered as
+/// `http://127.0.0.1:<port>/callback`. The first free one wins.
+pub const LOOPBACK_PORTS: &[u16] = &[53682, 53683, 53684, 53685, 53686];
+
+/// PKCE method. S256 is the only method used; `plain` would expose the
+/// verifier in the authorize URL.
+const PKCE_METHOD: &str = "S256";
+
+/// Neutral browser page. The same text is shown on success, denial and state
+/// mismatch; nothing from the request is reflected.
+const RETURN_PAGE: &str = "You can return to ChatMux.";
+/// Neutral page for probes (favicon, non-callback paths, malformed requests).
+const NOT_FOUND_PAGE: &str = "Nothing to do here. You can return to ChatMux.";
 
 /// Bot scopes the provider needs, matching `provider-slack/README.md`.
 /// Slack's OAuth v2 `scope` parameter is comma-separated.
@@ -108,13 +134,81 @@ pub fn oauth_advance(state: OAuthState, event: OAuthEvent) -> OAuthState {
     }
 }
 
-/// One-shot listener rule: close after one request or the timeout.
+/// One-shot listener rule: close after a valid callback or the timeout. Probes
+/// (favicon, wrong path, wrong method, no code/error) are not `served`.
 ///
 /// LAW: oauth_listener_stops_after_one
 /// LAW: oauth_listener_stops_on_timeout
 /// LAW: oauth_listener_waits
+/// LAW: oauth_listener_probe_waits
 pub fn listener_should_stop(served: bool, timed_out: bool) -> bool {
     served || timed_out
+}
+
+/// A request counts as the OAuth callback only when it is a GET to
+/// `/callback` carrying `code` or `error`. One-to-one Rust mirror of
+/// `callback_counts` in `spec/LAWS.bend`.
+///
+/// LAW: oauth_callback_counts_valid
+/// LAW: oauth_callback_counts_probe
+/// LAW: oauth_callback_counts_wrong_method
+/// LAW: oauth_callback_counts_wrong_path
+pub fn callback_counts(method_get: bool, path_callback: bool, has_code_or_error: bool) -> bool {
+    method_get && path_callback && has_code_or_error
+}
+
+/// PKCE method. Rust mirror of `pkce_method_choice` in `spec/LAWS.bend`.
+///
+/// LAW: pkce_uses_s256
+pub fn pkce_method() -> &'static str {
+    PKCE_METHOD
+}
+
+/// The verifier must be 43-128 characters (RFC 7636). Rust mirror of
+/// `pkce_len_ok` in `spec/LAWS.bend`.
+///
+/// LAW: pkce_len_accepts_min
+/// LAW: pkce_len_accepts_max
+/// LAW: pkce_len_rejects_short
+/// LAW: pkce_len_rejects_long
+pub fn pkce_verifier_len_ok(len: usize) -> bool {
+    (43..=128).contains(&len)
+}
+
+/// `base64url_nopad(sha256(verifier))`, the S256 PKCE challenge.
+pub fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// First free index in the fixed loopback list. Rust mirror of `pick_port` in
+/// `spec/LAWS.bend`; `None` means every port is busy, which the caller turns
+/// into a clear error.
+///
+/// LAW: oauth_port_first_when_free
+/// LAW: oauth_port_first_free
+/// LAW: oauth_port_none_errors
+pub fn pick_loopback_port(free: &[bool]) -> Option<usize> {
+    free.iter().position(|is_free| *is_free)
+}
+
+/// Bind the first free fixed loopback port, on `127.0.0.1` only. Every port is
+/// probed first so the choice is exactly `pick_loopback_port`; the unselected
+/// listeners are dropped.
+fn bind_loopback() -> Result<(TcpListener, u16), OAuthError> {
+    let mut listeners: Vec<Option<TcpListener>> = Vec::with_capacity(LOOPBACK_PORTS.len());
+    for port in LOOPBACK_PORTS {
+        listeners.push(TcpListener::bind(("127.0.0.1", *port)).ok());
+    }
+    let free: Vec<bool> = listeners.iter().map(Option::is_some).collect();
+    let Some(index) = pick_loopback_port(&free) else {
+        return Err(OAuthError::NoLoopbackPort);
+    };
+    let listener = listeners
+        .get_mut(index)
+        .and_then(Option::take)
+        .ok_or(OAuthError::NoLoopbackPort)?;
+    let port = LOOPBACK_PORTS.get(index).copied().ok_or(OAuthError::NoLoopbackPort)?;
+    Ok((listener, port))
 }
 
 /// One-to-one Rust mirror of `oauth_state_ok` in `spec/LAWS.bend`. The state
@@ -140,6 +234,8 @@ pub enum OAuthError {
     Denied,
     #[error("slack sign-in state did not match")]
     StateMismatch,
+    #[error("all Slack loopback callback ports 53682-53686 are busy; close the app using one and retry")]
+    NoLoopbackPort,
     #[error("slack token exchange failed: {0}")]
     Exchange(String),
     #[error("slack token file io: {0}")]
@@ -196,19 +292,19 @@ pub async fn run_flow(
     tokens_path: &Path,
     opener: &(dyn Fn(&str) -> Result<(), OAuthError> + Send + Sync),
 ) -> Result<StoredTokens, OAuthError> {
-    let listener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|error| OAuthError::Io(error.to_string()))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| OAuthError::Io(error.to_string()))?
-        .port();
+    let (listener, port) = bind_loopback()?;
+    // The same string goes to authorize and exchange, so Slack's byte-for-byte
+    // redirect match holds.
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let state = random_hex(16)?;
-    // PKCE `plain`: the verifier is the challenge. Slack's token endpoint only
-    // accepts the client secret today, so the verifier is sent too and ignored
-    // by servers that do not support it.
     let verifier = random_hex(32)?;
-    let authorize = authorize_url(app, &redirect_uri, &state, &verifier)?;
+    if !pkce_verifier_len_ok(verifier.len()) {
+        return Err(OAuthError::Config(String::from(
+            "pkce verifier length is outside 43..=128",
+        )));
+    }
+    let challenge = pkce_challenge(&verifier);
+    let authorize = authorize_url(app, &redirect_uri, &state, &challenge)?;
 
     let mut phase = oauth_advance(OAuthState::Idle, OAuthEvent::Begin);
     if phase != OAuthState::AwaitingBrowser {
@@ -391,7 +487,7 @@ fn authorize_url(
     app: &SlackAppConfig,
     redirect_uri: &str,
     state: &str,
-    verifier: &str,
+    challenge: &str,
 ) -> Result<String, OAuthError> {
     let base = Url::parse(&app.authorize_url)
         .map_err(|error| OAuthError::Config(format!("authorize url: {error}")))?;
@@ -402,8 +498,8 @@ fn authorize_url(
             ("redirect_uri", redirect_uri),
             ("scope", SCOPES),
             ("state", state),
-            ("code_challenge", verifier),
-            ("code_challenge_method", "plain"),
+            ("code_challenge", challenge),
+            ("code_challenge_method", pkce_method()),
         ],
     )
     .map_err(|error| OAuthError::Config(format!("authorize url: {error}")))?;
@@ -528,8 +624,11 @@ fn await_callback(listener: TcpListener, timeout: Duration) -> Result<CallbackPa
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let callback = serve_callback(&mut stream)?;
-                if listener_should_stop(true, false) {
+                // Probes (favicon, wrong path/method, silence) are answered and
+                // dropped; only a valid callback counts as served.
+                if let Some(callback) = handle_connection(&mut stream)
+                    && listener_should_stop(true, false)
+                {
                     return Ok(callback);
                 }
             }
@@ -544,33 +643,42 @@ fn await_callback(listener: TcpListener, timeout: Duration) -> Result<CallbackPa
     }
 }
 
-fn serve_callback(stream: &mut TcpStream) -> Result<CallbackParams, OAuthError> {
+fn handle_connection(stream: &mut TcpStream) -> Option<CallbackParams> {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(CALLBACK_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CALLBACK_READ_TIMEOUT));
     let mut request = String::new();
-    {
-        let mut reader = BufReader::new(&*stream);
-        let _ = reader.read_line(&mut request);
+    let read = {
+        let mut reader = BufReader::new(&*stream).take(MAX_REQUEST_BYTES);
+        reader.read_line(&mut request)
+    };
+    // A silent or broken client is a probe: give up on this connection, keep
+    // waiting for the real callback.
+    if read.is_err() {
+        return None;
     }
-    let response = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/html; charset=utf-8\r\n",
-        "Content-Length: 68\r\n",
-        "Connection: close\r\n\r\n",
-        "<html><body>ChatMux signed in. You can close this tab.</body></html>"
-    );
-    let _ = stream.write_all(response.as_bytes());
-    parse_callback(&request)
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next()?;
+    let path_callback = target
+        .split_once('?')
+        .map_or(target, |(path, _)| path)
+        == "/callback";
+    let params = callback_params(target);
+    let has_code_or_error = params
+        .as_ref()
+        .is_some_and(|params| params.code.is_some() || params.error.is_some());
+    if callback_counts(method == "GET", path_callback, has_code_or_error) {
+        respond(stream, "200 OK", RETURN_PAGE);
+        params
+    } else {
+        respond(stream, "404 Not Found", NOT_FOUND_PAGE);
+        None
+    }
 }
 
-fn parse_callback(request: &str) -> Result<CallbackParams, OAuthError> {
-    let target = request
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| OAuthError::Config(String::from("slack callback has no request target")))?;
-    let query = target
-        .split_once('?')
-        .map(|(_, query)| query)
-        .ok_or_else(|| OAuthError::Config(String::from("slack callback has no query")))?;
+fn callback_params(target: &str) -> Option<CallbackParams> {
+    let (_, query) = target.split_once('?')?;
     let mut params = CallbackParams {
         code: None,
         state: None,
@@ -588,7 +696,19 @@ fn parse_callback(request: &str) -> Result<CallbackParams, OAuthError> {
             _ => {}
         }
     }
-    Ok(params)
+    if params.code.is_none() && params.error.is_none() {
+        None
+    } else {
+        Some(params)
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
 }
 
 fn percent_decode(raw: &str) -> String {

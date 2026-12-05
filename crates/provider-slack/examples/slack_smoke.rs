@@ -22,10 +22,11 @@ use chat_core::{
     RoomId, UnifiedMessage,
 };
 use provider_slack::{
-    OAuthError, OAuthEvent, OAuthState, SlackAppConfig, SlackAuth, SlackBackoff, SlackCommand,
-    SlackConfig, SlackCredSource, SlackError, SlackErrorClass, SlackErrorKind, SlackMark,
-    SlackProvider, SlackSocketAction, SlackSocketError, SlackTransport, classify_socket_error,
-    listener_should_stop, load_tokens, oauth_advance, oauth_state_matches, resolve_token, run_flow,
+    LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, SlackAppConfig, SlackAuth, SlackBackoff,
+    SlackCommand, SlackConfig, SlackCredSource, SlackError, SlackErrorClass, SlackErrorKind,
+    SlackMark, SlackProvider, SlackSocketAction, SlackSocketError, SlackTransport, callback_counts,
+    classify_socket_error, listener_should_stop, load_tokens, oauth_advance, oauth_state_matches,
+    pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok, resolve_token, run_flow,
     run_with, slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_cred_source,
     slack_error_class, slack_history_limit, slack_initial_backoff, slack_retry_after,
     slack_should_retry, slack_socket_disconnect_state, slack_socket_error_class,
@@ -326,6 +327,36 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
     check(
         slack_cred_source(false, false, false) == SlackCredSource::Missing,
         "no credential source is reported",
+    )?;
+
+    check(pkce_method() == "S256", "PKCE uses S256")?;
+    check(
+        pkce_verifier_len_ok(43) && pkce_verifier_len_ok(128) && !pkce_verifier_len_ok(42)
+            && !pkce_verifier_len_ok(129),
+        "the PKCE verifier is 43..=128 characters",
+    )?;
+    // RFC 7636 appendix B test vector: proves base64url(sha256(verifier)).
+    check(
+        pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+            == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        "the PKCE challenge is S256",
+    )?;
+    check(
+        callback_counts(true, true, true)
+            && !callback_counts(true, true, false)
+            && !callback_counts(false, true, true)
+            && !callback_counts(true, false, true),
+        "only a GET /callback with code or error counts",
+    )?;
+    check(
+        !listener_should_stop(callback_counts(true, true, false), false),
+        "a probe does not close the loopback listener",
+    )?;
+    check(
+        pick_loopback_port(&[false, true, false]) == Some(1)
+            && pick_loopback_port(&[true, true]) == Some(0)
+            && pick_loopback_port(&[false, false]).is_none(),
+        "the first free loopback port wins; none free is None",
     )?;
     Ok(())
 }
@@ -709,16 +740,28 @@ const OAUTH_JSON: &str = concat!(
     r#""authed_user":{"id":"U1","access_token":"xoxp-fake-oauth","token_type":"user"}}"#
 );
 
-/// A loopback HTTP server for the OAuth token exchange. It answers any request
-/// with [`OAUTH_JSON`] and exits after a few requests or five seconds.
-fn fake_oauth_server() -> Result<u16, Box<dyn Error>> {
+/// The fake endpoint rejects a challenge that is not
+/// `base64url(sha256(code_verifier))`, so a `plain` flow cannot pass.
+const OAUTH_ERROR_JSON: &str = r#"{"ok":false,"error":"invalid_code_verifier"}"#;
+
+struct FakeOAuth {
+    port: u16,
+    expected: Arc<Mutex<Option<String>>>,
+}
+
+/// A loopback HTTP server for the OAuth token exchange. It checks the PKCE
+/// S256 challenge stored by the fake browser and answers [`OAUTH_JSON`] only
+/// when it matches. Exits after a few requests or 60 seconds.
+fn fake_oauth_server() -> Result<FakeOAuth, Box<dyn Error>> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
+    let expected = Arc::new(Mutex::new(None));
+    let expected_thread = expected.clone();
     std::thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut served = 0_usize;
-        while served < 4 && std::time::Instant::now() < deadline {
+        while served < 12 && std::time::Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     served = served.saturating_add(1);
@@ -728,10 +771,25 @@ fn fake_oauth_server() -> Result<u16, Box<dyn Error>> {
                         let mut reader = std::io::BufReader::new(&stream);
                         let _ = reader.read_line(&mut request);
                     }
+                    let target = request.split_whitespace().nth(1).unwrap_or_default();
+                    let verifier = query_param(target, "code_verifier");
+                    let want = expected_thread
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    let ok = match (verifier.as_deref(), want.as_deref()) {
+                        (Some(verifier), Some(want)) => pkce_challenge(verifier) == want,
+                        _ => false,
+                    };
+                    let (status, body) = if ok {
+                        ("200 OK", OAUTH_JSON)
+                    } else {
+                        ("400 Bad Request", OAUTH_ERROR_JSON)
+                    };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        OAUTH_JSON.len(),
-                        OAUTH_JSON
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
                     );
                     let _ = stream.write_all(response.as_bytes());
                 }
@@ -739,11 +797,33 @@ fn fake_oauth_server() -> Result<u16, Box<dyn Error>> {
             }
         }
     });
-    Ok(port)
+    Ok(FakeOAuth { port, expected })
+}
+
+fn query_param(target: &str, key: &str) -> Option<String> {
+    let url = url::Url::parse(&format!("http://localhost{target}")).ok()?;
+    url.query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn set_expected(
+    slot: &Arc<Mutex<Option<String>>>,
+    challenge: &str,
+) -> Result<(), OAuthError> {
+    let mut guard = slot
+        .lock()
+        .map_err(|_| OAuthError::Config(String::from("fake oauth state poisoned")))?;
+    *guard = Some(challenge.to_owned());
+    Ok(())
 }
 
 /// Minimal HTTP GET for loopback URLs (the fake browser and the token server).
 fn http_get(url: &str) -> Result<(), Box<dyn Error>> {
+    http_get_with_timeout(url, Duration::from_secs(5))
+}
+
+fn http_get_with_timeout(url: &str, timeout: Duration) -> Result<(), Box<dyn Error>> {
     let parsed = url::Url::parse(url)?;
     let host = parsed.host_str().ok_or("url has no host")?;
     let port = parsed.port_or_known_default().ok_or("url has no port")?;
@@ -752,7 +832,8 @@ fn http_get(url: &str) -> Result<(), Box<dyn Error>> {
         None => parsed.path().to_owned(),
     };
     let mut stream = std::net::TcpStream::connect((host, port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
         "GET {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
@@ -792,23 +873,44 @@ fn authorize_params(url: &str) -> Result<(String, String, String), Box<dyn Error
         "authorize carries the bot scopes",
     )?;
     check(
-        method.as_deref() == Some("plain"),
-        "authorize uses PKCE plain",
+        method.as_deref() == Some("S256"),
+        "authorize uses PKCE S256",
+    )?;
+    check(
+        pkce_verifier_len_ok(64),
+        "the generated verifier is in the RFC length range",
     )?;
     let redirect = redirect.ok_or("authorize has no redirect_uri")?;
     let state = state.ok_or("authorize has no state")?;
     let challenge = challenge.ok_or("authorize has no code_challenge")?;
     check(
-        challenge.len() >= 43,
-        "the PKCE verifier is long enough",
+        challenge.len() == 43,
+        "the S256 challenge is base64url(sha256(verifier))",
     )?;
     Ok((redirect, state, challenge))
 }
 
-/// Offline OAuth check: fake loopback server, real listener, real encryption
-/// and a real provider connect through the fake transport.
+fn redirect_host_port(redirect: &str) -> Result<(String, u16), OAuthError> {
+    let parsed = url::Url::parse(redirect)
+        .map_err(|error| OAuthError::Config(format!("redirect: {error}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| OAuthError::Config(String::from("redirect has no host")))?;
+    let port = parsed
+        .port()
+        .ok_or_else(|| OAuthError::Config(String::from("redirect has no port")))?;
+    Ok((host.to_owned(), port))
+}
+
+fn redirect_origin(redirect: &str) -> Result<String, OAuthError> {
+    let (host, port) = redirect_host_port(redirect)?;
+    Ok(format!("http://{host}:{port}"))
+}
+
+/// Offline OAuth check: fake loopback server, real fixed-port listener, real
+/// encryption and a real provider connect through the fake transport.
 async fn oauth_checks() -> Result<(), Box<dyn Error>> {
-    let port = fake_oauth_server()?;
+    let server = fake_oauth_server()?;
     let data_dir = std::env::temp_dir().join(format!("chatmux-slack-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&data_dir)?;
     let app = SlackAppConfig::new(
@@ -819,17 +921,54 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
     )
     .with_endpoints(
         "https://slack.com/oauth/v2/authorize",
-        format!("http://127.0.0.1:{port}/api"),
+        format!("http://127.0.0.1:{}/api", server.port),
     );
-    let tokens_path = app.tokens_path();
 
-    let good = |url: &str| -> Result<(), OAuthError> {
-        let (redirect, state, _) =
+    // (1) Port fallback: hold the first registered port (or note it is already
+    // busy) and prove the flow picks a different one.
+    let first_port = LOOPBACK_PORTS
+        .first()
+        .copied()
+        .ok_or("the loopback port list is empty")?;
+    let held = std::net::TcpListener::bind(("127.0.0.1", first_port)).ok();
+    let fallback_path = data_dir.join("fallback.tokens");
+    let expected = server.expected.clone();
+    let fallback = move |url: &str| -> Result<(), OAuthError> {
+        let (redirect, state, challenge) =
             authorize_params(url).map_err(|error| OAuthError::Config(error.to_string()))?;
+        set_expected(&expected, &challenge)?;
+        let parsed = url::Url::parse(&redirect)
+            .map_err(|error| OAuthError::Config(format!("redirect: {error}")))?;
+        if parsed.port() == Some(first_port) {
+            return Err(OAuthError::Config(String::from(
+                "the flow reused the busy first port",
+            )));
+        }
         http_get(&format!("{redirect}?code=fake-code&state={state}"))
             .map_err(|error| OAuthError::Browser(error.to_string()))
     };
-    let tokens = run_flow(&app, &tokens_path, &good).await?;
+    let fallback_tokens = run_flow(&app, &fallback_path, &fallback).await?;
+    check(
+        fallback_tokens.access_token == "xoxb-fake-oauth",
+        "the first free fixed port is used",
+    )?;
+    drop(held);
+
+    // (2) Favicon then the real callback: the probe gets a 404 and the listener
+    // keeps waiting.
+    let good_path = data_dir.join("good.tokens");
+    let expected = server.expected.clone();
+    let good = move |url: &str| -> Result<(), OAuthError> {
+        let (redirect, state, challenge) =
+            authorize_params(url).map_err(|error| OAuthError::Config(error.to_string()))?;
+        set_expected(&expected, &challenge)?;
+        let origin = redirect_origin(&redirect)?;
+        http_get(&format!("{origin}/favicon.ico"))
+            .map_err(|error| OAuthError::Browser(error.to_string()))?;
+        http_get(&format!("{redirect}?code=fake-code&state={state}"))
+            .map_err(|error| OAuthError::Browser(error.to_string()))
+    };
+    let tokens = run_flow(&app, &good_path, &good).await?;
     check(
         tokens.access_token == "xoxb-fake-oauth",
         "the exchange keeps the bot token",
@@ -838,9 +977,9 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
         tokens.user_token.as_deref() == Some("xoxp-fake-oauth"),
         "the exchange keeps the user token",
     )?;
-    let stored = load_tokens(&tokens_path)?.ok_or("tokens were not stored")?;
+    let stored = load_tokens(&good_path)?.ok_or("tokens were not stored")?;
     check(stored == tokens, "the stored tokens match the exchange")?;
-    let raw = std::fs::read(&tokens_path)?;
+    let raw = std::fs::read(&good_path)?;
     check(
         !String::from_utf8_lossy(&raw).contains("xoxb-fake-oauth"),
         "tokens are encrypted at rest",
@@ -878,11 +1017,39 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
     drive_result?;
     run_result?;
 
-    // A mismatched state errors and writes nothing.
-    let mismatch_path = data_dir.join("mismatch.tokens");
-    let bad = |url: &str| -> Result<(), OAuthError> {
-        let (redirect, _, _) =
+    // (3) A silent connection must not block the real callback. The listener's
+    // read timeout releases it, then the queued callback is served.
+    let silent_path = data_dir.join("silent.tokens");
+    let expected = server.expected.clone();
+    let silent = move |url: &str| -> Result<(), OAuthError> {
+        let (redirect, state, challenge) =
             authorize_params(url).map_err(|error| OAuthError::Config(error.to_string()))?;
+        set_expected(&expected, &challenge)?;
+        let (host, port) = redirect_host_port(&redirect)?;
+        let silent_stream = std::net::TcpStream::connect((host.as_str(), port))
+            .map_err(|error| OAuthError::Browser(error.to_string()))?;
+        http_get_with_timeout(
+            &format!("{redirect}?code=fake-code&state={state}"),
+            Duration::from_secs(10),
+        )
+        .map_err(|error| OAuthError::Browser(error.to_string()))?;
+        drop(silent_stream);
+        Ok(())
+    };
+    let silent_tokens = run_flow(&app, &silent_path, &silent).await?;
+    check(
+        silent_tokens.access_token == "xoxb-fake-oauth",
+        "a silent connection does not block the callback",
+    )?;
+
+    // (4) A mismatched state errors and writes nothing. The callback itself is
+    // valid, so the listener serves it and the flow rejects the state.
+    let mismatch_path = data_dir.join("mismatch.tokens");
+    let expected = server.expected.clone();
+    let bad = move |url: &str| -> Result<(), OAuthError> {
+        let (redirect, _, challenge) =
+            authorize_params(url).map_err(|error| OAuthError::Config(error.to_string()))?;
+        set_expected(&expected, &challenge)?;
         http_get(&format!("{redirect}?code=fake-code&state=not-the-state"))
             .map_err(|error| OAuthError::Browser(error.to_string()))
     };
@@ -893,7 +1060,9 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
         "a state mismatch stores nothing",
     )?;
 
-    let _ = std::fs::remove_file(&tokens_path);
+    for path in [&fallback_path, &good_path, &silent_path, &mismatch_path] {
+        let _ = std::fs::remove_file(path);
+    }
     let _ = std::fs::remove_dir_all(&data_dir);
     Ok(())
 }

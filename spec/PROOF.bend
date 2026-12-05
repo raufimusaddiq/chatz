@@ -867,3 +867,42 @@ def Laws.slack_cred_baked_last_resort():
 
 def Laws.slack_cred_none_missing():
   {==}
+
+def Laws.oauth_listener_probe_waits():
+  {==}
+
+def Laws.oauth_callback_counts_valid():
+  {==}
+
+def Laws.oauth_callback_counts_probe():
+  {==}
+
+def Laws.oauth_callback_counts_wrong_method():
+  {==}
+
+def Laws.oauth_callback_counts_wrong_path():
+  {==}
+
+def Laws.pkce_uses_s256():
+  {==}
+
+def Laws.pkce_len_accepts_min():
+  {==}
+
+def Laws.pkce_len_accepts_max():
+  {==}
+
+def Laws.pkce_len_rejects_short():
+  {==}
+
+def Laws.pkce_len_rejects_long():
+  {==}
+
+def Laws.oauth_port_first_when_free():
+  {==}
+
+def Laws.oauth_port_first_free():
+  {==}
+
+def Laws.oauth_port_none_errors():
+  {==}

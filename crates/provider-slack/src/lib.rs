@@ -21,8 +21,10 @@ mod oauth;
 pub use app::{SlackAppConfig, SlackAppError, SlackCredSource, slack_cred_source};
 pub use morphism::{MorphismTransport, classify_socket_error};
 pub use oauth::{
-    OAuthError, OAuthEvent, OAuthState, StoredTokens, delete_tokens, listener_should_stop,
-    load_tokens, oauth_advance, oauth_state_matches, open_in_browser, run_flow, save_tokens,
+    CALLBACK_READ_TIMEOUT, LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, StoredTokens,
+    callback_counts, delete_tokens, listener_should_stop, load_tokens, oauth_advance,
+    oauth_state_matches, open_in_browser, pick_loopback_port, pkce_challenge, pkce_method,
+    pkce_verifier_len_ok, run_flow, save_tokens,
 };
 
 use std::sync::Arc;

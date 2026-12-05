@@ -1845,6 +1845,38 @@ law oauth_listener_stops_on_timeout:
 law oauth_listener_waits:
   {listener_should_stop(False{}, False{}) == False{} : Bool}
 
+# A request is the callback only when it is a GET to /callback carrying code
+# or error. Favicons, probes, wrong methods and malformed requests are not
+# "served"; they get a 404 and the listener keeps waiting. Rust counterpart:
+# provider_slack::oauth::callback_counts, called from handle_connection.
+
+def callback_counts(method_get: Bool, path_callback: Bool, has_code: Bool) -> Bool:
+  match method_get:
+    case False{}:
+      False{}
+    case True{}:
+      match path_callback:
+        case False{}:
+          False{}
+        case True{}:
+          has_code
+
+law oauth_callback_counts_valid:
+  {callback_counts(True{}, True{}, True{}) == True{} : Bool}
+
+law oauth_callback_counts_probe:
+  {callback_counts(True{}, True{}, False{}) == False{} : Bool}
+
+law oauth_callback_counts_wrong_method:
+  {callback_counts(False{}, True{}, True{}) == False{} : Bool}
+
+law oauth_callback_counts_wrong_path:
+  {callback_counts(True{}, False{}, True{}) == False{} : Bool}
+
+# A probe does not close the one-shot listener; only a valid callback does.
+law oauth_listener_probe_waits:
+  {listener_should_stop(callback_counts(True{}, True{}, False{}), False{}) == False{} : Bool}
+
 # Only the random state that this attempt generated may be exchanged. Rust
 # counterpart: provider_slack::oauth::oauth_state_matches, called from run_flow.
 
@@ -1863,6 +1895,85 @@ law oauth_state_match_accepts:
 
 law oauth_state_mismatch_rejects:
   {oauth_state_ok(2n, 3n) == False{} : Bool}
+
+# PKCE is S256; `plain` would put the verifier in the authorize URL. The
+# verifier stays in the RFC 7636 43..=128 character range. Rust counterparts:
+# provider_slack::{pkce_method, pkce_verifier_len_ok}.
+
+type PkceMethod is Data:
+  PkceS256{}
+  PkcePlain{}
+
+def pkce_method_choice() -> PkceMethod:
+  PkceS256{}
+
+law pkce_uses_s256:
+  {pkce_method_choice() == PkceS256{} : PkceMethod}
+
+def pkce_len_low_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def pkce_len_low_ok(len: Nat) -> Bool:
+  pkce_len_low_cmp(Nat.cmp(len, 43n))
+
+def pkce_len_high_cmp(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      False{}
+    case _:
+      True{}
+
+def pkce_len_high_ok(len: Nat) -> Bool:
+  pkce_len_high_cmp(Nat.cmp(len, 128n))
+
+law pkce_len_accepts_min:
+  {pkce_len_low_ok(43n) == True{} : Bool}
+
+law pkce_len_accepts_max:
+  {pkce_len_high_ok(128n) == True{} : Bool}
+
+law pkce_len_rejects_short:
+  {pkce_len_low_ok(42n) == False{} : Bool}
+
+law pkce_len_rejects_long:
+  {pkce_len_high_ok(129n) == False{} : Bool}
+
+# Fixed loopback ports: the first free one wins; none free is an error. Rust
+# counterpart: provider_slack::oauth::pick_loopback_port, called from
+# bind_loopback.
+
+type PortChoice is Data:
+  PortAt{n: Nat}
+  PortNone{}
+
+def pick_port_rest(choice: PortChoice) -> PortChoice:
+  match choice:
+    case PortAt{n}:
+      PortAt{Succ{n}}
+    case PortNone{}:
+      PortNone{}
+
+def pick_port(+free: +List<Bool>) -> PortChoice:
+  match free:
+    case Nil{}:
+      PortNone{}
+    case Con{True{}, +t}:
+      PortAt{0n}
+    case Con{False{}, +t}:
+      pick_port_rest(pick_port(t))
+
+law oauth_port_first_when_free:
+  {pick_port(Con{True{}, Con{True{}, Nil{}}}) == PortAt{0n} : PortChoice}
+
+law oauth_port_first_free:
+  {pick_port(Con{False{}, Con{True{}, Con{True{}, Nil{}}}}) == PortAt{1n} : PortChoice}
+
+law oauth_port_none_errors:
+  {pick_port(Con{False{}, Con{False{}, Nil{}}}) == PortNone{} : PortChoice}
 
 # Developer Slack app identity: runtime env > slack.json > baked values, with
 # no source reported as missing. Rust counterpart:
