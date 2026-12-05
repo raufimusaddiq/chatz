@@ -34,7 +34,8 @@ Telegram and Slack app keys are baked in at build time.
   warning.
 - **Linux x64:** `chatz-linux-x64.tar.gz`. Extract it and run `./chatz/chatz`;
   `chatz.desktop` is included. The usual `wgpu` windowing libraries are needed.
-- **macOS:** `chatz-macos-arm64-<version>.dmg` or `chatz-macos-x64-<version>.dmg`.
+- **macOS:** `chatz-macos-universal-<version>.dmg` (one download; runs natively
+  on Apple Silicon and Intel).
   Unsigned for now: right-click *ChatMux.app* -> *Open* the first time.
 
 Every release also ships `SHA256SUMS.txt`; verify a download with
