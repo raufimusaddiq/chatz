@@ -21,6 +21,7 @@ use chat_core::{
     burst_individual, burst_summary, is_live_message, notify_decision, toast_preview,
 };
 use provider_sidecar::{SidecarConfig, WhatsAppMark, WhatsAppProvider};
+use provider_slack::{SlackCommand, SlackConfig, SlackMark, SlackProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
@@ -57,6 +58,7 @@ pub struct Ui {
     commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
     whatsapp: Option<WhatsAppProvider>,
+    slack: Option<SlackProvider>,
     /// Latest QR payload from the WhatsApp sidecar (AuthChanged detail).
     wa_qr: Option<String>,
     store: Option<Store>,
@@ -213,6 +215,7 @@ fn headless_init() -> Ui {
         commands,
         telegram: None,
         whatsapp: None,
+        slack: None,
         wa_qr: None,
         store: None,
         store_error: None,
@@ -411,6 +414,7 @@ fn init() -> Ui {
     let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
     spawn_mock(command_rx, event_tx.clone());
     let (telegram, auth_error) = spawn_telegram(event_tx.clone());
+    let slack = spawn_slack(event_tx.clone());
     let app = seed_state();
     let (store, store_error) = match open_store() {
         Ok(store) => (Some(store), None),
@@ -429,6 +433,7 @@ fn init() -> Ui {
         commands: command_tx,
         telegram,
         whatsapp: None,
+        slack,
         wa_qr: None,
         store,
         store_error,
@@ -519,6 +524,15 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
             let _ = telegram.mark_read(room_id.clone());
             let _ = telegram.fetch_history(room_id, None, 50);
         }
+        return;
+    }
+    if platform == Platform::Slack
+        && let Some(slack) = s.slack.as_ref()
+    {
+        // Same path as Telegram: history events flow back through poll and the
+        // store upsert, so Slack pages land in SQLite like every provider.
+        let _ = slack.mark_read(room_id.clone());
+        let _ = slack.fetch_history(room_id, None, 50);
         return;
     }
     // Best effort: a full channel only delays the provider's read receipt.
@@ -673,6 +687,57 @@ fn spawn_telegram(
         });
     });
     (Some(provider), None)
+}
+
+/// Starts the Slack worker when a token is present in the environment. Without
+/// one the seeded demo rooms stay; with one, real rooms and Socket Mode events
+/// replace them. Slack events are plain `MessageReceived`, so the existing
+/// `poll` notification gate and live watermark apply unchanged.
+fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
+    let config = SlackConfig::load().ok()?;
+    let (command_tx, command_rx) =
+        mpsc::channel::<SlackCommand>(provider_slack::CHANNEL_CAPACITY);
+    let provider = SlackProvider::new(command_tx);
+    let wake: provider_slack::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    let report_events = events.clone();
+    let report_wake = wake.clone();
+    let _handle = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let text = format!("slack runtime could not start: {error}");
+                let _ = report_events.try_send(ProviderEvent::AuthChanged {
+                    platform: Platform::Slack,
+                    state: AuthState::Error,
+                    detail: Some(text),
+                });
+                report_wake();
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            if let Err(error) = provider_slack::run(config, events, command_rx, wake).await {
+                eprintln!("chatmux: slack provider stopped: {error}");
+                let text = error.to_string();
+                let _ = report_events
+                    .send(ProviderEvent::AuthChanged {
+                        platform: Platform::Slack,
+                        state: AuthState::Error,
+                        detail: Some(text),
+                    })
+                    .await;
+                report_wake();
+            }
+        });
+    });
+    Some(provider)
 }
 
 /// Opens the SQLite store. No silent in-memory fallback: a failure is returned
@@ -1797,6 +1862,14 @@ fn send_from_composer(s: &mut Ui) {
             return;
         };
         whatsapp.send_text(&token, &room_id, &body).is_ok()
+    } else if platform == Platform::Slack
+        && let Some(slack) = s.slack.as_ref()
+    {
+        // L4: Slack sends through the same capability token.
+        let Some(token) = s.app.connected::<SlackMark>(Platform::Slack) else {
+            return;
+        };
+        slack.send_text(&token, &room_id, &body).is_ok()
     } else {
         let command = UiCommand::SendText {
             platform,

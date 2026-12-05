@@ -540,3 +540,50 @@ def Laws.ipc_line_under_limit_fits():
 
 def Laws.ipc_line_over_limit_dropped():
   {==}
+
+# T-6: Slack provider auth, reconnect backoff, rate limits, history bounds.
+def Laws.slack_token_connects():
+  {==}
+
+def Laws.slack_no_token_disconnects(transport_ok):
+  match transport_ok:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.slack_transport_failure_errors():
+  {==}
+
+def Laws.slack_backoff_starts_small():
+  {==}
+
+def Laws.slack_backoff_doubles():
+  {==}
+
+def Laws.slack_backoff_grows():
+  {==}
+
+def Laws.slack_backoff_capped():
+  {==}
+
+def Laws.slack_backoff_resets_on_connect():
+  {==}
+
+def Laws.slack_retry_floor_one():
+  {==}
+
+def Laws.slack_retry_honors_server():
+  {==}
+
+def Laws.slack_retry_capped():
+  {==}
+
+def Laws.slack_history_zero_is_one():
+  {==}
+
+def Laws.slack_history_keeps():
+  {==}
+
+def Laws.slack_history_caps():
+  {==}

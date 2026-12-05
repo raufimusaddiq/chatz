@@ -1081,3 +1081,154 @@ law tray_total_sums:
 
 law tray_total_zero_counts:
   {unread_total(Con{0n, Con{0n, Nil{}}}) == 0n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-6: Slack provider auth, reconnect backoff, rate limits, history bounds
+# ---------------------------------------------------------------------------
+# A Slack token from env/config decides auth: a token plus a reachable
+# transport is Connected, no token is Disconnected, and a transport failure is
+# Error. Rust counterpart: provider_slack::slack_auth_transition, called from
+# run_with before the event loop starts.
+
+type SlackAuth is Data:
+  SAConnected{}
+  SADisconnected{}
+  SAError{}
+
+def slack_auth_transition(has_token: Bool, transport_ok: Bool) -> SlackAuth:
+  match has_token:
+    case False{}:
+      SADisconnected{}
+    case True{}:
+      match transport_ok:
+        case True{}:
+          SAConnected{}
+        case False{}:
+          SAError{}
+
+law slack_token_connects:
+  {slack_auth_transition(True{}, True{}) == SAConnected{} : SlackAuth}
+
+law slack_no_token_disconnects:
+  for transport_ok: Bool
+  {slack_auth_transition(False{}, transport_ok) == SADisconnected{} : SlackAuth}
+
+law slack_transport_failure_errors:
+  {slack_auth_transition(True{}, False{}) == SAError{} : SlackAuth}
+
+# A dropped Socket Mode connection reconnects with a capped exponential
+# backoff (1 s doubling to 30 s), and a successful connect resets it to 1 s.
+# Rust counterparts: provider_slack::{slack_initial_backoff,
+# slack_bump_backoff, slack_backoff_after}, used by run_with's reconnect loop.
+
+type SlackBackoff is Data:
+  SB1{}
+  SB2{}
+  SB4{}
+  SB8{}
+  SB16{}
+  SB30{}
+
+def slack_initial_backoff() -> SlackBackoff:
+  SB1{}
+
+def slack_bump_backoff(b: SlackBackoff) -> SlackBackoff:
+  match b:
+    case SB1{}:
+      SB2{}
+    case SB2{}:
+      SB4{}
+    case SB4{}:
+      SB8{}
+    case SB8{}:
+      SB16{}
+    case SB16{}:
+      SB30{}
+    case SB30{}:
+      SB30{}
+
+def slack_backoff_after(connected: Bool, b: SlackBackoff) -> SlackBackoff:
+  match connected:
+    case True{}:
+      slack_initial_backoff()
+    case False{}:
+      b
+
+law slack_backoff_starts_small:
+  {slack_initial_backoff() == SB1{} : SlackBackoff}
+
+law slack_backoff_doubles:
+  {slack_bump_backoff(SB2{}) == SB4{} : SlackBackoff}
+
+law slack_backoff_grows:
+  {slack_bump_backoff(SB8{}) == SB16{} : SlackBackoff}
+
+law slack_backoff_capped:
+  {slack_bump_backoff(SB30{}) == SB30{} : SlackBackoff}
+
+law slack_backoff_resets_on_connect:
+  {slack_backoff_after(True{}, SB30{}) == SB1{} : SlackBackoff}
+
+# Slack's Retry-After is honored, floored at one second and capped at one
+# hour, so a malformed or hostile header cannot stall the worker forever.
+# Rust counterpart: provider_slack::slack_retry_after, used by run_with/retry.
+
+def slack_retry_high(r: Cmp, +server: Nat) -> Nat:
+  match r:
+    case GT{}:
+      3600n
+    case _:
+      server
+
+def slack_retry_low(r: Cmp, +server: Nat) -> Nat:
+  match r:
+    case LT{}:
+      1n
+    case EQ{}:
+      1n
+    case GT{}:
+      slack_retry_high(Nat.cmp(server, 3600n), server)
+
+def slack_retry_after(+server: Nat) -> Nat:
+  slack_retry_low(Nat.cmp(server, 1n), server)
+
+law slack_retry_floor_one:
+  {slack_retry_after(0n) == 1n : Nat}
+
+law slack_retry_honors_server:
+  {slack_retry_after(7n) == 7n : Nat}
+
+law slack_retry_capped:
+  {slack_retry_after(9000n) == 3600n : Nat}
+
+# conversations.history pages are clamped to 1..=100 messages, matching Slack's
+# limit. Rust counterpart: provider_slack::slack_history_limit, used by
+# fetch_history and MorphismTransport::history.
+
+def slack_history_high(r: Cmp, +requested: Nat) -> Nat:
+  match r:
+    case GT{}:
+      100n
+    case _:
+      requested
+
+def slack_history_low(r: Cmp, +requested: Nat) -> Nat:
+  match r:
+    case LT{}:
+      1n
+    case EQ{}:
+      1n
+    case GT{}:
+      slack_history_high(Nat.cmp(requested, 100n), requested)
+
+def slack_history_limit(+requested: Nat) -> Nat:
+  slack_history_low(Nat.cmp(requested, 1n), requested)
+
+law slack_history_zero_is_one:
+  {slack_history_limit(0n) == 1n : Nat}
+
+law slack_history_keeps:
+  {slack_history_limit(50n) == 50n : Nat}
+
+law slack_history_caps:
+  {slack_history_limit(500n) == 100n : Nat}
