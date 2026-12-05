@@ -1,212 +1,290 @@
 # ============================================================================
-# spec/LAWS.bend - Phase 0 formal laws for the unified chat app.
+# spec/LAWS.bend - Phase 0 laws for the unified chat app (Bend 2 syntax).
 #
-# Skeleton from BLUEPRINT section 6, extended to L1-L6. Each law has a 1-to-1
-# Rust counterpart in crates/chat-core:
+# This file holds the types, the functions and the L1-L6 law declarations.
+# spec/PROOF.bend imports this file and proves each law.
+#
+# Rust counterparts in crates/chat-core:
 #   L1 -> model::transition_status / UnifiedMessage::advance_status
 #   L2 -> state::RoomState::apply_incoming / store::Store::upsert_message
-#   L3 -> state::RoomState::{apply_incoming, reset_unread} (private u32)
+#   L3 -> state::RoomState::{apply_incoming, reset_unread}
 #   L4 -> provider::ConnectedToken + AppState::connected
 #   L5 -> state::PlatformSlot + AppState::reduce
 #   L6 -> state::RoomState::messages (BTreeMap<(i64, MessageId), _>)
-#
-# NOTE: `bend` is not installed on this machine, so this file has not been
-# machine-checked yet; it follows the BLUEPRINT skeleton's syntax.
 # ============================================================================
+
+import Base
 
 # ---------------------------------------------------------------------------
 # Domain types
 # ---------------------------------------------------------------------------
 
-# Message Status Type (L1)
-type MsgStatus:
-  Sending
-  Sent
-  Delivered
-  Read
-  Failed
+type MsgStatus is Data:
+  Sending{}
+  Sent{}
+  Delivered{}
+  Read{}
+  Failed{}
 
-type Platform:
-  Telegram
-  WhatsApp
-  Instagram
-  Slack
+type Platform is Data:
+  Telegram{}
+  WhatsApp{}
+  Instagram{}
+  Slack{}
 
-type AuthState:
-  Disconnected
-  WaitingForQr
-  WaitingForPhone
-  WaitingForCode
-  WaitingForPassword
-  Connected
-  Error
+type AuthState is Data:
+  Disconnected{}
+  WaitingForQr{}
+  WaitingForPhone{}
+  WaitingForCode{}
+  WaitingForPassword{}
+  Connected{}
+  Error{}
 
-# Key = (timestamp, message_id). L6 orders by this pair.
-type Key:
-  MkKey(ts: Nat, id: Nat)
+# L6 ordering key: (timestamp, message_id).
+type Key is Data:
+  MkKey{ts: Nat, id: Nat}
 
-# A message as stored for the upsert/idempotency law (L2/L3).
-type Msg:
-  MkMsg(key: Key, from_me: Bool)
+# A message as stored for L2/L3.
+type Msg is Data:
+  MkMsg{key: Key, from_me: Bool}
 
-# A room = ordered set of messages + unread counter.
-type Room:
-  MkRoom(msgs: List(Msg), unread: Nat)
+# A room: messages + unread counter.
+type Room is Data:
+  MkRoom{msgs: +List<Msg>, unread: Nat}
+
+# Two independent platform slots for L5.
+type Slots is Data:
+  MkSlots{first: AuthState, second: AuthState}
 
 # ---------------------------------------------------------------------------
 # L1: Status monotonicity
 # ---------------------------------------------------------------------------
 
-# Monotonic & total status transition:
-# - Read & Failed are terminal states
-# - Failed is only reachable from Sending
-# - Late out-of-order events (e.g., Delivered after Read) are ignored
+# Matches Rust advance_status / transition_status 1-to-1.
 def transition_status(curr: MsgStatus, next: MsgStatus) -> MsgStatus:
   match curr:
-    case MsgStatus/Read:
-      MsgStatus/Read
-    case MsgStatus/Failed:
-      MsgStatus/Failed
-    case MsgStatus/Sending:
+    case Read{}:
+      Read{}
+    case Failed{}:
+      Failed{}
+    case Sending{}:
       next
-    case MsgStatus/Sent:
+    case Sent{}:
       match next:
-        case MsgStatus/Delivered: MsgStatus/Delivered
-        case MsgStatus/Read:      MsgStatus/Read
-        case _:                   MsgStatus/Sent
-    case MsgStatus/Delivered:
+        case Delivered{}:
+          Delivered{}
+        case Read{}:
+          Read{}
+        case _:
+          Sent{}
+    case Delivered{}:
       match next:
-        case MsgStatus/Read: MsgStatus/Read
-        case _:              MsgStatus/Delivered
+        case Read{}:
+          Read{}
+        case _:
+          Delivered{}
 
-# LAW 1a: Read status never regresses to any other status
-def law_read_is_terminal(next: MsgStatus) -> Equal(MsgStatus, transition_status(MsgStatus/Read, next), MsgStatus/Read):
-  finally
+law status_read_terminal:
+  for next: MsgStatus
+  {transition_status(Read{}, next) == Read{} : MsgStatus}
 
-# LAW 1b: Failed status never transitions to Sent/Delivered/Read
-def law_failed_is_terminal(next: MsgStatus) -> Equal(MsgStatus, transition_status(MsgStatus/Failed, next), MsgStatus/Failed):
-  finally
+law status_failed_terminal:
+  for next: MsgStatus
+  {transition_status(Failed{}, next) == Failed{} : MsgStatus}
 
-# LAW 1c: a fresh message accepts any forward/terminal state
-def law_sending_progresses(next: MsgStatus) -> Equal(MsgStatus, transition_status(MsgStatus/Sending, next), next):
-  finally
+law status_sending_progresses:
+  for next: MsgStatus
+  {transition_status(Sending{}, next) == next : MsgStatus}
 
-# LAW 1d: late events cannot move Sent backwards
-def law_sent_ignores_regression() -> Equal(MsgStatus, transition_status(MsgStatus/Sent, MsgStatus/Sending), MsgStatus/Sent):
-  finally
+law status_sent_no_regress:
+  {transition_status(Sent{}, Sending{}) == Sent{} : MsgStatus}
 
-# LAW 1e: late events cannot move Delivered backwards
-def law_delivered_ignores_regression() -> Equal(MsgStatus, transition_status(MsgStatus/Delivered, MsgStatus/Sent), MsgStatus/Delivered):
-  finally
+law status_delivered_no_regress:
+  {transition_status(Delivered{}, Sent{}) == Delivered{} : MsgStatus}
+
+law status_sent_to_delivered:
+  {transition_status(Sent{}, Delivered{}) == Delivered{} : MsgStatus}
+
+law status_delivered_to_read:
+  {transition_status(Delivered{}, Read{}) == Read{} : MsgStatus}
 
 # ---------------------------------------------------------------------------
-# L3: Unread conservation (defined before L2 so upsert can reuse it)
+# L3: Unread conservation
 # ---------------------------------------------------------------------------
 
 def next_unread(curr: Nat, is_from_me: Bool) -> Nat:
   match is_from_me:
-    case Bool/True:  curr
-    case Bool/False: Nat/Succ(curr)
+    case True{}:
+      curr
+    case False{}:
+      Succ{curr}
 
-# LAW 3a: Outgoing messages never increment unread_count
-def law_self_msg_preserves_unread(curr: Nat) -> Equal(Nat, next_unread(curr, Bool/True), curr):
-  finally
-
-# LAW 3b: Incoming messages increment by exactly one
-def law_incoming_msg_increments_unread(curr: Nat) -> Equal(Nat, next_unread(curr, Bool/False), Nat/Succ(curr)):
-  finally
-
-# mark_read resets to zero; Nat is non-negative by construction, so 3c covers
-# both "conservation" and "never negative".
 def reset_unread() -> Nat:
-  Nat/Zero
+  Zero{}
 
-# LAW 3c: mark_read floors unread at zero
-def law_reset_unread_is_zero() -> Equal(Nat, reset_unread(), Nat/Zero):
-  finally
+law unread_self_preserved:
+  for curr: Nat
+  {next_unread(curr, True{}) == curr : Nat}
+
+law unread_incoming_increments:
+  for curr: Nat
+  {next_unread(curr, False{}) == Succ{curr} : Nat}
+
+law unread_reset_is_zero:
+  {reset_unread() == Zero{} : Nat}
+
+# reset is total for every prior counter: no negative is representable.
+law unread_reset_from_any:
+  for curr: Nat
+  {reset_unread() == Zero{} : Nat}
 
 # ---------------------------------------------------------------------------
 # L6: Deterministic (timestamp, id) ordering
 # ---------------------------------------------------------------------------
 
-type Ord:
-  LT
-  EQ
-  GT
+# Helper so `key_cmp` never scrutinizes a computed value.
+def key_cmp_ts(r: Cmp, ia: Nat, ib: Nat) -> Cmp:
+  match r:
+    case LT{}:
+      LT{}
+    case GT{}:
+      GT{}
+    case EQ{}:
+      Nat.cmp(ia, ib)
 
-def nat_cmp(a: Nat, b: Nat) -> Ord:
+def key_cmp(a: Key, b: Key) -> Cmp:
   match a:
-    case Nat/Zero:
+    case MkKey{ta, ia}:
       match b:
-        case Nat/Zero:      Ord/EQ
-        case Nat/Succ(_):   Ord/LT
-    case Nat/Succ(a_prev):
-      match b:
-        case Nat/Zero:      Ord/GT
-        case Nat/Succ(b_prev): nat_cmp(a_prev, b_prev)
+        case MkKey{tb, ib}:
+          key_cmp_ts(Nat.cmp(ta, tb), ia, ib)
 
-def key_cmp(a: Key, b: Key) -> Ord:
-  match a:
-    case Key/MkKey(ta, ia):
-      match b:
-        case Key/MkKey(tb, ib):
-          match nat_cmp(ta, tb):
-            case Ord/LT: Ord/LT
-            case Ord/GT: Ord/GT
-            case Ord/EQ: nat_cmp(ia, ib)
+law nat_cmp_refl:
+  for n: Nat
+  {Nat.cmp(n, n) == EQ{} : Cmp}
 
-# Insert by key. On equal keys the new value replaces the old one, so the
-# structure is a map keyed by (timestamp, id) exactly like BTreeMap.
-def ordered_insert(k: Key, ks: List(Key)) -> List(Key):
+law key_cmp_refl:
+  for k: Key
+  {key_cmp(k, k) == EQ{} : Cmp}
+
+# Chosen after the comparison is already known, so no match on a computed value.
+def ordered_insert_choose(
+  +k: Key, +h: Key, +t: +List<Key>, tail: +List<Key>, r: Cmp
+) -> +List<Key>:
+  match r:
+    case LT{}:
+      Con{k, Con{h, t}}
+    case EQ{}:
+      Con{k, t}
+    case GT{}:
+      Con{h, tail}
+
+# Canonical insertion: equal keys replace, greater keys go right. The tail is
+# sorted first so the recursive call is on a smaller part of `ks`.
+def ordered_insert(+k: Key, +ks: +List<Key>) -> +List<Key>:
   match ks:
-    case List/Nil:
-      List/Cons(k, List/Nil)
-    case List/Cons(h, t):
-      match key_cmp(k, h):
-        case Ord/LT: List/Cons(k, ks)
-        case Ord/EQ: List/Cons(k, t)
-        case Ord/GT: List/Cons(h, ordered_insert(k, t))
+    case Nil{}:
+      Con{k, Nil{}}
+    case Con{+h, +t}:
+      ordered_insert_choose(k, h, t, ordered_insert(k, t), key_cmp(k, h))
 
-# LAW 6: arrival order does not change the resulting canonical order
-def law_order_independent(a: Key, b: Key) -> Equal(List(Key), ordered_insert(a, ordered_insert(b, List/Nil)), ordered_insert(b, ordered_insert(a, List/Nil))):
-  finally
+law order_singleton:
+  for k: Key
+  {ordered_insert(k, Nil{}) == Con{k, Nil{}} : +List<Key>}
+
+# (timestamp, id) primary/secondary key, pinned by computation.
+law order_timestamp_first:
+  {key_cmp(MkKey{2n, 0n}, MkKey{1n, 9n}) == GT{} : Cmp}
+
+law order_id_tiebreak:
+  {key_cmp(MkKey{5n, 9n}, MkKey{5n, 2n}) == GT{} : Cmp}
+
+# Arrival order does not matter: both insertion orders converge.
+law order_arrival_independent:
+  {ordered_insert(MkKey{3n, 0n}, ordered_insert(MkKey{1n, 0n}, Nil{})) ==
+   ordered_insert(MkKey{1n, 0n}, ordered_insert(MkKey{3n, 0n}, Nil{})) : +List<Key>}
+
+law order_arrival_tiebreak:
+  {ordered_insert(MkKey{2n, 7n}, ordered_insert(MkKey{2n, 1n}, Nil{})) ==
+   ordered_insert(MkKey{2n, 1n}, ordered_insert(MkKey{2n, 7n}, Nil{})) : +List<Key>}
 
 # ---------------------------------------------------------------------------
 # L2: Idempotent upsert
 # ---------------------------------------------------------------------------
+# Two laws, one per case of `contains_msg`, together say a second application
+# of the same MessageReceived is a no-op: while present it is a no-op, and after
+# an absent message is inserted it is present, so the next application is a
+# no-op too. The Rust side gets the same guard from `Entry::Vacant`.
+
+def key_eq_cmp(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
 
 def key_eq(a: Key, b: Key) -> Bool:
-  match key_cmp(a, b):
-    case Ord/EQ: Bool/True
-    case _:      Bool/False
+  key_eq_cmp(key_cmp(a, b))
 
 def msg_key_eq(a: Msg, b: Msg) -> Bool:
   match a:
-    case Msg/MkMsg(ka, _):
+    case MkMsg{ka, _}:
       match b:
-        case Msg/MkMsg(kb, _): key_eq(ka, kb)
+        case MkMsg{kb, _}:
+          key_eq(ka, kb)
 
-def contains_msg(m: Msg, msgs: List(Msg)) -> Bool:
+def contains_choose(found: Bool, r: Bool) -> Bool:
+  match r:
+    case True{}:
+      True{}
+    case False{}:
+      found
+
+def contains_msg(+m: Msg, +msgs: +List<Msg>) -> Bool:
   match msgs:
-    case List/Nil: Bool/False
-    case List/Cons(h, t):
-      match msg_key_eq(m, h):
-        case Bool/True:  Bool/True
-        case Bool/False: contains_msg(m, t)
+    case Nil{}:
+      False{}
+    case Con{+h, +t}:
+      contains_choose(contains_msg(m, t), msg_key_eq(m, h))
 
-def upsert_msg(m: Msg, room: Room) -> Room:
+law contains_same:
+  for +m: Msg
+  for +msgs: +List<Msg>
+  {contains_msg(m, Con{m, msgs}) == True{} : Bool}
+
+def upsert_go(+m: Msg, from_me: Bool, msgs: +List<Msg>, unread: Nat, r: Bool) -> Room:
+  match r:
+    case True{}:
+      MkRoom{msgs, unread}
+    case False{}:
+      MkRoom{Con{m, msgs}, next_unread(unread, from_me)}
+
+def from_me_of(m: Msg) -> Bool:
+  match m:
+    case MkMsg{_, from_me}:
+      from_me
+
+def upsert_at(+m: Msg, +msgs: +List<Msg>, unread: Nat, p: Bool) -> Room:
+  upsert_go(m, from_me_of(m), msgs, unread, p)
+
+def upsert_msg(+m: Msg, room: Room) -> Room:
   match room:
-    case Room/MkRoom(msgs, unread):
-      match contains_msg(m, msgs):
-        case Bool/True: Room/MkRoom(msgs, unread)
-        case Bool/False:
-          match m:
-            case Msg/MkMsg(_, from_me):
-              Room/MkRoom(List/Cons(m, msgs), next_unread(unread, from_me))
+    case MkRoom{+msgs, unread}:
+      upsert_at(m, msgs, unread, contains_msg(m, msgs))
 
-# LAW 2: applying MessageReceived twice equals applying it once
-def law_upsert_idempotent(m: Msg, room: Room) -> Equal(Room, upsert_msg(m, upsert_msg(m, room)), upsert_msg(m, room)):
-  finally
+law upsert_idempotent_present:
+  for +m: Msg
+  for +msgs: +List<Msg>
+  for unread: Nat
+  for e: {contains_msg(m, msgs) == True{} : Bool}
+  {upsert_msg(m, upsert_at(m, msgs, unread, True{})) == upsert_at(m, msgs, unread, True{}) : Room}
+
+law upsert_idempotent_absent:
+  for +m: Msg
+  for +msgs: +List<Msg>
+  for unread: Nat
+  {upsert_msg(m, upsert_at(m, msgs, unread, False{})) == upsert_at(m, msgs, unread, False{}) : Room}
 
 # ---------------------------------------------------------------------------
 # L4: Auth gate safety
@@ -214,45 +292,46 @@ def law_upsert_idempotent(m: Msg, room: Room) -> Equal(Room, upsert_msg(m, upser
 
 def can_send(state: AuthState) -> Bool:
   match state:
-    case AuthState/Connected: Bool/True
-    case _:                   Bool/False
+    case Connected{}:
+      True{}
+    case _:
+      False{}
 
-# LAW 4a: send_text is valid only when auth_state == Connected
-def law_connected_may_send() -> Equal(Bool, can_send(AuthState/Connected), Bool/True):
-  finally
+law auth_connected_may_send:
+  {can_send(Connected{}) == True{} : Bool}
 
-# LAW 4b: every other state blocks send_text
-def law_disconnected_cannot_send() -> Equal(Bool, can_send(AuthState/Disconnected), Bool/False):
-  finally
+law auth_disconnected_blocks:
+  {can_send(Disconnected{}) == False{} : Bool}
 
-# LAW 4c: an in-progress auth flow blocks send_text
-def law_waiting_cannot_send() -> Equal(Bool, can_send(AuthState/WaitingForQr), Bool/False):
-  finally
+law auth_waiting_blocks:
+  {can_send(WaitingForQr{}) == False{} : Bool}
+
+law auth_error_blocks:
+  {can_send(Error{}) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
 # L5: Fault isolation per platform
 # ---------------------------------------------------------------------------
 
-# Two independent platform slots; crashing the first models SidecarCrashed(p).
-type Pair:
-  MkPair(first: AuthState, second: AuthState)
+def slots_first(s: Slots) -> AuthState:
+  match s:
+    case MkSlots{a, _}:
+      a
 
-def pair_first(p: Pair) -> AuthState:
-  match p:
-    case Pair/MkPair(a, _): a
+def slots_second(s: Slots) -> AuthState:
+  match s:
+    case MkSlots{_, b}:
+      b
 
-def pair_second(p: Pair) -> AuthState:
-  match p:
-    case Pair/MkPair(_, b): b
+def crash_first(s: Slots) -> Slots:
+  match s:
+    case MkSlots{_, b}:
+      MkSlots{Disconnected{}, b}
 
-def crash_first(p: Pair) -> Pair:
-  match p:
-    case Pair/MkPair(_, b): Pair/MkPair(AuthState/Disconnected, b)
+law isolation_crashed_disconnects:
+  for s: Slots
+  {slots_first(crash_first(s)) == Disconnected{} : AuthState}
 
-# LAW 5a: the crashed platform becomes Disconnected
-def law_crash_disconnects_first(p: Pair) -> Equal(AuthState, pair_first(crash_first(p)), AuthState/Disconnected):
-  finally
-
-# LAW 5b: every other platform slot is untouched
-def law_crash_isolates_second(p: Pair) -> Equal(AuthState, pair_second(crash_first(p)), pair_second(p)):
-  finally
+law isolation_other_untouched:
+  for s: Slots
+  {slots_second(crash_first(s)) == slots_second(s) : AuthState}

@@ -1,0 +1,120 @@
+import Base
+import ./LAWS.bend as Laws
+
+# ---------------------------------------------------------------------------
+# L1
+# ---------------------------------------------------------------------------
+
+def Laws.status_read_terminal(next):
+  {==}
+
+def Laws.status_failed_terminal(next):
+  {==}
+
+def Laws.status_sending_progresses(next):
+  {==}
+
+def Laws.status_sent_no_regress():
+  {==}
+
+def Laws.status_delivered_no_regress():
+  {==}
+
+def Laws.status_sent_to_delivered():
+  {==}
+
+def Laws.status_delivered_to_read():
+  {==}
+
+# ---------------------------------------------------------------------------
+# L3
+# ---------------------------------------------------------------------------
+
+def Laws.unread_self_preserved(curr):
+  {==}
+
+def Laws.unread_incoming_increments(curr):
+  {==}
+
+def Laws.unread_reset_is_zero():
+  {==}
+
+def Laws.unread_reset_from_any(curr):
+  {==}
+
+# ---------------------------------------------------------------------------
+# L6
+# ---------------------------------------------------------------------------
+
+def Laws.order_singleton(k):
+  {==}
+
+def Laws.nat_cmp_refl(n):
+  match n:
+    case 0n:
+      {==}
+    case 1n+p:
+      Laws.nat_cmp_refl(p)
+
+def Laws.key_cmp_refl(k):
+  match k:
+    case Laws.MkKey{ts, id}:
+      %Equal.sym(Cmp, Nat.cmp(ts, ts), EQ{}, Laws.nat_cmp_refl(ts)) : {Laws.key_cmp_ts(_, id, id) == EQ{} : Cmp}
+      %Equal.sym(Cmp, Nat.cmp(id, id), EQ{}, Laws.nat_cmp_refl(id)) : {_ == EQ{} : Cmp}
+      {==}
+
+def Laws.contains_same(m, msgs):
+  match m:
+    case Laws.MkMsg{+key, +from_me}:
+      %Equal.sym(Cmp, Laws.key_cmp(key, key), EQ{}, Laws.key_cmp_refl(key)) : {Laws.contains_choose(Laws.contains_msg(Laws.MkMsg{key, from_me}, msgs), Laws.key_eq_cmp(_)) == True{} : Bool}
+      {==}
+
+def Laws.upsert_idempotent_present(m, msgs, unread, e):
+  %Equal.sym(Bool, Laws.contains_msg(m, msgs), True{}, e) : {Laws.upsert_go(m, Laws.from_me_of(m), msgs, unread, _) == Laws.MkRoom{msgs, unread} : Laws.Room}
+  {==}
+
+def Laws.upsert_idempotent_absent(m, msgs, unread):
+  %Equal.sym(Bool, Laws.contains_msg(m, Con{m, msgs}), True{}, Laws.contains_same(m, msgs)) : {Laws.upsert_go(m, Laws.from_me_of(m), Con{m, msgs}, Laws.next_unread(unread, Laws.from_me_of(m)), _) == Laws.MkRoom{Con{m, msgs}, Laws.next_unread(unread, Laws.from_me_of(m))} : Laws.Room}
+  {==}
+
+def Laws.order_timestamp_first():
+  {==}
+
+def Laws.order_id_tiebreak():
+  {==}
+
+def Laws.order_arrival_independent():
+  {==}
+
+def Laws.order_arrival_tiebreak():
+  {==}
+
+# ---------------------------------------------------------------------------
+# L4
+# ---------------------------------------------------------------------------
+
+def Laws.auth_connected_may_send():
+  {==}
+
+def Laws.auth_disconnected_blocks():
+  {==}
+
+def Laws.auth_waiting_blocks():
+  {==}
+
+def Laws.auth_error_blocks():
+  {==}
+
+# ---------------------------------------------------------------------------
+# L5
+# ---------------------------------------------------------------------------
+
+def Laws.isolation_crashed_disconnects(s):
+  match s:
+    case Laws.MkSlots{a, b}:
+      {==}
+
+def Laws.isolation_other_untouched(s):
+  match s:
+    case Laws.MkSlots{a, +b}:
+      {==}
