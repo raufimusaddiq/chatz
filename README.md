@@ -27,7 +27,7 @@ Telegram and Slack app keys are baked in at build time.
 - **Windows x64:** `ChatMux-<version>-x64.exe` (Inno Setup installer) or the
   portable `chatz-windows-x64.exe`. The app, the embedded sidecar and the
   installer are Authenticode-signed. With the
-  `WINDOWS_CERT_*` repository secrets the signature uses the official
+  `WINDOWS_CERT_*` release-environment secrets the signature uses the official
   code-signing certificate; without them each build is signed by a fresh
   self-signed certificate, so SmartScreen shows *Unknown publisher* unless you
   import `chatz-signing-public.cer` from the release. Never ignore a signature
@@ -42,7 +42,7 @@ Every release also ships `SHA256SUMS.txt`; verify a download with
 The self-signed public certificate is `chatz-signing-public.cer` (present only
 when the build used the ephemeral certificate).
 
-Builds without the repository secrets ship unbaked and say so in the app; only
+Builds without the release secrets ship unbaked and say so in the app; only
 official releases carry the keys.
 
 ## Build from source
@@ -89,9 +89,13 @@ and its Telegram panel says the build has no app credentials. See
 
 ### Release secrets
 
-`.github/workflows/release.yml` bakes these from GitHub Actions secrets (never
-echoed, never committed). A build with any of them missing still works and says
-so loudly in the log; only official releases carry all of them:
+`.github/workflows/release.yml` bakes these from GitHub Actions **environment**
+secrets of the `release` environment (never echoed, never committed). The
+environment allows deployments only from tags matching `v*`, and it requires
+the repo owner's approval, so a release waits for that approval before the
+secrets are exposed. Branches, forks and PRs never receive them: their builds
+are unbaked and say so loudly in the log. Only official releases carry all of
+them:
 
 | Secret | Purpose |
 |---|---|
@@ -102,6 +106,20 @@ so loudly in the log; only official releases carry all of them:
 | `CHATZ_SLACK_APP_TOKEN` | Slack Socket Mode app-level token (T-17) |
 | `WINDOWS_CERT_PFX_BASE64` | Base64 of the real Windows code-signing `.pfx` |
 | `WINDOWS_CERT_PASSWORD` | Password for that `.pfx` |
+
+Set them as environment secrets, not repository secrets:
+
+```bash
+gh secret set CHATZ_TG_API_ID --env release
+```
+
+(the rest likewise). Two rules keep this safe:
+
+- Never add a repository-level copy. Only the tag-only `release-build` job may
+  name a secret, and it runs with `environment: release`.
+- Releases are cut only by pushing a `v*` tag. `workflow_dispatch` and PR runs
+  are unbaked dry runs: they produce no Release, and baked binaries are never
+  uploaded as workflow artifacts.
 
 Without the two `WINDOWS_CERT_*` secrets the Windows build is still signed, but
 with a per-release ephemeral self-signed certificate (public `.cer` attached).

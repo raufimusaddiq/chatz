@@ -4,13 +4,16 @@ name: release
 # builds one self-contained app per OS (the Go sidecar is embedded), packages a
 # native installer, and attaches it to the GitHub Release.
 #
-# Dry run: Actions -> Run workflow with publish=false. It builds and packages
-# everything and uploads workflow artifacts, but creates no Release. On a fork
-# the secrets are absent, so it builds unbaked and warns.
+# The release secrets live in the `release` environment, whose deployment
+# policy allows v* tags only and requires the repo owner's approval. Only the
+# tag-only `release-build` job below uses that environment and reads them; no
+# other job names a secret, so branches, forks and PRs never receive them.
 #
-# pull_request is a packaging dry run before a release change reaches main: it
-# builds and packages on every OS with NO secrets (unbaked on purpose), uploads
-# the artifacts, and never publishes.
+# PR dry run: builds and packages on every OS with NO secrets (unbaked on
+# purpose), uploads the artifacts with 7-day retention, and never publishes.
+#
+# workflow_dispatch: same unbaked dry run as a PR. It cannot publish; releases
+# only come from tags through the approved environment.
 on:
   push:
     tags: ["v*"]
@@ -21,13 +24,8 @@ on:
       - "crates/app-ui/build.rs"
       - "crates/provider-sidecar/src/binary.rs"
   workflow_dispatch:
-    inputs:
-      publish:
-        description: "Create a GitHub Release (false = dry run)"
-        type: boolean
-        default: false
 
-# Minimal by default; only the release job below gets contents: write.
+# Minimal by default; only the release jobs below get contents: write.
 permissions:
   contents: read
 
@@ -41,7 +39,10 @@ jobs:
     # ships without this passing (same workflow as every PR).
     uses: ./.github/workflows/check.yml
 
+  # PR and manual dry runs. No environment, no secrets, no release: unbaked on
+  # purpose, uploaded as workflow artifacts only.
   build:
+    if: github.event_name != 'push'
     needs: gate
     name: build-${{ matrix.artifact }}
     strategy:
@@ -59,18 +60,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    # PR runs are a packaging dry run: never read secrets there. On tag and
-    # workflow_dispatch runs the release secrets are baked at compile time.
-    env:
-      CHATZ_TG_API_ID: ${{ github.event_name != 'pull_request' && secrets.CHATZ_TG_API_ID || '' }}
-      CHATZ_TG_API_HASH: ${{ github.event_name != 'pull_request' && secrets.CHATZ_TG_API_HASH || '' }}
-      CHATZ_SLACK_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_CLIENT_ID || '' }}
-      CHATZ_SLACK_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_CLIENT_SECRET || '' }}
-      CHATZ_SLACK_APP_TOKEN: ${{ github.event_name != 'pull_request' && secrets.CHATZ_SLACK_APP_TOKEN || '' }}
-      # Empty on PRs by design, so a dry run always exercises the ephemeral
-      # self-signed path instead of a real certificate.
-      WINDOWS_CERT_PFX_BASE64: ${{ github.event_name != 'pull_request' && secrets.WINDOWS_CERT_PFX_BASE64 || '' }}
-      WINDOWS_CERT_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.WINDOWS_CERT_PASSWORD || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,19 +128,311 @@ jobs:
             echo "CHATZ_VERSION=0.0.0-dry.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           fi
 
+      # No secrets are available in this job, so every dry run is unbaked and
+      # says so loudly. That is the point: it exercises the no-credentials path.
+      - name: Warn when credentials are missing
+        shell: bash
+        run: |
+          echo "::warning::${{ github.event_name }} dry run: building unbaked on purpose (no release secrets)"
+          echo "::warning::this build has NO baked Telegram or Slack credentials"
+
+      - name: Build (release, embedded sidecar, unbaked)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo build --release -p app-ui
+
+      # Windows signs in a fixed order: the sidecar BEFORE embedding, then
+      # app-ui.exe, then the Inno installer. Dry runs always use the ephemeral
+      # self-signed certificate (no WINDOWS_CERT_* here).
+      - name: Build, sign and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw 'signtool.exe was not found in Windows Kits 10 bin directory'
+          }
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $pfxPath = Join-Path $env:RUNNER_TEMP ('codesign-' + [guid]::NewGuid().ToString('N') + '.pfx')
+          $ephemeralThumb = $null
+          $passPlain = $null
+
+          function Sign-And-Verify([string]$file, [string]$label) {
+            & $signtool sign /f $pfxPath /p $passPlain /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d 'ChatMux' $file
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool failed for $label (exit $LASTEXITCODE)"
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $file
+            if (-not $sig.SignerCertificate -or $sig.Status -eq 'HashMismatch') {
+              throw "Signature verification failed for $label (Status=$($sig.Status))"
+            }
+            Write-Host "$label signature: Subject=$($sig.SignerCertificate.Subject) Thumbprint=$($sig.SignerCertificate.Thumbprint) Status=$($sig.Status)"
+          }
+
+          try {
+            # Ephemeral self-signed code-signing cert; only the public .cer is
+            # exported, the private key is shredded in finally.
+            $rnd = New-Object byte[] 32
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rnd)
+            $passPlain = [Convert]::ToBase64String($rnd)
+            Write-Output "::add-mask::$passPlain"
+            $cert = New-SelfSignedCertificate `
+              -Type Custom `
+              -Subject 'CN=ChatMux' `
+              -KeyUsage DigitalSignature `
+              -FriendlyName 'ChatMux' `
+              -CertStoreLocation 'Cert:\CurrentUser\My' `
+              -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+            $ephemeralThumb = $cert.Thumbprint
+            $secure = ConvertTo-SecureString -String $passPlain -Force -AsPlainText
+            $null = Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$ephemeralThumb" -FilePath $pfxPath -Password $secure
+            $null = Export-Certificate -Cert "Cert:\CurrentUser\My\$ephemeralThumb" -FilePath 'dist\chatz-signing-public.cer'
+            Write-Host "Signing with an ephemeral self-signed certificate (public .cer exported)."
+
+            # (a) Build and sign the sidecar BEFORE it is embedded.
+            $sidecarDir = Join-Path $env:RUNNER_TEMP 'chatz-sidecar'
+            New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+            $sidecar = Join-Path $sidecarDir 'wa-sidecar.exe'
+            Push-Location 'sidecar-go'
+            try {
+              & go build -trimpath -o $sidecar .
+              if ($LASTEXITCODE -ne 0) { throw "go build failed with $LASTEXITCODE" }
+            } finally {
+              Pop-Location
+            }
+            Sign-And-Verify $sidecar 'embedded sidecar'
+
+            # (b) app-ui embeds the signed bytes, then the exe is signed.
+            $env:CHATZ_SIDECAR_IMAGE = $sidecar
+            & cargo build --release -p app-ui
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $LASTEXITCODE" }
+            $exe = (Resolve-Path 'target\release\app-ui.exe').Path
+            Sign-And-Verify $exe 'app-ui.exe'
+            Copy-Item $exe 'dist\chatz-windows-x64.exe'
+
+            # (c) Build the installer, then sign it.
+            $iscc = @(
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) not found on the runner' }
+            & $iscc "/DMyAppVersion=$env:CHATZ_VERSION" "/DSourceExe=$exe" "/DOutputDir=$PWD\dist" '.github/installer/chatz.iss'
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+            $installer = Join-Path 'dist' "ChatMux-$env:CHATZ_VERSION-x64.exe"
+            if (-not (Test-Path $installer)) { throw "installer not found at $installer" }
+            Sign-And-Verify ((Resolve-Path $installer).Path) 'installer'
+
+            Get-ChildItem dist | ForEach-Object { "{0} ({1:N0} bytes)" -f $_.Name, $_.Length }
+          } finally {
+            $passPlain = $null
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+            if ($ephemeralThumb) {
+              Remove-Item -Force -ErrorAction SilentlyContinue "Cert:\CurrentUser\My\$ephemeralThumb"
+            }
+          }
+
+      - name: Scrub any lingering temporary signing material
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP '*.pfx')
+          Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP '*.p12')
+
+      - name: Package (Linux tar.gz + .desktop)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/chatz
+          install -Dm755 target/release/app-ui dist/chatz/chatz
+          cat > dist/chatz/chatz.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=ChatMux
+          Comment=Telegram, WhatsApp, Slack and Instagram in one window
+          Exec=chatz
+          Terminal=false
+          Categories=Network;InstantMessaging;
+          EOF
+          tar -C dist -czf dist/chatz-linux-x64.tar.gz chatz
+          rm -rf dist/chatz
+          ls -l dist
+          sha256sum dist/*
+
+      - name: Package (macOS .app in .dmg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          app="build/ChatMux.app"
+          mkdir -p "$app/Contents/MacOS" dist
+          cp target/release/app-ui "$app/Contents/MacOS/chatz"
+          chmod +x "$app/Contents/MacOS/chatz"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>ChatMux</string>
+            <key>CFBundleDisplayName</key><string>ChatMux</string>
+            <key>CFBundleIdentifier</key><string>com.chatmux.app</string>
+            <key>CFBundleExecutable</key><string>chatz</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${CHATZ_VERSION}</string>
+            <key>CFBundleVersion</key><string>${CHATZ_VERSION}</string>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname ChatMux -srcfolder "$app" -ov -format UDZO \
+            "dist/${{ matrix.artifact }}-${CHATZ_VERSION}.dmg"
+          ls -lh dist
+
+      # Dry-run artifacts only. They are unbaked, so a public-repo download is
+      # harmless; baked tag builds never go through upload-artifact.
+      - name: Upload dry-run artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Tag-only: open the GitHub Release up front so the four OS builds upload
+  # their assets concurrently without racing on create.
+  create-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release (idempotent on reruns)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+          else
+            gh release create "$tag" --title "$tag" --generate-notes
+          fi
+
+  # The only job allowed to read the release secrets: tag pushes only, and it
+  # waits for the owner's approval through the `release` environment.
+  release-build:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: create-release
+    environment: release
+    name: release-${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: chatz-windows-x64
+          - os: ubuntu-latest
+            artifact: chatz-linux-x64
+          - os: macos-15-intel
+            artifact: chatz-macos-x64
+          - os: macos-latest
+            artifact: chatz-macos-arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    # Environment secrets (release env only): baked at compile time. A missing
+    # one downgrades the build to unbaked with a loud warning.
+    env:
+      CHATZ_TG_API_ID: ${{ secrets.CHATZ_TG_API_ID }}
+      CHATZ_TG_API_HASH: ${{ secrets.CHATZ_TG_API_HASH }}
+      CHATZ_SLACK_CLIENT_ID: ${{ secrets.CHATZ_SLACK_CLIENT_ID }}
+      CHATZ_SLACK_CLIENT_SECRET: ${{ secrets.CHATZ_SLACK_CLIENT_SECRET }}
+      CHATZ_SLACK_APP_TOKEN: ${{ secrets.CHATZ_SLACK_APP_TOKEN }}
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: Go (sidecar-go/go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sidecar-go/go.mod
+          cache-dependency-path: sidecar-go/go.sum
+
+      - name: System libraries for rune/wgpu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 mesa-utils
+
+      - name: MSYS2 UCRT64 binutils
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msys = "C:\msys64"
+          $bin = "$msys\ucrt64\bin"
+          if (-not (Test-Path "$msys\usr\bin\pacman.exe")) {
+            throw "MSYS2 pacman not found at $msys (expected on windows-latest)"
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            foreach ($repo in @("mingw32", "mingw64", "ucrt64", "clang64", "clangarm64")) {
+              Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.$repo" `
+                -Value "Server = https://mirror.msys2.org/mingw/$repo/" -Encoding ascii
+            }
+            Set-Content -LiteralPath "$msys\etc\pacman.d\mirrorlist.msys" `
+              -Value 'Server = https://mirror.msys2.org/msys/$arch/' -Encoding ascii
+            $env:MSYSTEM = "UCRT64"
+            $env:PATH = "$msys\usr\bin;$env:PATH"
+            & "$msys\usr\bin\pacman.exe" -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-binutils
+            if ($LASTEXITCODE -ne 0) {
+              throw "pacman failed with exit code $LASTEXITCODE"
+            }
+          }
+          if (-not (Test-Path "$bin\as.exe")) {
+            throw "MSYS2 UCRT64 binutils not found at $bin after install"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "CHATZ_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "CHATZ_VERSION=0.0.0-dry.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          fi
+
       # Secrets are never echoed. Missing ones only downgrade the build to
       # unbaked, with a loud warning so a real release is obviously wrong.
       - name: Warn when credentials are missing
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "::notice::pull_request packaging dry run: building unbaked on purpose (no secrets)"
-          fi
           if [ -z "$CHATZ_TG_API_ID" ] || [ -z "$CHATZ_TG_API_HASH" ]; then
-            echo "::warning::CHATZ_TG_API_ID/CHATZ_TG_API_HASH not set: this build has NO baked Telegram credentials"
+            echo "::warning::CHATZ_TG_API_ID/CHATZ_TG_API_HASH not set: this release has NO baked Telegram credentials"
           fi
           if [ -z "$CHATZ_SLACK_CLIENT_ID" ] || [ -z "$CHATZ_SLACK_CLIENT_SECRET" ] || [ -z "$CHATZ_SLACK_APP_TOKEN" ]; then
-            echo "::warning::CHATZ_SLACK_CLIENT_ID/CHATZ_SLACK_CLIENT_SECRET/CHATZ_SLACK_APP_TOKEN not set: this build has NO baked Slack app credentials"
+            echo "::warning::CHATZ_SLACK_CLIENT_ID/CHATZ_SLACK_CLIENT_SECRET/CHATZ_SLACK_APP_TOKEN not set: this release has NO baked Slack app credentials"
           fi
 
       - name: Build (release, embedded sidecar + baked keys)
@@ -159,10 +440,6 @@ jobs:
         shell: bash
         run: cargo build --release -p app-ui
 
-      # Windows signs in a fixed order: the sidecar BEFORE embedding, then
-      # app-ui.exe, then the Inno installer. The same certificate signs all
-      # three, and build.rs embeds the already-signed sidecar bytes, so the
-      # runtime sha256 check still matches.
       - name: Build, sign and package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -199,7 +476,7 @@ jobs:
               $passPlain = $env:WINDOWS_CERT_PASSWORD
               Write-Output "::add-mask::$passPlain"
               [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64.Trim()))
-              Write-Host 'Signing with the configured repository certificate secret.'
+              Write-Host 'Signing with the configured release environment certificate secret.'
             } else {
               # Ephemeral self-signed code-signing cert; only the public .cer is
               # exported, the private key is shredded in finally.
@@ -320,51 +597,36 @@ jobs:
             "dist/${{ matrix.artifact }}-${CHATZ_VERSION}.dmg"
           ls -lh dist
 
-      - name: Upload packaged artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
+      # Baked binaries go straight to the approved Release; never through
+      # upload-artifact (public artifacts are downloadable by anyone signed in).
+      - name: Attach packaged artifacts to the Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          ls -l dist
 
-  release:
-    needs: build
-    # A tag push publishes; workflow_dispatch only when publish=true. A dry run
-    # (including every pull_request) stops here, with the packaged artifacts
-    # left on the run.
-    if: ${{ github.event_name != 'pull_request' && ((github.event_name == 'push' && github.ref_type == 'tag') || inputs.publish) }}
+  # One checksum file over every attached asset, so a download can be verified
+  # independently of the release page.
+  checksums:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: release-build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download packaged artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      # One checksum file over every attached asset, so a download can be
-      # verified independently of the release page.
       - name: SHA256SUMS over all assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p dist
+          gh release download "$GITHUB_REF_NAME" --dir dist
           cd dist
-          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' \
-            | sort | xargs -r sha256sum > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="${{ github.ref_type == 'tag' && github.ref_name || format('dry-{0}', github.run_number) }}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-          else
-            gh release create "$tag" dist/* --title "$tag" --generate-notes
-          fi
-          echo "Attached artifacts:"
-          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --clobber
