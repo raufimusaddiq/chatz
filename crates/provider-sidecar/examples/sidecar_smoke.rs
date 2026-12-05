@@ -54,7 +54,7 @@ fn build_sidecar(root: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
         .status()?;
     check(
         status.success(),
-        "go build for wa-sidecar failed; install Go 1.23+ first",
+        "go build for wa-sidecar failed; install Go 1.26+ first",
     )
 }
 
@@ -86,6 +86,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut config = SidecarConfig::new(binary.clone(), data_dir.clone());
     config.env.push((
         OsString::from("CHATMUX_TEST_OVERSIZED_STDOUT"),
+        OsString::from("1"),
+    ));
+    config.env.push((
+        OsString::from("CHATMUX_TEST_NO_NETWORK"),
         OsString::from("1"),
     ));
     let provider = spawn(config, event_tx, Arc::new(|| {}))?;

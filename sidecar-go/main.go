@@ -207,6 +207,18 @@ func (s *sidecarServer) start(cmd sidecarCommand) {
 	client := whatsmeow.NewClient(device, logger.Sub("client"))
 	client.AddEventHandler(s.handleEvent)
 
+	// Test-only switch used by sidecar_smoke: exercise Start/crash/restart and
+	// the IPC bound without dialing WhatsApp. The app never sets this.
+	if os.Getenv("CHATMUX_TEST_NO_NETWORK") == "1" {
+		s.client = client
+		s.container = container
+		s.cancel = cancel
+		s.started = true
+		s.mu.Unlock()
+		emitAuth("waiting_for_qr", nil)
+		return
+	}
+
 	if client.Store.ID == nil {
 		qrChannel, qrErr := client.GetQRChannel(ctx)
 		if qrErr != nil {
