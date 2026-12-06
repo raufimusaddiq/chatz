@@ -47,6 +47,8 @@ use zeroize::Zeroize;
 #[cfg(debug_assertions)]
 mod demo;
 
+pub mod design;
+
 /// Bounded provider -> UI channel (BLUEPRINT 7D: no unbounded channels).
 const CHANNEL_CAPACITY: usize = 256;
 
