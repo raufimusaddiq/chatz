@@ -5976,8 +5976,10 @@ fn message_retry_button(
     let press_id = message_id.clone();
     let key_room = room.clone();
     let key_id = message_id.clone();
-    let discard_room = room;
-    let discard_id = message_id;
+    let discard_press_room = room.clone();
+    let discard_press_id = message_id.clone();
+    let discard_key_room = room.clone();
+    let discard_key_id = message_id.clone();
     let retry_key = format!("msg-retry-{}", key_id);
     let discard_key = format!("msg-discard-{}", key_id);
     row()
@@ -5992,17 +5994,20 @@ fn message_retry_button(
         .on_press(move |s: &mut Ui| {
             retry_failed_send(s, platform, press_room.clone(), press_id.clone());
         })
-        .on_key(move |s: &mut Ui, key: &KeyEvent, _tx: &mut Tx| {
-            if key.key != Key::Enter {
-                return false;
-            }
-            retry_failed_send(s, platform, key_room.clone(), key_id.clone());
-            true
-        })
         .child(
+            // T-29 review round 3: the Enter-retry handler lives on the Retry
+            // label only, so a key on the sibling Discard no longer bubbles
+            // into it and re-sends.
             text("Retry")
                 .font(type_::LABEL)
-                .color(danger_color()),
+                .color(danger_color())
+                .on_key(move |s: &mut Ui, key: &KeyEvent, _tx: &mut Tx| {
+                    if key.key != Key::Enter {
+                        return false;
+                    }
+                    retry_failed_send(s, platform, key_room.clone(), key_id.clone());
+                    true
+                }),
         )
         .child(
             row()
@@ -6015,7 +6020,28 @@ fn message_retry_button(
                 .radius(radius::SM)
                 .hover(t.hover)
                 .on_press(move |s: &mut Ui| {
-                    discard_failed_row(s, platform, discard_room.clone(), discard_id.clone());
+                    discard_failed_row(
+                        s,
+                        platform,
+                        discard_press_room.clone(),
+                        discard_press_id.clone(),
+                    );
+                })
+                // T-29 review round 3: Discard owns its keys (Enter/Space),
+                // consuming them before any ancestor handler sees them.
+                .on_key(move |s: &mut Ui, key: &KeyEvent, _tx: &mut Tx| {
+                    let enter = key.key == Key::Enter;
+                    let space = matches!(&key.key, Key::Text(text) if text == " ");
+                    if !enter && !space {
+                        return false;
+                    }
+                    discard_failed_row(
+                        s,
+                        platform,
+                        discard_key_room.clone(),
+                        discard_key_id.clone(),
+                    );
+                    true
                 })
                 .child(
                     text("✕")
@@ -6128,11 +6154,9 @@ fn dispatch_file_send(
     insert_local_row(s, &message);
     let result = send_file_to(s, platform, room_id.clone(), &attachment.path);
     let accepted = result.is_ok();
-    // T-29 review: an enqueue failure is the final failure - the provider
-    // never reads the paste file, so it goes now.
-    if !accepted {
-        drop_paste_file(&s.data_dir, &attachment.path);
-    }
+    // T-29 review round 3: an enqueue failure keeps the paste file - the row
+    // is persisted Failed with that path and stays retryable. Deletion only
+    // happens on ack, on a discard, or at the reference-aware startup sweep.
     track_send(s, platform, room_id, local_id, result);
     accepted
 }

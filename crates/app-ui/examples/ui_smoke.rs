@@ -51,6 +51,22 @@ fn paste_and_retry_checks() -> Result<(), String> {
     if attachment_retry_check(&pastes.join("b.png"), 2).is_err() {
         return Err(String::from("T-29 r1: in-cap file rejected for retry"));
     }
+    // T-29 review round 3: the reference-aware sweep - a paste a persisted
+    // row references survives; an orphan is deleted.
+    std::fs::write(pastes.join("kept.png"), b"k").map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("orphan.png"), b"o").map_err(|error| error.to_string())?;
+    let referenced: std::collections::BTreeSet<String> = [pastes
+        .join("kept.png")
+        .to_string_lossy()
+        .into_owned()]
+        .into_iter()
+        .collect();
+    if sweep_pastes(&dir, &referenced) != 2 {
+        return Err(String::from("T-29 r3: sweep deleted the wrong count"));
+    }
+    if !pastes.join("kept.png").exists() {
+        return Err(String::from("T-29 r3: referenced paste did not survive"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
