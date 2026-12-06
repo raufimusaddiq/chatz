@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::auth::{can_send, next_auth};
 use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
-use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
+use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
+use crate::store::RoomRecord;
 
 /// Recent messages kept in RAM per room. Older messages stay in SQLite and are
 /// paged back in on demand (BLUEPRINT 7D).
@@ -194,6 +195,15 @@ pub fn next_unread_row(current: u32, is_from_me: bool, is_new_row: bool) -> u32 
     }
 }
 
+/// A same-id write moves a row only when its timestamp is not older; an
+/// older redelivery keeps the newer stored values. Mirrors `newer_wins` in
+/// spec/LAWS.bend. The upsert's ts CASE is the store-side counterpart.
+///
+/// LAW: upsert_newer_ts_wins
+pub fn newer_ts_wins(stored_ts: i64, incoming_ts: i64) -> bool {
+    incoming_ts >= stored_ts
+}
+
 /// The toast gate additionally requires SQLite to have inserted a new row.
 /// Mirrors `notify_on_new_row`.
 ///
@@ -335,6 +345,45 @@ pub fn preferred_name(full: Option<&str>, push: Option<&str>, jid: &str) -> Stri
         }
     }
     jid.to_owned()
+}
+
+/// T-36: the persisted shape of one room, snapshotted from the live model.
+/// `poll` calls it on every room-upsert, dialog-upsert and contact-name
+/// update; the batched store writer persists it. `None` when the model does
+/// not know the room yet.
+pub fn room_record(app: &AppState, platform: Platform, room_id: &RoomId) -> Option<RoomRecord> {
+    let state = app.room(platform, room_id)?;
+    let name = app.room_ref(platform, room_id).map_or_else(
+        || room_id.as_str().to_owned(),
+        |room| app.room_title(room),
+    );
+    let last = state.messages().last();
+    Some(RoomRecord {
+        platform,
+        room_id: room_id.clone(),
+        name,
+        peer_kind: state.peer_kind(),
+        pinned: state.is_pinned(),
+        archived: state.is_archived(),
+        mute_until: state.mute_until(),
+        unread: state.unread_count(),
+        last_activity_ts: last.map_or(0, |message| message.timestamp()),
+        last_message_id: last.map(|message| message.id().clone()),
+    })
+}
+
+/// Merge rule for startup hydration (T-36): a restored room seeds the model
+/// when no provider event exists yet; a live (provider) room is never
+/// overwritten by storage. Mirrors `merge_restored_room` in spec/LAWS.bend.
+///
+/// LAW: rooms_restored_before_connect
+/// LAW: rooms_merge_provider_wins_newer
+pub fn merge_restored(stored: &RoomRecord, live: Option<&Room>) -> Room {
+    live.cloned().unwrap_or_else(|| Room {
+        id: stored.room_id.clone(),
+        platform: stored.platform,
+        name: stored.name.clone(),
+    })
 }
 
 /// Exhausted clears only when the fetch persisted at least one row. Mirrors
@@ -764,6 +813,10 @@ pub struct RoomState {
     mute_until: Option<i64>,
     /// T-34: an archived room is excluded from totals.
     archived: bool,
+    /// T-36: the dialog's peer kind and pin flag. Persisted with the room
+    /// (rooms table) and restored at startup.
+    peer_kind: PeerKind,
+    pinned: bool,
     /// AtLatest or Shifted into older history (T-13).
     window: WindowState,
     /// New incoming messages that arrived while shifted and are not in RAM.
@@ -788,6 +841,21 @@ impl RoomState {
         self.archived
     }
 
+    /// T-36: the persisted pin flag.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// T-36: the persisted peer kind.
+    pub fn peer_kind(&self) -> PeerKind {
+        self.peer_kind
+    }
+
+    /// T-36: the persisted mute end, for the rooms table snapshot.
+    pub fn mute_until(&self) -> Option<i64> {
+        self.mute_until
+    }
+
     /// T-34: the count this room contributes to a platform/All-chats total.
     /// The row still draws `unread_count` itself.
     pub fn visible_unread_count(&self, now: i64) -> u32 {
@@ -802,9 +870,39 @@ impl RoomState {
         self.mute_until = until;
     }
 
-    pub(crate) fn set_dialog_flags(&mut self, mute_until: Option<i64>, archived: bool) {
+    pub(crate) fn set_dialog_flags(
+        &mut self,
+        mute_until: Option<i64>,
+        archived: bool,
+        pinned: bool,
+        peer_kind: PeerKind,
+    ) {
         self.mute_until = mute_until;
         self.archived = archived;
+        self.pinned = pinned;
+        self.peer_kind = peer_kind;
+    }
+
+    /// T-36: seed one room from its stored row at startup: unread, mute,
+    /// archive, pin and peer kind come from the rooms table, and the newest
+    /// message (when stored) seeds the RAM window so inbox previews and
+    /// sorting survive a restart. Provider events applied later win over all
+    /// of it.
+    pub(crate) fn restore(&mut self, record: &RoomRecord, latest: Option<UnifiedMessage>) {
+        self.apply_history(
+            latest.into_iter().collect(),
+            HistoryShift::JumpToLatest,
+            true,
+        );
+        self.unread_count = record.unread;
+        self.mute_until = record.mute_until;
+        self.archived = record.archived;
+        self.pinned = record.pinned;
+        self.peer_kind = record.peer_kind;
+        // T-25: messages up to the room's last activity are already inside
+        // its stored unread, so a replay must not count them again.
+        self.snapshot_watermark =
+            (record.last_activity_ts > 0).then_some(record.last_activity_ts);
     }
 
     pub fn window_state(&self) -> WindowState {
@@ -863,13 +961,17 @@ impl RoomState {
             .index
             .remove(&id)
             .and_then(|previous_ts| self.messages.remove(&(previous_ts, id.clone())));
+        // T-36: an older redelivery must not move the row back in time — the
+        // same rule as the upsert's ts guard.
         let stored = match previous {
             Some(mut old) => {
-                old.refresh_content(
-                    message.content().clone(),
-                    key.0,
-                    message.sender_name().map(str::to_owned),
-                );
+                if newer_ts_wins(old.timestamp(), message.timestamp()) {
+                    old.refresh_content(
+                        message.content().clone(),
+                        key.0,
+                        message.sender_name().map(str::to_owned),
+                    );
+                }
                 // L1: the incoming status is only offered to the monotonic
                 // transition, never assigned, so terminal states hold.
                 old.advance_status(message.status());
@@ -878,8 +980,10 @@ impl RoomState {
             None => message,
         };
 
-        insert_message(&mut self.messages, key.clone(), stored);
-        self.index.insert(id, key.0);
+        // Re-insert at the winner's own timestamp, so index and map agree.
+        let winner_ts = stored.timestamp();
+        insert_message(&mut self.messages, (winner_ts, id.clone()), stored);
+        self.index.insert(id, winner_ts);
 
         self.prune_window();
         is_new
@@ -1330,6 +1434,20 @@ impl AppState {
                 self.purge_platform(platform);
                 false
             }
+            // T-36: startup hydration — rooms come back from the rooms table
+            // before providers connect; provider updates merge over them.
+            AppAction::RoomsRestored { rooms } => {
+                for restored in rooms {
+                    let key = (restored.record.platform, restored.record.room_id.clone());
+                    let room = merge_restored(&restored.record, self.rooms.get(&key));
+                    self.rooms.insert(key.clone(), room);
+                    self.room_states
+                        .entry(key)
+                        .or_default()
+                        .restore(&restored.record, restored.latest);
+                }
+                false
+            }
             AppAction::Provider(event) => self.reduce_event(event),
         }
     }
@@ -1399,14 +1517,16 @@ impl AppState {
                 platform,
                 room_id,
                 unread,
+                pinned,
                 archived,
                 mute_until,
+                peer_kind,
                 last_timestamp,
                 ..
             } => {
                 let room = self.room_states.entry((platform, room_id)).or_default();
                 room.apply_snapshot(unread, last_timestamp.unwrap_or(0));
-                room.set_dialog_flags(mute_until, archived);
+                room.set_dialog_flags(mute_until, archived, pinned, peer_kind);
                 false
             }
             ProviderEvent::DialogMuted {
@@ -1464,6 +1584,12 @@ impl AppState {
     /// L5: rooms are platform-scoped, never merged by `RoomId` alone.
     pub fn room(&self, platform: Platform, id: &RoomId) -> Option<&RoomState> {
         self.room_states.get(&(platform, id.clone()))
+    }
+
+    /// T-36: the stored room metadata (name included), for the rooms table
+    /// snapshot. L5: platform-scoped like every room lookup.
+    pub fn room_ref(&self, platform: Platform, id: &RoomId) -> Option<&Room> {
+        self.rooms.get(&(platform, id.clone()))
     }
 
     /// T-33: the title the UI renders. Full app-state name first, then the

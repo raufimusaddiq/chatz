@@ -8,7 +8,7 @@
 
 use rusqlite::{Connection, params};
 
-use crate::model::{MessageContent, MessageId, MessageStatus, Platform, RoomId, UnifiedMessage};
+use crate::model::{MessageContent, MessageId, MessageStatus, PeerKind, Platform, RoomId, UnifiedMessage};
 use crate::provider::CoreError;
 
 const SCHEMA: &str = r#"
@@ -24,6 +24,23 @@ CREATE TABLE IF NOT EXISTS messages (
     status TEXT NOT NULL,
     media_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, room_id, id)
+);
+-- T-36: the room list persists. Written by the batched store writer on every
+-- room-upsert / dialog-upsert / contact-name update; read back at startup
+-- before providers connect. Additive: existing databases gain the table on
+-- the next open.
+CREATE TABLE IF NOT EXISTS rooms (
+    platform TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    peer_kind TEXT NOT NULL DEFAULT 'user',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    mute_until INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    last_activity_ts INTEGER NOT NULL DEFAULT 0,
+    last_message_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, room_id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
@@ -43,21 +60,24 @@ END;
 //   sending      -> excluded (any next state, including failed)
 //   sent         -> delivered/read only
 //   delivered    -> read only
-const UPSERT_SQL: &str = r#"
+pub(crate) const UPSERT_SQL: &str = r#"
 INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, body, content_json, status, media_json)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 ON CONFLICT(platform, room_id, id) DO UPDATE SET
-    ts = excluded.ts,
+    -- T-36: newness guard — an older write does not roll the row back; only
+    -- an equal-or-newer ts replaces the payload. Mirrors
+    -- chat_core::state::newer_ts_wins.
+    ts = CASE WHEN excluded.ts >= messages.ts THEN excluded.ts ELSE messages.ts END,
     is_from_me = excluded.is_from_me,
     sender_name = CASE
-        WHEN excluded.sender_name = '' THEN messages.sender_name
-        ELSE excluded.sender_name
+        WHEN excluded.ts >= messages.ts AND excluded.sender_name <> '' THEN excluded.sender_name
+        ELSE messages.sender_name
     END,
-    body = excluded.body,
-    content_json = excluded.content_json,
+    body = CASE WHEN excluded.ts >= messages.ts THEN excluded.body ELSE messages.body END,
+    content_json = CASE WHEN excluded.ts >= messages.ts THEN excluded.content_json ELSE messages.content_json END,
     media_json = CASE
-        WHEN excluded.media_json = '' THEN messages.media_json
-        ELSE excluded.media_json
+        WHEN excluded.ts >= messages.ts AND excluded.media_json <> '' THEN excluded.media_json
+        ELSE messages.media_json
     END,
     status = CASE messages.status
         WHEN 'read' THEN 'read'
@@ -76,7 +96,7 @@ ON CONFLICT(platform, room_id, id) DO UPDATE SET
     END
 "#;
 
-const STATUS_SQL: &str = r#"
+pub(crate) const STATUS_SQL: &str = r#"
 UPDATE messages SET status = CASE status
     WHEN 'read' THEN 'read'
     WHEN 'failed' THEN 'failed'
@@ -138,6 +158,77 @@ WHERE messages_fts MATCH ?1
 ORDER BY m.ts DESC, m.id DESC
 LIMIT ?2 OFFSET ?3
 "#;
+
+/// T-36: the rooms upsert. The batched writer (and the synchronous fallback)
+/// apply it per room record; a later job always wins, so provider updates
+/// override stored rows (rooms_merge_provider_wins_newer).
+pub(crate) const ROOMS_UPSERT_SQL: &str = r#"
+INSERT INTO rooms (platform, room_id, name, peer_kind, pinned, archived, mute_until, unread, last_activity_ts, last_message_id)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+ON CONFLICT(platform, room_id) DO UPDATE SET
+    name = excluded.name,
+    peer_kind = excluded.peer_kind,
+    pinned = excluded.pinned,
+    archived = excluded.archived,
+    mute_until = excluded.mute_until,
+    unread = excluded.unread,
+    last_activity_ts = excluded.last_activity_ts,
+    last_message_id = excluded.last_message_id
+"#;
+
+/// T-36: startup hydration — every stored room plus its newest message,
+/// looked up by primary key (one indexed query, never a full scan).
+const LOAD_ROOMS_SQL: &str = r#"
+SELECT r.platform, r.room_id, r.name, r.peer_kind, r.pinned, r.archived, r.mute_until, r.unread,
+       r.last_activity_ts, r.last_message_id,
+       m.id, m.ts, m.is_from_me, m.sender_name, m.content_json, m.status, m.media_json
+FROM rooms r
+LEFT JOIN messages m
+  ON m.platform = r.platform AND m.room_id = r.room_id AND m.id = r.last_message_id
+"#;
+
+/// T-36: rooms that exist only in `messages` (a legacy database). One
+/// windowed pass picks each room's newest message for the name, activity and
+/// preview-id fields.
+const BACKFILL_ROOMS_SQL: &str = r#"
+WITH latest AS (
+    SELECT platform, room_id, id, ts, sender_name,
+           ROW_NUMBER() OVER (PARTITION BY platform, room_id ORDER BY ts DESC, id DESC) AS rn
+    FROM messages
+)
+SELECT l.platform, l.room_id, l.sender_name, l.ts, l.id
+FROM latest l
+WHERE l.rn = 1
+  AND NOT EXISTS (
+      SELECT 1 FROM rooms r WHERE r.platform = l.platform AND r.room_id = l.room_id
+  )
+"#;
+
+/// The persisted shape of one room (T-36). The batched store writer writes it
+/// on every room-upsert, dialog-upsert and contact-name update; startup
+/// hydration reads it back before providers connect.
+#[derive(Debug, Clone)]
+pub struct RoomRecord {
+    pub platform: Platform,
+    pub room_id: RoomId,
+    pub name: String,
+    pub peer_kind: PeerKind,
+    pub pinned: bool,
+    pub archived: bool,
+    pub mute_until: Option<i64>,
+    /// Server unread where the platform owns it, else the local counter.
+    pub unread: u32,
+    pub last_activity_ts: i64,
+    pub last_message_id: Option<MessageId>,
+}
+
+/// One room restored at startup: its stored row plus the room's newest
+/// message (the inbox preview and first RAM window entry), if any.
+#[derive(Debug, Clone)]
+pub struct RestoredRoom {
+    pub record: RoomRecord,
+    pub latest: Option<UnifiedMessage>,
+}
 
 /// Largest page the search UI may request. Mirrors `50n` in spec/LAWS.bend.
 pub const SEARCH_PAGE_MAX: u32 = 50;
@@ -223,7 +314,9 @@ impl SearchPage {
     }
 }
 
-/// Open local cache. One connection, owned by the UI thread.
+/// Open local cache. One connection, owned by the UI thread. T-36: the
+/// batched writer has its own connection ([`open_writer`]); WAL lets both run
+/// concurrently.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
@@ -232,6 +325,7 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, CoreError> {
         let conn = Connection::open(path).map_err(store_err)?;
+        apply_pragmas(&conn)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -239,47 +333,14 @@ impl Store {
 
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory().map_err(store_err)?;
+        apply_pragmas(&conn)?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
     fn migrate(&self) -> Result<(), CoreError> {
-        self.conn.execute_batch(SCHEMA).map_err(store_err)?;
-        // Existing installs predate sender names; add the column once.
-        if !self.has_column("messages", "sender_name")? {
-            self.conn
-                .execute(
-                    "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''",
-                    [],
-                )
-                .map_err(store_err)?;
-        }
-        if !self.has_column("messages", "media_json")? {
-            self.conn
-                .execute(
-                    "ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''",
-                    [],
-                )
-                .map_err(store_err)?;
-        }
-        Ok(())
-    }
-
-    fn has_column(&self, table: &str, column: &str) -> Result<bool, CoreError> {
-        let mut statement = self
-            .conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .map_err(store_err)?;
-        let names = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(store_err)?;
-        for name in names {
-            if name.map_err(store_err)? == column {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        migrate_conn(&self.conn)
     }
 
     /// L2/L1 upsert. Re-applying the same message is a no-op for its identity;
@@ -292,14 +353,7 @@ impl Store {
     ///
     /// LAW: sql_status_guard_matches
     pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<bool, CoreError> {
-        let content_json = serde_json::to_string(message.content())
-            .map_err(|error| CoreError::Json(error.to_string()))?;
-        let media_json = match message.media() {
-            Some(media) => {
-                serde_json::to_string(media).map_err(|error| CoreError::Json(error.to_string()))?
-            }
-            None => String::new(),
-        };
+        let (content_json, media_json) = message_json(message)?;
         let is_from_me = if message.is_from_me() { 1_i64 } else { 0_i64 };
         let existed: bool = self
             .conn
@@ -349,6 +403,7 @@ impl Store {
     /// Deletes every cached row for one platform in one transaction. The
     /// `messages_ad` trigger removes the matching FTS rows, so search cannot
     /// return a purged message either. Other platforms are untouched (L5).
+    /// The platform's rooms go with it (T-36).
     ///
     /// LAW: store_purge_clears_target
     /// LAW: store_purge_keeps_other
@@ -360,6 +415,11 @@ impl Store {
                 params![platform.as_str()],
             )
             .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM rooms WHERE platform = ?1",
+            params![platform.as_str()],
+        )
+        .map_err(store_err)?;
         tx.commit().map_err(store_err)?;
         Ok(removed)
     }
@@ -386,6 +446,102 @@ impl Store {
         }
         tx.commit().map_err(store_err)?;
         Ok(removed)
+    }
+
+    /// Writes one room row through the reader connection (T-36): the
+    /// synchronous fallback when the writer queue is full. Same upsert as the
+    /// batched writer's, so both write byte-identical rows.
+    pub fn upsert_room(&self, record: &RoomRecord) -> Result<(), CoreError> {
+        let (
+            platform,
+            room_id,
+            name,
+            peer_kind,
+            pinned,
+            archived,
+            mute_until,
+            unread,
+            last_activity_ts,
+            last_message_id,
+        ) = room_bind(record);
+        self.conn
+            .execute(
+                ROOMS_UPSERT_SQL,
+                params![
+                    platform,
+                    room_id,
+                    name,
+                    peer_kind,
+                    pinned,
+                    archived,
+                    mute_until,
+                    unread,
+                    last_activity_ts,
+                    last_message_id,
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Backfills rooms that exist only in `messages` (T-36): every open runs
+    /// the query — the per-room `NOT EXISTS` makes it idempotent, so a full
+    /// table inserts nothing and a partial table fills its gaps. Names are
+    /// resolved by [`backfill_name`].
+    pub fn backfill_rooms(&self) -> Result<usize, CoreError> {
+        let mut statement = self
+            .conn
+            .prepare(BACKFILL_ROOMS_SQL)
+            .map_err(store_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(store_err)?;
+        let mut inserted = 0_usize;
+        for row in rows {
+            let (platform, room_id, last_sender, last_ts, last_id) = row.map_err(store_err)?;
+            let Some(platform) = Platform::parse(&platform) else {
+                continue;
+            };
+            let record = RoomRecord {
+                platform,
+                room_id: RoomId::new(room_id.clone()),
+                name: backfill_name(None, last_sender.as_deref(), &room_id),
+                peer_kind: PeerKind::User,
+                pinned: false,
+                archived: false,
+                mute_until: None,
+                unread: 0,
+                last_activity_ts: last_ts,
+                last_message_id: Some(MessageId::new(last_id)),
+            };
+            self.upsert_room(&record)?;
+            inserted = inserted.saturating_add(1);
+        }
+        Ok(inserted)
+    }
+
+    /// Startup hydration (T-36): every stored room plus its newest message,
+    /// one indexed query. Empty before the first room is stored.
+    pub fn load_rooms(&self) -> Result<Vec<RestoredRoom>, CoreError> {
+        let mut statement = self
+            .conn
+            .prepare(LOAD_ROOMS_SQL)
+            .map_err(store_err)?;
+        let rows = statement
+            .query_map([], read_raw_room)
+            .map_err(store_err)?;
+        let raw = rows
+            .collect::<rusqlite::Result<Vec<RawRoomRow>>>()
+            .map_err(store_err)?;
+        raw.into_iter().map(RawRoomRow::into_restored).collect()
     }
 
     /// L1: advance one stored row's status through the same monotonic CASE as
@@ -718,8 +874,119 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
     }
 }
 
-fn store_err(error: rusqlite::Error) -> CoreError {
+pub(crate) fn store_err(error: rusqlite::Error) -> CoreError {
     CoreError::Store(error.to_string())
+}
+
+/// T-36: WAL + synchronous=NORMAL + busy_timeout on every connection. The
+/// per-message rollback-journal fsync froze the UI during a large import;
+/// WAL lets the writer commit while readers keep paging.
+fn apply_pragmas(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(store_err)
+}
+
+/// Opens the writer thread's own connection to the same database (T-36):
+/// schema + pragmas, no reader state. [`crate::writer::StoreWriter`] owns it
+/// from then on. The reader opens (and migrates) first.
+pub fn open_writer(path: impl AsRef<std::path::Path>) -> Result<Connection, CoreError> {
+    let conn = Connection::open(path).map_err(store_err)?;
+    apply_pragmas(&conn)?;
+    migrate_conn(&conn)?;
+    Ok(conn)
+}
+
+fn migrate_conn(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(SCHEMA).map_err(store_err)?;
+    // Existing installs predate sender names; add the column once.
+    if !has_column(conn, "messages", "sender_name")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_err)?;
+    }
+    if !has_column(conn, "messages", "media_json")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_err)?;
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CoreError> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(store_err)?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(store_err)?;
+    for name in names {
+        if name.map_err(store_err)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Serializes a message's content and media for storage. The synchronous path
+/// and the batched writer share it, so both write byte-identical rows.
+pub(crate) fn message_json(message: &UnifiedMessage) -> Result<(String, String), CoreError> {
+    let content_json = serde_json::to_string(message.content())
+        .map_err(|error| CoreError::Json(error.to_string()))?;
+    let media_json = match message.media() {
+        Some(media) => {
+            serde_json::to_string(media).map_err(|error| CoreError::Json(error.to_string()))?
+        }
+        None => String::new(),
+    };
+    Ok((content_json, media_json))
+}
+
+/// The ROOMS_UPSERT_SQL parameter tuple, shared by the batched writer and the
+/// synchronous fallback.
+pub(crate) fn room_bind(
+    record: &RoomRecord,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    u32,
+    i64,
+    String,
+) {
+    (
+        record.platform.as_str().to_owned(),
+        record.room_id.as_str().to_owned(),
+        record.name.clone(),
+        record.peer_kind.as_str().to_owned(),
+        i64::from(record.pinned),
+        i64::from(record.archived),
+        record.mute_until.unwrap_or(0),
+        record.unread,
+        record.last_activity_ts,
+        record
+            .last_message_id
+            .as_ref()
+            .map_or_else(String::new, |id| id.as_str().to_owned()),
+    )
+}
+
+/// Name resolution for a backfilled room (T-36): the stored contact/push name
+/// when there is one, else the room's last sender name, else the room id.
+/// Mirrors `backfill_resolve` in spec/LAWS.bend.
+///
+/// LAW: rooms_backfill_from_messages
+pub fn backfill_name(contact: Option<&str>, last_sender: Option<&str>, room_id: &str) -> String {
+    crate::state::preferred_name(contact, last_sender, room_id)
 }
 
 /// Turn free text into FTS5 terms: split on punctuation, quote each token so
@@ -804,5 +1071,108 @@ impl StoredRow {
             status,
             media,
         ))
+    }
+}
+
+/// T-36: one raw `load_rooms` row — the stored room fields plus the room's
+/// newest message columns (all `None` when the join finds no message).
+#[derive(Debug)]
+struct RawRoomRow {
+    platform: String,
+    room_id: String,
+    name: String,
+    peer_kind: String,
+    pinned: bool,
+    archived: bool,
+    mute_until: i64,
+    unread: u32,
+    last_activity_ts: i64,
+    last_message_id: String,
+    message_id: Option<String>,
+    message_ts: Option<i64>,
+    message_from_me: Option<i64>,
+    message_sender: Option<String>,
+    message_content: Option<String>,
+    message_status: Option<String>,
+    message_media: Option<String>,
+}
+
+fn read_raw_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRoomRow> {
+    Ok(RawRoomRow {
+        platform: row.get(0)?,
+        room_id: row.get(1)?,
+        name: row.get(2)?,
+        peer_kind: row.get(3)?,
+        pinned: row.get(4)?,
+        archived: row.get(5)?,
+        mute_until: row.get(6)?,
+        unread: row.get(7)?,
+        last_activity_ts: row.get(8)?,
+        last_message_id: row.get(9)?,
+        message_id: row.get(10)?,
+        message_ts: row.get(11)?,
+        message_from_me: row.get(12)?,
+        message_sender: row.get(13)?,
+        message_content: row.get(14)?,
+        message_status: row.get(15)?,
+        message_media: row.get(16)?,
+    })
+}
+
+impl RawRoomRow {
+    fn into_restored(self) -> Result<RestoredRoom, CoreError> {
+        let platform = Platform::parse(&self.platform)
+            .ok_or_else(|| CoreError::UnknownPlatform(self.platform.clone()))?;
+        let peer_kind = PeerKind::parse(&self.peer_kind).ok_or_else(|| {
+            CoreError::Store(format!("unknown peer kind in storage: {}", self.peer_kind))
+        })?;
+        let record = RoomRecord {
+            platform,
+            room_id: RoomId::new(self.room_id.clone()),
+            name: self.name,
+            peer_kind,
+            pinned: self.pinned,
+            archived: self.archived,
+            mute_until: (self.mute_until > 0).then_some(self.mute_until),
+            unread: self.unread,
+            last_activity_ts: self.last_activity_ts,
+            last_message_id: (!self.last_message_id.is_empty())
+                .then(|| MessageId::new(self.last_message_id.clone())),
+        };
+        let latest = match (
+            self.message_id,
+            self.message_ts,
+            self.message_from_me,
+            self.message_sender,
+            self.message_content,
+            self.message_status,
+            self.message_media,
+        ) {
+            (
+                Some(id),
+                Some(timestamp),
+                Some(from_me),
+                Some(sender_name),
+                Some(content_json),
+                Some(status),
+                Some(media_json),
+            ) => Some(
+                StoredRow {
+                    platform: self.platform,
+                    room_id: self.room_id,
+                    id,
+                    timestamp,
+                    is_from_me: from_me != 0,
+                    sender_name,
+                    content_json,
+                    status,
+                    media_json,
+                }
+                .into_message()?,
+            ),
+            // No join match: the room has no stored message yet.
+            _ => None,
+        };
+        Ok(RestoredRoom { record, latest })
     }
 }

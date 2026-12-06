@@ -4950,3 +4950,246 @@ law text_zoom_band:
 
 law text_zoom_cap:
   {clamp_zoom(200n) == 150n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-36: batched store writer, UI frame budget, persisted rooms
+# ---------------------------------------------------------------------------
+# P0 freeze fix: the UI thread no longer writes SQLite per message. A
+# dedicated writer thread applies jobs in arrival order, one transaction per
+# batch (up to STORE_BATCH_MAX rows or the STORE_BATCH_WINDOW window), and
+# flushes everything queued when it shuts down. A poll frame applies at most
+# UI_FRAME_EVENT_BUDGET events within UI_FRAME_BUDGET; the rest waits for
+# later frames, none dropped. Rooms persist in a rooms table, are restored
+# before providers connect, and are backfilled from messages when missing.
+# Rust counterparts: chat_core::writer::{writer_loop, apply_store_batch},
+# app_ui::frame_may_take, chat_core::state::merge_restored,
+# chat_core::store::backfill_name.
+
+type WJob is Data:
+  W{value: Nat}
+
+# Applying jobs one by one, in order: each write replaces the stored value,
+# so the last write wins. Rust counterpart: the worker's batch loop
+# (chat_core::writer::apply_store_batch).
+def apply_each(jobs: +List<WJob>, value: Nat) -> Nat:
+  match jobs:
+    case Nil{}:
+      value
+    case Con{+h, +t}:
+      match h:
+        case W{value2}:
+          apply_each(t, value2)
+
+# The batched worker applies one transaction: for the row, the last write in
+# the batch wins. Its result must equal the one-by-one application.
+def apply_batch(jobs: +List<WJob>, value: Nat) -> Nat:
+  match jobs:
+    case Nil{}:
+      value
+    case Con{+h, +t}:
+      match h:
+        case W{value2}:
+          match t:
+            case Nil{}:
+              value2
+            case Con{+h2, +t2}:
+              apply_batch(t, value)
+
+def three_writes() -> +List<WJob>:
+  Con{W{5n}, Con{W{7n}, Con{W{9n}, Nil{}}}}
+
+law store_batch_preserves_order:
+  {apply_batch(three_writes(), 0n) == apply_each(three_writes(), 0n) : Nat}
+
+# Shutdown flush: apply-then-empty — the applied state contains every job
+# (the fold's last write wins) and the queue ends empty. Rust counterpart:
+# chat_core::writer::writer_loop's shutdown branch, fed by the UI's held jobs
+# (StoreWriter::push_all at quit).
+type FlushState is Data:
+  MkFlush{value: Nat, remaining: +List<WJob>}
+
+def flush_state(jobs: +List<WJob>, value: Nat) -> FlushState:
+  match jobs:
+    case Nil{}:
+      MkFlush{value, Nil{}}
+    case Con{+h, +t}:
+      match h:
+        case W{value2}:
+          flush_state(t, value2)
+
+law store_flush_on_shutdown:
+  {flush_state(three_writes(), 0n) == MkFlush{9n, Nil{}} : FlushState}
+
+type PJob is Data:
+  PWrite{id: Nat}
+  PPurge{}
+  PHeld{}
+
+# Surviving ids after applying jobs in order: a write adds an id, a purge
+# removes every id queued before it, and a held/buffered job is dropped when
+# the purge arrives. Queued, held and buffered work for the platform: none
+# survives. Rust counterpart: chat_core::writer::purge_in_tx plus the purge
+# pruning of pending jobs and buffered events (app_ui::remove_platform_data).
+def apply_pjob(jobs: +List<PJob>, acc: +List<Nat>) -> +List<Nat>:
+  match jobs:
+    case Nil{}:
+      acc
+    case Con{+h, +t}:
+      match h:
+        case PWrite{id}:
+          apply_pjob(t, Con{id, acc})
+        case PHeld{}:
+          apply_pjob(t, acc)
+        case PPurge{}:
+          apply_pjob(t, Nil{})
+
+def held_buffered_then_purge() -> +List<PJob>:
+  Con{PWrite{5n}, Con{PHeld{}, Con{PWrite{6n}, Con{PPurge{}, Nil{}}}}}
+
+law store_purge_after_queue:
+  {apply_pjob(held_buffered_then_purge(), Nil{}) == Nil{} : +List<Nat>}
+
+# A same-id write replaces the row only when its timestamp is not older: an
+# older redelivery keeps the newer stored values. Rust counterpart:
+# chat_core::state::newer_ts_wins (the RAM reducer) and the upsert's ts CASE
+# (chat_core::store::UPSERT_SQL).
+def newer_wins(r: Cmp, stored: Nat, incoming: Nat) -> Nat:
+  match r:
+    case LT{}:
+      stored
+    case _:
+      incoming
+
+law upsert_newer_ts_wins:
+  {newer_wins(Nat.cmp(5n, 7n), 7n, 5n) == 7n : Nat}
+
+type UiEvent is Data:
+  Ev{}
+
+# A frame takes events while its budget lasts. The budget is a list of cells:
+# one consumed per taken event, so no computed scrutinee is needed.
+def frame_takes(+events: +List<UiEvent>, +budget: +List<Nat>, taken: Nat) -> Nat:
+  match events:
+    case Nil{}:
+      taken
+    case Con{+h, +t}:
+      match budget:
+        case Nil{}:
+          taken
+        case Con{+cell, +bt}:
+          frame_takes(t, bt, (taken + 1n : Nat))
+
+# Events beyond the budget stay queued for later frames: none are dropped.
+def frame_later(+events: +List<UiEvent>, +budget: +List<Nat>) -> Nat:
+  match events:
+    case Nil{}:
+      0n
+    case Con{+h, +t}:
+      match budget:
+        case Nil{}:
+          (1n + frame_later(t, Nil{}) : Nat)
+        case Con{+cell, +bt}:
+          frame_later(t, bt)
+
+def event_count(+events: +List<UiEvent>) -> Nat:
+  match events:
+    case Nil{}:
+      0n
+    case Con{+h, +t}:
+      (1n + event_count(t) : Nat)
+
+# Extends the frame budget to the deferred queue: the UI-side deferred deque
+# (pruned channel events) drains before fresh channel events, within the
+# same budget. A pair-frame takes from the deferred queue first, then the
+# fresh queue; whatever the budget defers stays queued — none is dropped.
+# Rust counterpart: app_ui::poll consumes `deferred_events` before `events`.
+def frame_takes_pair(deferred: +List<UiEvent>, fresh: +List<UiEvent>, +budget: +List<Nat>, taken: Nat) -> Nat:
+  match deferred:
+    case Nil{}:
+      frame_takes(fresh, budget, taken)
+    case Con{+h, +t}:
+      match budget:
+        case Nil{}:
+          taken
+        case Con{+cell, +bt}:
+          frame_takes_pair(t, fresh, bt, (taken + 1n : Nat))
+
+def frame_later_pair(deferred: +List<UiEvent>, fresh: +List<UiEvent>, +budget: +List<Nat>) -> Nat:
+  match deferred:
+    case Nil{}:
+      frame_later(fresh, budget)
+    case Con{+h, +t}:
+      match budget:
+        case Nil{}:
+          (1n + frame_later_pair(t, fresh, Nil{}) : Nat)
+        case Con{+cell, +bt}:
+          frame_later_pair(t, fresh, bt)
+
+def one_event() -> +List<UiEvent>:
+  Con{Ev{}, Nil{}}
+
+def two_events() -> +List<UiEvent>:
+  Con{Ev{}, Con{Ev{}, Nil{}}}
+
+def two_budget() -> +List<Nat>:
+  Con{0n, Con{0n, Nil{}}}
+
+def pair_total(+a: +List<UiEvent>, +b: +List<UiEvent>) -> Nat:
+  (event_count(a) + event_count(b) : Nat)
+
+def kept_plus_later_pair(+a: +List<UiEvent>, +b: +List<UiEvent>, +budget: +List<Nat>) -> Nat:
+  (frame_takes_pair(a, b, budget, 0n) + frame_later_pair(a, b, budget) : Nat)
+
+law ui_event_budget:
+  {frame_takes(Con{Ev{}, Con{Ev{}, Con{Ev{}, Nil{}}}}, Con{0n, Con{0n, Nil{}}}, 0n) == 2n : Nat}
+
+law ui_event_budget_no_drop:
+  {kept_plus_later_pair(one_event(), two_events(), two_budget()) ==
+   pair_total(one_event(), two_events()) : Nat}
+
+type StoredRoom is Data:
+  MkStoredRoom{name: Nat}
+
+type LiveRoom is Data:
+  MkLiveRoom{name: Nat}
+
+type ProviderSlot is Data:
+  NoProvider{}
+  WithProvider{room: LiveRoom}
+
+# A restored room seeds the model when no provider event exists yet; a
+# provider update always wins over the stored row.
+def merge_restored_room(stored: StoredRoom, slot: ProviderSlot) -> LiveRoom:
+  match stored:
+    case MkStoredRoom{name}:
+      match slot:
+        case NoProvider{}:
+          MkLiveRoom{name}
+        case WithProvider{room}:
+          room
+
+law rooms_restored_before_connect:
+  {merge_restored_room(MkStoredRoom{7n}, NoProvider{}) == MkLiveRoom{7n} : LiveRoom}
+
+law rooms_merge_provider_wins_newer:
+  {merge_restored_room(MkStoredRoom{7n}, WithProvider{MkLiveRoom{9n}}) == MkLiveRoom{9n} : LiveRoom}
+
+type NameSlot is Data:
+  NoName{}
+  HasName{name: Nat}
+
+# A backfilled room takes its name from the stored contact/push name, else the
+# room's last sender name, else the room id.
+def backfill_resolve(contact: NameSlot, sender: NameSlot, room: Nat) -> Nat:
+  match contact:
+    case HasName{name}:
+      name
+    case NoName{}:
+      match sender:
+        case HasName{name}:
+          name
+        case NoName{}:
+          room
+
+law rooms_backfill_from_messages:
+  {backfill_resolve(NoName{}, HasName{5n}, 9n) == 5n : Nat}
