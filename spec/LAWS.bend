@@ -1463,6 +1463,116 @@ law tray_total_zero_counts:
   {unread_total(Con{0n, Con{0n, Nil{}}}) == 0n : Nat}
 
 # ---------------------------------------------------------------------------
+# T-34: unread totals exclude muted and archived rooms
+# ---------------------------------------------------------------------------
+# A room's stored server unread still shows on its own row, but a muted room
+# never adds to the platform or All-chats total, and an archived room is
+# excluded from totals too. Rust counterpart: chat_core::unread_total_visible
+# (via RoomState::visible_unread_count), called from AppState::total_unread and
+# AppState::platform_unread.
+
+type RoomUnread is Data:
+  MkRoomUnread{muted: Bool, archived: Bool, count: Nat}
+
+def visible_unread(room: RoomUnread) -> Nat:
+  match room:
+    case MkRoomUnread{muted, archived, count}:
+      match muted:
+        case True{}:
+          0n
+        case False{}:
+          match archived:
+            case True{}:
+              0n
+            case False{}:
+              count
+
+def unread_visible_total(rooms: +List<RoomUnread>) -> Nat:
+  match rooms:
+    case Nil{}:
+      0n
+    case Con{+head, +tail}:
+      (visible_unread(head) + unread_visible_total(tail) : Nat)
+
+law unread_total_excludes_muted:
+  {unread_visible_total(Con{MkRoomUnread{True{}, False{}, 5n}, Nil{}}) == 0n : Nat}
+
+law unread_total_excludes_archived:
+  {unread_visible_total(Con{MkRoomUnread{False{}, True{}, 5n}, Nil{}}) == 0n : Nat}
+
+law unread_total_keeps_unmuted:
+  {unread_visible_total(Con{MkRoomUnread{False{}, False{}, 5n}, Nil{}}) == 5n : Nat}
+
+# Badge formatting is pure and total. A row badge shows at most 999 then
+# "999+"; the sidebar/All-chats badge is compact and caps at "99K+" so a
+# six-digit pill can never appear. Rust counterparts:
+# chat_core::row_badge_scale / badge_units_scale / badge_cap_rank, called from
+# row_badge_label / compact_badge_label.
+
+type BadgeScale is Data:
+  BadgeUnits{}
+  BadgeKilo{}
+
+def badge_units_choose(r: Cmp) -> BadgeScale:
+  match r:
+    case LT{}:
+      BadgeUnits{}
+    case _:
+      BadgeKilo{}
+
+def badge_units_scale(n: Nat) -> BadgeScale:
+  badge_units_choose(Nat.cmp(n, 1000n))
+
+def badge_cap_choose(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def badge_cap(n: Nat) -> Bool:
+  badge_cap_choose(Nat.cmp(n, 99000n))
+
+def badge_cap_rank(capped: Bool) -> Nat:
+  match capped:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+law unread_badge_units_below_1000:
+  {badge_units_scale(999n) == BadgeUnits{} : BadgeScale}
+
+law unread_badge_kilo_from_1000:
+  {badge_units_scale(1000n) == BadgeKilo{} : BadgeScale}
+
+law unread_badge_caps_at_99k:
+  {badge_cap(121891n) == True{} : Bool}
+
+type RowBadge is Data:
+  RowPlain{}
+  RowOverflow{}
+
+def row_badge_choose(r: Cmp) -> RowBadge:
+  match r:
+    case GT{}:
+      RowOverflow{}
+    case _:
+      RowPlain{}
+
+def row_badge_scale(n: Nat) -> RowBadge:
+  row_badge_choose(Nat.cmp(n, 999n))
+
+law unread_row_badge_plain:
+  {row_badge_scale(999n) == RowPlain{} : RowBadge}
+
+law unread_row_badge_capped:
+  {row_badge_scale(1000n) == RowOverflow{} : RowBadge}
+
+law unread_badge_monotonic:
+  {Nat.cmp(badge_cap_rank(badge_cap(1200n)), badge_cap_rank(badge_cap(121891n))) == LT{} : Cmp}
+
+# ---------------------------------------------------------------------------
 # T-6: Slack provider auth, reconnect backoff, rate limits, history bounds
 # ---------------------------------------------------------------------------
 # A Slack token from env/config decides auth: a token plus a reachable

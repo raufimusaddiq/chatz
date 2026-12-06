@@ -4,8 +4,9 @@
 
 use chat_core::{
     AppAction, AppState, AuthState, MessageContent, MessageId, PeerKind, Platform, ProviderEvent,
-    RoomId, SyncPhase, UnifiedMessage, advance_snapshot_watermark, next_unread_row, snapshot_unread,
-    snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for,
+    RoomId, SyncPhase, UnifiedMessage, advance_snapshot_watermark, compact_badge_label,
+    next_unread_row, row_badge_label, snapshot_unread, snapshot_watermark_accepts, sync_complete,
+    sync_done, sync_phase_for,
 };
 use provider_telegram::{DialogSnapshot, dialog_events, display_name};
 
@@ -38,6 +39,7 @@ fn main() {
             unread: 2,
             pinned: true,
             archived: false,
+            muted: false,
             preview: Some(String::from("hello")),
             last_timestamp: Some(10),
         },
@@ -48,6 +50,7 @@ fn main() {
             unread: 5,
             pinned: false,
             archived: true,
+            muted: false,
             preview: Some(String::from("Grace: PR is up")),
             last_timestamp: Some(20),
         },
@@ -88,6 +91,17 @@ fn main() {
     let group = RoomId::new("-2002");
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 2);
     assert_eq!(app.unread_count(Platform::Telegram, &group), 5);
+    // T-34: the archived room keeps its row count but adds nothing to totals.
+    assert_eq!(app.total_unread(), 2);
+    assert_eq!(app.platform_unread(Platform::Telegram), 2);
+    // Badge text: rows cap at 999+, sidebar counts stay compact and capped.
+    assert_eq!(row_badge_label(999), "999");
+    assert_eq!(row_badge_label(1000), "999+");
+    assert_eq!(compact_badge_label(999), "999");
+    assert_eq!(compact_badge_label(1200), "1.2K");
+    assert_eq!(compact_badge_label(12_000), "12K");
+    assert_eq!(compact_badge_label(121_891), "99K+");
+    assert_eq!(compact_badge_label(99_000), "99K+");
 
     // T-25 unread race: a snapshot stores the dialog's last-message watermark.
     // A live message at/behind it is already in the server count; a newer one
@@ -107,6 +121,7 @@ fn main() {
         unread: 2,
         pinned: true,
         archived: false,
+        muted: false,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(100),
@@ -136,6 +151,7 @@ fn main() {
         unread: 2,
         pinned: true,
         archived: false,
+        muted: false,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(105),
@@ -149,6 +165,7 @@ fn main() {
         unread: 99,
         pinned: true,
         archived: false,
+        muted: false,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(80),
@@ -162,6 +179,7 @@ fn main() {
         unread: 4,
         pinned: true,
         archived: false,
+        muted: false,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(120),
@@ -222,7 +240,10 @@ fn main() {
         total: Some(2),
     });
     let complete = app.sync_state(Platform::Telegram);
-    assert_eq!(complete.map(|state| state.phase()), Some(SyncPhase::UpToDate));
+    assert_eq!(
+        complete.map(|state| state.phase()),
+        Some(SyncPhase::UpToDate)
+    );
     assert_eq!(complete.map(|state| state.done()), Some(2));
 
     // UpToDate never regresses to Syncing (law sync_up_to_date_terminal).
@@ -233,7 +254,10 @@ fn main() {
         total: Some(10),
     });
     let terminal = app.sync_state(Platform::Telegram);
-    assert_eq!(terminal.map(|state| state.phase()), Some(SyncPhase::UpToDate));
+    assert_eq!(
+        terminal.map(|state| state.phase()),
+        Some(SyncPhase::UpToDate)
+    );
 
     println!("dialog_sync_smoke OK");
 }

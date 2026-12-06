@@ -5,9 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::model::{
-    MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
-};
+use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
 
 /// Which way a loaded page moves the RAM window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +88,10 @@ pub enum ProviderEvent {
         unread: u32,
         pinned: bool,
         archived: bool,
+        /// T-34: the dialog is muted. Muted chats keep a grey per-row count but
+        /// never add to platform/All-chats totals.
+        #[serde(default)]
+        muted: bool,
         peer_kind: PeerKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_preview: Option<String>,
@@ -174,6 +176,13 @@ pub enum AppAction {
     RoomOpened {
         platform: Platform,
         room_id: RoomId,
+    },
+    /// T-34: the user muted or unmuted one room. Muting changes only that
+    /// room's contribution to totals; its stored unread count is unchanged.
+    RoomMuted {
+        platform: Platform,
+        room_id: RoomId,
+        muted: bool,
     },
     /// Auth UI submitted one factor. `AppState::reduce` runs
     /// `auth::next_auth`, so the waiting-state machine has one mutation path.

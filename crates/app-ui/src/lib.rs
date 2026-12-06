@@ -21,10 +21,10 @@ use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, date_separator, exhausted_after_fetch, fetch_clears_guard, group_continues,
-    history_fetch_allowed, inbox_cmp, is_live_message, notifications_allowed, notify_decision,
-    notify_on_new_row, own_message_while_shifted, platform_status, seed_purge_needed, toast_body,
-    toast_preview, window_capacity,
+    burst_summary, compact_badge_label, date_separator, exhausted_after_fetch, fetch_clears_guard,
+    group_continues, history_fetch_allowed, inbox_cmp, is_live_message, notifications_allowed,
+    notify_decision, notify_on_new_row, own_message_while_shifted, platform_status,
+    row_badge_label, seed_purge_needed, toast_body, toast_preview, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -74,6 +74,16 @@ pub enum Screen {
     Settings,
 }
 
+/// T-34: which field a local validation error belongs to. Errors are only set
+/// after a submit attempt, never on first render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthField {
+    Username,
+    Password,
+    Code,
+    Cookies,
+}
+
 pub struct Ui {
     app: AppState,
     screen: Screen,
@@ -92,6 +102,12 @@ pub struct Ui {
     /// The Meta panel is showing the guided cookie import instead of the
     /// username/password form.
     auth_cookie_mode: bool,
+    /// T-34: reveal the Meta password field instead of masking it.
+    auth_reveal_password: bool,
+    /// T-34: a local "empty field" error, set only after a submit attempt.
+    auth_field_error: Option<(AuthField, &'static str)>,
+    /// T-34: the (platform, state) whose first field already got focus.
+    auth_focus_state: Option<(Platform, AuthState)>,
     /// Latest Meta challenge/failure detail (`challenge:totp`,
     /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
     auth_detail: Option<String>,
@@ -128,9 +144,6 @@ pub struct Ui {
     search_due: Option<Instant>,
     /// Muted rooms are silent; the tray can flip this while the window is away.
     muted: bool,
-    /// Rooms the demo seed marks as muted. Empty outside the debug dataset;
-    /// only a glyph in the room row reads it.
-    muted_rooms: BTreeSet<(Platform, RoomId)>,
     /// Pinned rooms sort to the top of the inbox. Empty outside the demo seed.
     pinned_rooms: BTreeSet<(Platform, RoomId)>,
     /// Per-platform live watermark: app start or the latest connect. Messages
@@ -294,6 +307,142 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
     }
 }
 
+/// T-34: sign-in and unread states for the headless screenshots. Debug-only
+/// demo data; release builds fall back to an empty main view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapScreen {
+    Main,
+    Welcome,
+    Settings,
+    IgSignIn,
+    IgError,
+    IgTwoFactor,
+    MsgSignIn,
+    LargeUnread,
+}
+
+pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
+    match snap {
+        SnapScreen::Main | SnapScreen::Welcome | SnapScreen::Settings => {
+            let screen = match snap {
+                SnapScreen::Welcome => Screen::Welcome,
+                SnapScreen::Settings => Screen::Settings,
+                _ => Screen::Main,
+            };
+            headless_spec_for(screen)
+        }
+        other => AppSpec::new("ChatMux", (1280.0, 800.0), snap_init(other), view),
+    }
+}
+
+fn snap_init(snap: SnapScreen) -> fn() -> Ui {
+    match snap {
+        SnapScreen::IgSignIn => headless_ig_init,
+        SnapScreen::IgError => headless_ig_error_init,
+        SnapScreen::IgTwoFactor => headless_ig_2fa_init,
+        SnapScreen::MsgSignIn => headless_msg_init,
+        SnapScreen::LargeUnread => headless_large_unread_init,
+        _ => headless_init,
+    }
+}
+
+fn headless_ig_init() -> Ui {
+    headless_snap_init(SnapScreen::IgSignIn)
+}
+
+fn headless_ig_error_init() -> Ui {
+    headless_snap_init(SnapScreen::IgError)
+}
+
+fn headless_ig_2fa_init() -> Ui {
+    headless_snap_init(SnapScreen::IgTwoFactor)
+}
+
+fn headless_msg_init() -> Ui {
+    headless_snap_init(SnapScreen::MsgSignIn)
+}
+
+fn headless_large_unread_init() -> Ui {
+    headless_snap_init(SnapScreen::LargeUnread)
+}
+
+fn headless_snap_init(snap: SnapScreen) -> Ui {
+    let mut ui = headless_init();
+    #[cfg(debug_assertions)]
+    {
+        ui.screen = Screen::Main;
+        match snap {
+            SnapScreen::IgSignIn => set_meta_snap(
+                &mut ui,
+                Platform::Instagram,
+                AuthState::WaitingForUsername,
+                None,
+            ),
+            SnapScreen::IgError => {
+                set_meta_snap(
+                    &mut ui,
+                    Platform::Instagram,
+                    AuthState::Error,
+                    Some("wrong_password"),
+                );
+                ui.auth_user.text = String::from("ada@example.com");
+            }
+            SnapScreen::IgTwoFactor => set_meta_snap(
+                &mut ui,
+                Platform::Instagram,
+                AuthState::WaitingForCode,
+                Some("challenge:totp"),
+            ),
+            SnapScreen::MsgSignIn => set_meta_snap(
+                &mut ui,
+                Platform::Messenger,
+                AuthState::WaitingForUsername,
+                None,
+            ),
+            SnapScreen::LargeUnread => {
+                let room_id = RoomId::new("tg-news");
+                ui.app.reduce(ProviderEvent::RoomUpserted {
+                    room: Room {
+                        id: room_id.clone(),
+                        platform: Platform::Telegram,
+                        name: String::from("Daily News"),
+                    },
+                });
+                ui.app.reduce(ProviderEvent::DialogUpserted {
+                    platform: Platform::Telegram,
+                    room_id,
+                    unread: 121_891,
+                    pinned: false,
+                    archived: false,
+                    muted: false,
+                    peer_kind: chat_core::PeerKind::Channel,
+                    last_preview: Some(String::from("Today's headlines")),
+                    last_timestamp: Some(now_ms()),
+                });
+                ui.active = Platform::Telegram;
+                ui.filter = None;
+            }
+            SnapScreen::Main | SnapScreen::Welcome | SnapScreen::Settings => {}
+        }
+    }
+    let _ = snap;
+    ui
+}
+
+#[cfg(debug_assertions)]
+fn set_meta_snap(ui: &mut Ui, platform: Platform, state: AuthState, detail: Option<&str>) {
+    ui.active = platform;
+    ui.selected = None;
+    ui.filter = Some(platform);
+    ui.auth_detail = detail.map(str::to_owned);
+    ui.app.reduce(ProviderEvent::AuthChanged {
+        platform,
+        state,
+        detail: detail.map(str::to_owned),
+        flow_id: None,
+    });
+}
+
 fn headless_welcome_init() -> Ui {
     let mut ui = headless_init();
     ui.screen = Screen::Welcome;
@@ -352,6 +501,9 @@ fn headless_init() -> Ui {
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
         auth_cookie_mode: false,
+        auth_reveal_password: false,
+        auth_field_error: None,
+        auth_focus_state: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events,
@@ -377,7 +529,6 @@ fn headless_init() -> Ui {
         search_error: None,
         search_due: None,
         muted: false,
-        muted_rooms: demo_muted_rooms(),
         pinned_rooms: demo_pinned_rooms(),
         live_since: BTreeMap::new(),
         window: None,
@@ -403,7 +554,7 @@ fn setup(_s: &mut Ui, waker: Waker) {
 
 /// Drains provider events and applies them through the single reducer. Runs
 /// between frames, never inside `view`.
-fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
+fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
     // Backstop: a provider that never answers settles as a timeout.
@@ -561,6 +712,8 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             s.auth_input.set_caret(0);
             s.auth_user.text.clear();
             s.auth_user.set_caret(0);
+            s.auth_field_error = None;
+            s.auth_reveal_password = false;
             if *state == AuthState::Connected {
                 s.auth_cookie_mode = false;
             }
@@ -619,10 +772,9 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                         message.is_from_me(),
                         active,
                         s.muted
-                            || s.muted_rooms.contains(&(
-                                message.platform(),
-                                message.room_id().clone(),
-                            )),
+                            || s.app
+                                .room(message.platform(), message.room_id())
+                                .is_some_and(|room| room.is_muted()),
                         live,
                         is_new,
                     ),
@@ -644,8 +796,44 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         changed = true;
     }
     show_notifications(&s.app, s.settings, &eligible);
+    focus_auth_input(s, tx);
     publish_unread(s);
     changed
+}
+
+/// T-34: put focus on the first field of a sign-in form once per state, so the
+/// user can type without clicking.
+fn focus_auth_input(s: &mut Ui, tx: &mut Tx) {
+    let platform = s.active;
+    if !matches!(
+        platform,
+        Platform::Instagram | Platform::Messenger | Platform::Telegram
+    ) {
+        return;
+    }
+    let state = s.app.auth_state(platform);
+    if s.auth_focus_state == Some((platform, state)) {
+        return;
+    }
+    s.auth_focus_state = Some((platform, state));
+    let key = match platform {
+        Platform::Telegram => {
+            if state == AuthState::Connected {
+                None
+            } else {
+                Some(String::from("auth-input"))
+            }
+        }
+        _ => match state {
+            AuthState::Connected | AuthState::WaitingForQr | AuthState::Submitting => None,
+            AuthState::WaitingForCode => Some(format!("{}-code-input", platform.as_str())),
+            AuthState::WaitingForCookies => Some(format!("{}-cookie-input", platform.as_str())),
+            _ => Some(format!("{}-user-input", platform.as_str())),
+        },
+    };
+    if let Some(key) = key {
+        tx.focus_when_shown(key, false);
+    }
 }
 
 /// Shows at most `INDIVIDUAL_TOASTS` individual toasts and collapses the rest
@@ -778,6 +966,9 @@ fn init() -> Ui {
         auth_input: TextEdit::new(""),
         auth_user: TextEdit::new(""),
         auth_cookie_mode: false,
+        auth_reveal_password: false,
+        auth_field_error: None,
+        auth_focus_state: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events: event_rx,
@@ -803,7 +994,6 @@ fn init() -> Ui {
         search_error: None,
         search_due: None,
         muted: false,
-        muted_rooms: BTreeSet::new(),
         pinned_rooms: BTreeSet::new(),
         live_since: BTreeMap::new(),
         window: None,
@@ -1427,18 +1617,6 @@ fn seed_state() -> AppState {
     #[cfg(not(debug_assertions))]
     {
         AppState::default()
-    }
-}
-
-/// Muted demo rooms are a screenshot detail; production has none.
-fn demo_muted_rooms() -> BTreeSet<(Platform, RoomId)> {
-    #[cfg(debug_assertions)]
-    {
-        demo::muted_rooms()
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        BTreeSet::new()
     }
 }
 
@@ -2325,7 +2503,7 @@ fn all_chats_filter(s: &Ui, t: Theme) -> El {
                 .color(if active { t.text } else { t.text_secondary })
                 .grow(1.0),
         )
-        .child(unread_badge(unread, t))
+        .child(unread_badge(unread, t, false, true))
 }
 
 /// One platform filter: name, unread count and the T-26 status line.
@@ -2363,7 +2541,7 @@ fn platform_filter(s: &Ui, t: Theme, platform: Platform) -> El {
                         .color(if active { t.text } else { t.text_secondary })
                         .grow(1.0),
                 )
-                .child(unread_badge(unread, t)),
+                .child(unread_badge(unread, t, false, true)),
         )
         .child(
             row()
@@ -2397,11 +2575,7 @@ fn select_filter(s: &mut Ui, filter: Option<Platform>) {
 }
 
 fn platform_unread(app: &AppState, platform: Platform) -> u32 {
-    app.rooms()
-        .filter(|room| room.platform == platform)
-        .fold(0_u32, |sum, room| {
-            sum.saturating_add(app.unread_count(room.platform, &room.id))
-        })
+    app.platform_unread(platform)
 }
 
 /// One inbox row, already resolved to everything the row draws.
@@ -2434,7 +2608,10 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
                 preview,
                 unread: s.app.unread_count(room.platform, &room.id),
                 pinned: s.pinned_rooms.contains(&(room.platform, room.id.clone())),
-                muted: s.muted_rooms.contains(&(room.platform, room.id.clone())),
+                muted: s
+                    .app
+                    .room(room.platform, &room.id)
+                    .is_some_and(chat_core::RoomState::is_muted),
             }
         })
         .collect();
@@ -2489,13 +2666,7 @@ fn room_list(s: &Ui, t: Theme) -> El {
         let now = now_ms();
         let keys: Vec<String> = entries
             .iter()
-            .map(|entry| {
-                format!(
-                    "room-{}-{}",
-                    entry.room.platform.as_str(),
-                    entry.room.id
-                )
-            })
+            .map(|entry| format!("room-{}-{}", entry.room.platform.as_str(), entry.room.id))
             .collect();
         let rows = entries;
         col()
@@ -2508,9 +2679,10 @@ fn room_list(s: &Ui, t: Theme) -> El {
             .virtual_rows(
                 rows.len(),
                 64.0,
-                move |_s: &Ui, i| keys.get(i).map_or(Cow::Borrowed("room"), |key| {
-                    Cow::Owned(key.clone())
-                }),
+                move |_s: &Ui, i| {
+                    keys.get(i)
+                        .map_or(Cow::Borrowed("room"), |key| Cow::Owned(key.clone()))
+                },
                 move |s: &Ui, i| {
                     let Some(entry) = rows.get(i) else {
                         return el();
@@ -2590,6 +2762,8 @@ fn clear_search(s: &mut Ui) -> bool {
 }
 
 /// Empty inbox for the current filter, with a sign-in action when signed out.
+/// Empty inbox for the current filter. It points at the one sign-in surface in
+/// the main pane instead of offering a second, differently-behaving button.
 fn empty_chats(s: &Ui, t: Theme) -> El {
     let signed_out = match s.filter {
         Some(platform) => s.app.auth_state(platform) != AuthState::Connected,
@@ -2605,29 +2779,20 @@ fn empty_chats(s: &Ui, t: Theme) -> El {
         .gap(space::S2)
         .child(text("No chats yet").font(type_::TITLE).color(t.text));
     if signed_out {
+        let pointer = match s.filter {
+            Some(platform) => format!(
+                "Sign in to {} from the panel in the main pane.",
+                platform_label(platform)
+            ),
+            None => String::from(
+                "Pick a platform on the left, then sign in from its panel in the main pane.",
+            ),
+        };
         card = card.child(
-            text("Sign in to load your chats.")
+            text(pointer)
                 .font(type_::LABEL)
                 .color(t.text_secondary)
                 .wrap(),
-        );
-        let target = s.filter;
-        card = card.child(
-            row()
-                .key("empty-signin")
-                .role("button")
-                .label("Sign in")
-                .h(32.0)
-                .px(14.0)
-                .center()
-                .radius(radius::MD)
-                .fill(tok::accent(0, true))
-                .hover(t.hover)
-                .on_press(move |s: &mut Ui| match target {
-                    Some(platform) => begin_sign_in(s, platform),
-                    None => s.screen = Screen::Welcome,
-                })
-                .child(text("Sign in").font(type_::LABEL).color(rune::Color::WHITE)),
         );
     }
     card
@@ -2640,7 +2805,8 @@ fn search_box(s: &Ui, t: Theme) -> El {
         .px(space::S2)
         .pb(space::S2)
         .child(
-            row().key("search-shell")
+            row()
+                .key("search-shell")
                 .w_full()
                 .h(34.0)
                 .px(space::S2)
@@ -2672,7 +2838,8 @@ fn search_box(s: &Ui, t: Theme) -> El {
                 .child(if s.search.text.is_empty() {
                     el()
                 } else {
-                    row().key("search-clear")
+                    row()
+                        .key("search-clear")
                         .role("button")
                         .label("Clear search")
                         .size(18.0, 18.0)
@@ -2860,7 +3027,7 @@ fn room_row(s: &Ui, entry: &InboxEntry, t: Theme, now: i64) -> El {
                         .color(t.text_secondary),
                 )
                 .child(if entry.unread > 0 {
-                    unread_badge(entry.unread, t)
+                    unread_badge(entry.unread, t, entry.muted, false)
                 } else if entry.pinned {
                     text("pinned")
                         .font(TextStyle::new(9.0, 500.0))
@@ -2871,21 +3038,36 @@ fn room_row(s: &Ui, entry: &InboxEntry, t: Theme, now: i64) -> El {
         )
 }
 
-fn unread_badge(unread: u32, _t: Theme) -> El {
+/// One unread pill. `compact` picks the sidebar/All-chats format (1.2K,
+/// 99K+); otherwise it is a per-row count capped at 999+. Muted rows are grey.
+fn unread_badge(unread: u32, t: Theme, muted: bool, compact: bool) -> El {
     if unread == 0 {
         return el();
     }
+    let label = if compact {
+        compact_badge_label(unread)
+    } else {
+        row_badge_label(unread)
+    };
     row()
         .key("unread")
         .h(18.0)
         .px(6.0)
         .center()
         .radius(9.0)
-        .fill(tok::accent(0, true))
+        .fill(if muted {
+            t.control_off
+        } else {
+            tok::accent(0, true)
+        })
         .child(
-            text(unread.to_string())
+            text(label)
                 .font(TextStyle::new(10.0, 600.0))
-                .color(rune::Color::WHITE),
+                .color(if muted {
+                    t.text_secondary
+                } else {
+                    rune::Color::WHITE
+                }),
         )
 }
 
@@ -3062,9 +3244,15 @@ fn full_date(timestamp: i64) -> String {
 }
 
 fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
-    if !s.muted_rooms.remove(&key) {
-        s.muted_rooms.insert(key);
-    }
+    let muted = s
+        .app
+        .room(key.0, &key.1)
+        .is_some_and(chat_core::RoomState::is_muted);
+    s.app.reduce(AppAction::RoomMuted {
+        platform: key.0,
+        room_id: key.1,
+        muted: !muted,
+    });
 }
 
 fn ensure_whatsapp(s: &mut Ui) {
@@ -3267,8 +3455,8 @@ fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
             col().w_full().grow(1.0).center().child(
                 col()
                     .key("wa-auth-panel")
-                    .w(440.0)
-                    .padding(16.0)
+                    .w(460.0)
+                    .padding(20.0)
                     .gap(space::S3)
                     .radius(radius::LG)
                     .fill(t.card)
@@ -3302,6 +3490,9 @@ fn meta_detail_text(detail: Option<&str>) -> Option<String> {
         "unsupported" => String::from(
             "Meta requires a captcha, passkey or checkpoint this client cannot complete. Use the guided cookie fallback below.",
         ),
+        value if value.starts_with("checkpoint") => String::from(
+            "Meta needs an extra security check before this account can sign in. Approve it in the official app, or use the cookie fallback below.",
+        ),
         "network" => String::from("The connection failed. Check your network and try again."),
         value if value.starts_with("rate_limited") => {
             let seconds = value.strip_prefix("rate_limited:").unwrap_or("60");
@@ -3311,6 +3502,42 @@ fn meta_detail_text(detail: Option<&str>) -> Option<String> {
         }
         _ => detail.to_owned(),
     })
+}
+
+fn auth_label(label: &'static str, t: Theme) -> El {
+    text(label)
+        .font(TextStyle::new(10.5, 550.0))
+        .color(t.text_secondary)
+}
+
+fn auth_field_error(s: &Ui, field: AuthField) -> El {
+    match s.auth_field_error {
+        Some((current, message)) if current == field => text(message)
+            .font(type_::LABEL)
+            .color(tok::accent(2, true))
+            .wrap(),
+        _ => el(),
+    }
+}
+
+fn platform_mark(platform: Platform) -> El {
+    row()
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .center()
+        .fill(platform_accent(platform))
+        .child(
+            text(platform_short(platform))
+                .font(TextStyle::new(11.5, 700.0))
+                .color(rune::Color::WHITE),
+        )
+}
+
+fn spinner(t: Theme) -> El {
+    text("◌")
+        .font(TextStyle::new(14.0, 600.0))
+        .color(t.text_secondary)
+        .looping(rune::LoopSpec::rotation(0.9))
 }
 
 fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
@@ -3327,10 +3554,15 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
         state == AuthState::WaitingForCode && s.auth_detail.as_deref() == Some("challenge:approve");
     let code_view = state == AuthState::WaitingForCode && !approve;
     let submitting = state == AuthState::Submitting;
+    let cooldown = s
+        .meta_cooldown
+        .get(&platform)
+        .copied()
+        .is_some_and(|until| !provider_sidecar::meta_retry_allowed(now_ms(), until));
     let (title, hint) = match state {
         AuthState::WaitingForUsername => (
             "Sign in with your password",
-            "Enter the username/email and password for this account. The password is used once, zeroized, and never stored.",
+            "Use the username/email and password for this account. The password is used once, zeroized, and never stored.",
         ),
         AuthState::WaitingForPassword => (
             "Enter your password",
@@ -3338,11 +3570,11 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
         ),
         AuthState::WaitingForCode => (
             "Two-factor verification",
-            "Finish the challenge Meta asked for. A wrong code is not retried automatically.",
+            "Enter the 6-digit code from your authenticator app or SMS.",
         ),
         AuthState::WaitingForCookies => (
             "Import session cookies",
-            "Paste a Cookie header, cookies.txt, a JSON export, or a Copy as cURL command. Files are never read from your browser profile.",
+            "Paste a Cookie header, cookies.txt, a JSON export, or a Copy as cURL command.",
         ),
         AuthState::Submitting => (
             "Signing in",
@@ -3361,13 +3593,26 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
     };
     let mut panel = col()
         .key(format!("{}-auth-panel", platform.as_str()))
-        .w(440.0)
-        .padding(16.0)
+        .w(460.0)
+        .padding(20.0)
         .gap(space::S3)
         .radius(radius::LG)
         .fill(t.card)
         .border(1.0, t.card_border)
-        .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+        .child(
+            row()
+                .w_full()
+                .gap(space::S2)
+                .center_y()
+                .child(platform_mark(platform))
+                .child(
+                    text(title.to_owned())
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        )
         .child(
             text(hint.to_owned())
                 .font(type_::LABEL)
@@ -3378,23 +3623,36 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
             row()
                 .key(format!("{}-tos-warning", platform.as_str()))
                 .w_full()
+                .min_w(0.0)
+                .gap(space::S2)
                 .padding(10.0)
                 .radius(radius::MD)
-                .fill(tok::accent(2, true).alpha(0.15))
+                .fill(tok::accent(3, true).alpha(0.12))
+                .child(
+                    text("!")
+                        .font(TextStyle::new(11.5, 700.0))
+                        .color(tok::accent(3, true)),
+                )
                 .child(
                     text("Unofficial client: Meta may flag, rate-limit or ban accounts using it. Enable 2FA and use a dedicated account.")
                         .font(type_::LABEL)
-                        .color(tok::accent(2, true))
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .wrap(),
                 ),
         );
     if let Some(detail) = detail {
-        panel = panel.child(
-            text(detail)
-                .font(type_::LABEL)
-                .color(tok::accent(2, true))
-                .wrap(),
-        );
+        let color = if s
+            .auth_detail
+            .as_deref()
+            .is_some_and(|value| value.starts_with("challenge:"))
+        {
+            t.text_secondary
+        } else {
+            tok::accent(2, true)
+        };
+        panel = panel.child(text(detail).font(type_::LABEL).color(color).wrap());
     }
     if let Some(until) = s.meta_cooldown.get(&platform).copied()
         && !provider_sidecar::meta_retry_allowed(now_ms(), until)
@@ -3408,18 +3666,23 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
     }
     if submitting {
         panel = panel.child(
-            text("Waiting for Meta...")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            row().gap(space::S2).center_y().child(spinner(t)).child(
+                text("Waiting for Meta…")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
         );
     } else if approve {
         panel = panel.child(
-            text("Waiting for approval on your other device...")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            row().gap(space::S2).center_y().child(spinner(t)).child(
+                text("Waiting for approval on your other device…")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
         );
     } else if code_view {
         panel = panel
+            .child(auth_label("Code from authenticator app or SMS", t))
             .child(
                 el().key(format!("{}-code-shell", platform.as_str()))
                     .w_full()
@@ -3433,23 +3696,42 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                         text_input(&s.auth_input, type_::BODY)
                             .key(format!("{}-code-input", platform.as_str()))
                             .w_full()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .single_line()
                             .secure()
                             .label("Verification code")
+                            .placeholder("6-digit code", t.text_secondary)
                             .color(t.text)
-                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_edit(|s: &mut Ui| {
+                                s.auth_field_error = None;
+                                &mut s.auth_input
+                            })
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(meta_submit_button(platform, "Submit code", t, true));
+            .child(auth_field_error(s, AuthField::Code))
+            .child(meta_submit_button(
+                platform,
+                "Submit code",
+                t,
+                !s.auth_input.text.trim().is_empty() && !cooldown,
+            ));
     } else if cookie_view {
         panel = panel
+            .child(
+                text("In your browser, copy the cookies.txt export or use Copy as cURL from the Network tab. Files are never read from your browser profile.")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
             .child(
                 text("Required cookies: Instagram sessionid, csrftoken, ds_user_id; Messenger xs, c_user, datr.")
                     .font(type_::LABEL)
                     .color(t.text_secondary)
                     .wrap(),
             )
+            .child(auth_label("Cookie header, cookies.txt, JSON or cURL", t))
             .child(
                 el().key(format!("{}-cookie-shell", platform.as_str()))
                     .w_full()
@@ -3463,18 +3745,32 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                         text_input(&s.auth_input, type_::BODY)
                             .key(format!("{}-cookie-input", platform.as_str()))
                             .w_full()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .single_line()
                             .secure()
                             .label("Cookie header, cookies.txt, JSON or cURL")
                             .color(t.text)
-                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_edit(|s: &mut Ui| {
+                                s.auth_field_error = None;
+                                &mut s.auth_input
+                            })
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(meta_submit_button(platform, "Use cookies", t, state != AuthState::Submitting))
+            .child(auth_field_error(s, AuthField::Cookies))
+            .child(meta_submit_button(
+                platform,
+                "Use cookies",
+                t,
+                !s.auth_input.text.trim().is_empty() && !cooldown,
+            ))
             .child(meta_toggle_button("Use password instead", t));
     } else if state != AuthState::Connected {
+        let username = !s.auth_user.text.trim().is_empty();
+        let password = !s.auth_input.text.trim().is_empty();
         panel = panel
+            .child(auth_label("Username, email or phone", t))
             .child(
                 el().key(format!("{}-user-shell", platform.as_str()))
                     .w_full()
@@ -3488,18 +3784,28 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                         text_input(&s.auth_user, type_::BODY)
                             .key(format!("{}-user-input", platform.as_str()))
                             .w_full()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .single_line()
-                            .label("Username or email")
+                            .label("Username, email or phone")
+                            .placeholder("Username, email or phone", t.text_secondary)
                             .color(t.text)
-                            .on_edit(|s: &mut Ui| &mut s.auth_user)
+                            .on_edit(|s: &mut Ui| {
+                                s.auth_field_error = None;
+                                &mut s.auth_user
+                            })
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
+            .child(auth_field_error(s, AuthField::Username))
+            .child(auth_label("Password", t))
             .child(
-                el().key(format!("{}-password-shell", platform.as_str()))
+                row()
+                    .key(format!("{}-password-shell", platform.as_str()))
                     .w_full()
                     .h(38.0)
                     .px(space::S3)
+                    .gap(space::S2)
                     .center_y()
                     .radius(radius::MD)
                     .fill(t.bg)
@@ -3508,19 +3814,52 @@ fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                         text_input(&s.auth_input, type_::BODY)
                             .key(format!("{}-password-input", platform.as_str()))
                             .w_full()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .single_line()
                             .secure()
+                            .revealed(s.auth_reveal_password)
                             .label("Password")
+                            .placeholder("Password", t.text_secondary)
                             .color(t.text)
-                            .on_edit(|s: &mut Ui| &mut s.auth_input)
+                            .on_edit(|s: &mut Ui| {
+                                s.auth_field_error = None;
+                                &mut s.auth_input
+                            })
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
+                    )
+                    .child(
+                        row()
+                            .key(format!("{}-password-reveal", platform.as_str()))
+                            .role("button")
+                            .label(if s.auth_reveal_password {
+                                "Hide password"
+                            } else {
+                                "Show password"
+                            })
+                            .h(24.0)
+                            .px(8.0)
+                            .center()
+                            .radius(radius::MD)
+                            .hover(t.hover)
+                            .on_press(|s: &mut Ui| s.auth_reveal_password = !s.auth_reveal_password)
+                            .child(
+                                text(if s.auth_reveal_password {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                })
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(t.text_secondary),
+                            ),
                     ),
             )
+            .child(auth_field_error(s, AuthField::Password))
             .child(meta_submit_button(
                 platform,
                 "Sign in",
                 t,
-                provider_sidecar::meta_start_allowed(state),
+                username && password && provider_sidecar::meta_start_allowed(state) && !cooldown,
             ))
             .child(meta_toggle_button("Use cookies instead", t));
     }
@@ -3581,6 +3920,8 @@ fn meta_toggle_button(label: &'static str, t: Theme) -> El {
         .on_press(|s: &mut Ui| {
             s.auth_cookie_mode = !s.auth_cookie_mode;
             s.auth_detail = None;
+            s.auth_field_error = None;
+            s.auth_reveal_password = false;
             s.auth_input.text.clear();
             s.auth_input.set_caret(0);
         })
@@ -3697,6 +4038,33 @@ fn telegram_auth_area(s: &Ui, t: Theme) -> El {
         hint
     };
     let field = auth_field_label(state);
+    let submitting = state == AuthState::Submitting;
+    let can_submit = !submitting
+        && !matches!(
+            state,
+            AuthState::Connected
+                | AuthState::WaitingForQr
+                | AuthState::WaitingForUsername
+                | AuthState::WaitingForCookies
+        )
+        && !s.auth_input.text.trim().is_empty();
+    let mut input = text_input(&s.auth_input, type_::BODY)
+        .key("auth-input")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .single_line()
+        .label(field)
+        .placeholder(field, t.text_secondary)
+        .color(t.text)
+        .on_edit(|s: &mut Ui| {
+            s.auth_field_error = None;
+            &mut s.auth_input
+        })
+        .on_submit(|s: &mut Ui, _tx| submit_auth(s));
+    if state == AuthState::WaitingForPassword {
+        input = input.secure().revealed(s.auth_reveal_password);
+    }
     col()
         .key("chat")
         .h_full()
@@ -3719,19 +4087,33 @@ fn telegram_auth_area(s: &Ui, t: Theme) -> El {
             col().w_full().grow(1.0).center().child(
                 col()
                     .key("auth-panel")
-                    .w(440.0)
-                    .padding(16.0)
+                    .w(460.0)
+                    .padding(20.0)
                     .gap(space::S3)
                     .radius(radius::LG)
                     .fill(t.card)
                     .border(1.0, t.card_border)
-                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(space::S2)
+                            .center_y()
+                            .child(platform_mark(Platform::Telegram))
+                            .child(
+                                text(title.to_owned())
+                                    .font(type_::TITLE)
+                                    .color(t.text)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    )
                     .child(
                         text(hint.to_owned())
                             .font(type_::LABEL)
                             .color(t.text_secondary)
                             .wrap(),
                     )
+                    .child(auth_label(field, t))
                     .child(
                         el().key("auth-input-shell")
                             .w_full()
@@ -3741,34 +4123,36 @@ fn telegram_auth_area(s: &Ui, t: Theme) -> El {
                             .radius(radius::MD)
                             .fill(t.bg)
                             .border(1.0, t.card_border)
-                            .child(
-                                text_input(&s.auth_input, type_::BODY)
-                                    .key("auth-input")
-                                    .w_full()
-                                    .single_line()
-                                    .label(field)
-                                    .color(t.text)
-                                    .on_edit(|s: &mut Ui| &mut s.auth_input)
-                                    .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
-                            ),
+                            .child(input),
                     )
-                    .child(
-                        row()
+                    .child(if submitting {
+                        row().gap(space::S2).center_y().child(spinner(t)).child(
+                            text("Signing in…")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        )
+                    } else {
+                        let mut button = row()
                             .key("auth-submit")
                             .role("button")
                             .label("Continue")
                             .h(38.0)
                             .center()
                             .radius(radius::MD)
-                            .fill(tok::accent(0, true))
-                            .hover(t.hover)
-                            .on_press(submit_auth)
-                            .child(
-                                text("Continue")
-                                    .font(type_::LABEL)
-                                    .color(rune::Color::WHITE),
-                            ),
-                    ),
+                            .fill(if can_submit {
+                                tok::accent(0, true)
+                            } else {
+                                t.control_off
+                            });
+                        if can_submit {
+                            button = button.hover(t.hover).on_press(submit_auth);
+                        }
+                        button.child(text("Continue").font(type_::LABEL).color(if can_submit {
+                            rune::Color::WHITE
+                        } else {
+                            t.text_secondary
+                        }))
+                    }),
             ),
         )
 }
@@ -3781,7 +4165,7 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
         ),
         AuthState::WaitingForCode => (
             "Enter the login code",
-            "Telegram sent a code to your other devices or by SMS.",
+            "Enter the 6-digit code Telegram sent to your other devices or by SMS.",
         ),
         AuthState::WaitingForPassword => (
             "Two-factor password",
@@ -3800,10 +4184,10 @@ fn auth_copy(state: AuthState) -> (&'static str, &'static str) {
             "Telegram disconnected",
             "Enter your phone number to reconnect.",
         ),
-        AuthState::WaitingForQr
-        | AuthState::WaitingForUsername
-        | AuthState::Submitting
-        | AuthState::Connected => ("Telegram", "Not waiting for auth input."),
+        AuthState::WaitingForQr | AuthState::WaitingForUsername | AuthState::Connected => {
+            ("Telegram", "Not waiting for auth input.")
+        }
+        AuthState::Submitting => ("Signing in", "Finishing Telegram sign-in…"),
         AuthState::WaitingForCookies => ("Instagram", "Paste session cookies."),
     }
 }
@@ -4129,7 +4513,10 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
             };
             // Mute lives in the room header (T-27), out of the list toolbar.
             let mute_key = (room.platform, room.id.clone());
-            let muted = s.muted_rooms.contains(&mute_key);
+            let muted = s
+                .app
+                .room(room.platform, &room.id)
+                .is_some_and(chat_core::RoomState::is_muted);
             let mute = row()
                 .key("mute-room")
                 .role("button")
@@ -4653,12 +5040,38 @@ fn send_text_to(s: &mut Ui, platform: Platform, room_id: RoomId, body: &str) -> 
 
 fn submit_auth(s: &mut Ui) {
     let mut body = s.auth_input.text.trim().to_owned();
-    if body.is_empty() {
-        return;
-    }
     if matches!(s.active, Platform::Instagram | Platform::Messenger) {
         let platform = s.active;
         let state = s.app.auth_state(platform);
+        let unsupported = state == AuthState::Error
+            && s.auth_detail
+                .as_deref()
+                .is_some_and(|detail| detail == "unsupported");
+        let cookie_mode =
+            s.auth_cookie_mode || state == AuthState::WaitingForCookies || unsupported;
+        // T-34: validation errors appear only after a submit attempt, next to
+        // the field that still needs input.
+        if state == AuthState::WaitingForCode {
+            if body.is_empty() {
+                s.auth_field_error = Some((AuthField::Code, "Enter the 6-digit code."));
+                return;
+            }
+        } else if cookie_mode {
+            if body.is_empty() {
+                s.auth_field_error = Some((AuthField::Cookies, "Paste the cookie values."));
+                return;
+            }
+        } else {
+            if s.auth_user.text.trim().is_empty() {
+                s.auth_field_error =
+                    Some((AuthField::Username, "Enter your username, email or phone."));
+                return;
+            }
+            if body.is_empty() {
+                s.auth_field_error = Some((AuthField::Password, "Enter your password."));
+                return;
+            }
+        }
         // In-flight login/challenge states reject a new login_start. Code and
         // cookie submits are separate actions and stay allowed.
         if !matches!(
@@ -4681,12 +5094,6 @@ fn submit_auth(s: &mut Ui) {
         if platform == Platform::Messenger && s.messenger.is_none() {
             ensure_messenger(s);
         }
-        let unsupported = state == AuthState::Error
-            && s.auth_detail
-                .as_deref()
-                .is_some_and(|detail| detail == "unsupported");
-        let cookie_mode =
-            s.auth_cookie_mode || state == AuthState::WaitingForCookies || unsupported;
         let outcome = match (platform, state) {
             (Platform::Instagram, AuthState::WaitingForCode) => s
                 .instagram
@@ -4722,6 +5129,7 @@ fn submit_auth(s: &mut Ui) {
             send_auth_error(s, platform, &error.to_string());
         }
         body.zeroize();
+        s.auth_field_error = None;
         s.auth_input.text.clear();
         s.auth_input.set_caret(0);
         s.auth_user.text.clear();
@@ -4730,6 +5138,9 @@ fn submit_auth(s: &mut Ui) {
         return;
     }
     if s.telegram.is_none() {
+        return;
+    }
+    if body.is_empty() {
         return;
     }
     let input = match s.app.auth_state(Platform::Telegram) {
