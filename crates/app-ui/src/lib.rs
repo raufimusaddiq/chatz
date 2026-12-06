@@ -84,6 +84,10 @@ enum AuthField {
     Cookies,
 }
 
+/// T-34: everything that identifies the sign-in surface. A change clears the
+/// shared secret fields and re-masks them.
+type AuthContext = (Platform, Option<Platform>, Screen, AuthState);
+
 pub struct Ui {
     app: AppState,
     screen: Screen,
@@ -110,7 +114,7 @@ pub struct Ui {
     auth_focus_state: Option<(Platform, AuthState)>,
     /// T-34: fingerprint of the sign-in surface. Any change zeroizes the
     /// shared secret fields and re-masks them.
-    auth_context: Option<(Platform, Option<Platform>, Screen, AuthState)>,
+    auth_context: Option<AuthContext>,
     /// Latest Meta challenge/failure detail (`challenge:totp`,
     /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
     auth_detail: Option<String>,
@@ -797,16 +801,33 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     }
     show_notifications(&s.app, s.settings, &eligible);
     focus_auth_input(s, tx);
+    arm_mute_expiry_tick(s, tx);
     publish_unread(s);
     changed
 }
 
-/// T-34: pure mirror of the `auth_secret_cleared_on_switch` law. Any change of
-/// platform, filter, screen or auth step clears the shared secret fields.
+/// T-34: a mute end must refresh the tray total even when nothing else emits.
+/// Ask Rune for one wake at the earliest expiry, clamped to 1 s..1 h so a huge
+/// or slightly-past timestamp can neither spin nor sleep forever. Every poll
+/// re-arms, so the next active mute is picked up after this one fires.
+fn arm_mute_expiry_tick(s: &Ui, tx: &mut Tx) {
+    let now = now_ms();
+    if let Some(until) = s.app.next_mute_expiry(now) {
+        let delta = until.saturating_sub(now).clamp(1_000, 3_600_000);
+        tx.wake_after(Duration::from_millis(
+            u64::try_from(delta).unwrap_or(3_600_000),
+        ));
+    }
+}
+
+/// T-34: pure mirror of the `auth_secret_cleared_on_switch` law. A changed
+/// sign-in context clears the shared secret fields; an unchanged one keeps the
+/// draft (and its reveal state).
 ///
 /// LAW: auth_secret_cleared_on_switch
-fn auth_secret_cleared(context_changed: bool) -> bool {
-    context_changed
+/// LAW: auth_secret_kept_on_same
+fn auth_secret_cleared(old: AuthContext, new: AuthContext) -> bool {
+    old != new
 }
 
 /// Zeroize both text models and drop the reveal state. Called on every sign-in
@@ -821,13 +842,16 @@ fn clear_auth_secrets(s: &mut Ui) {
 }
 
 fn sync_auth_context(s: &mut Ui) {
-    let current = (
+    let current: AuthContext = (
         s.active,
         s.filter,
         s.screen,
         s.app.auth_state(s.active),
     );
-    if auth_secret_cleared(s.auth_context != Some(current)) {
+    let cleared = s
+        .auth_context
+        .is_none_or(|old| auth_secret_cleared(old, current));
+    if cleared {
         clear_auth_secrets(s);
     }
     s.auth_context = Some(current);

@@ -1524,17 +1524,54 @@ law unread_total_keeps_unmuted:
 
 # A shared sign-in field must be zeroized and re-masked whenever the platform,
 # filter, screen or auth step changes, so one platform's secret can never be
-# read from another. Rust counterpart: app_ui::auth_secret_cleared, called from
-# sync_auth_context in poll.
-def auth_secret_cleared(context_changed: Bool) -> Bool:
-  match context_changed:
-    case True{}:
+# read from another. An unchanged context keeps the draft. Rust counterpart:
+# app_ui::auth_secret_cleared(old, new), called from sync_auth_context in poll.
+
+type AuthContext is Data:
+  MkAuthContext{platform: Nat, filter: Nat, screen: Nat, step: Nat}
+
+def nat_eq_cmp(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
       True{}
+    case _:
+      False{}
+
+def nat_eq(a: Nat, b: Nat) -> Bool:
+  nat_eq_cmp(Nat.cmp(a, b))
+
+def bool_and(a: Bool, b: Bool) -> Bool:
+  match a:
+    case True{}:
+      b
     case False{}:
       False{}
 
+def auth_context_equal(a: AuthContext, b: AuthContext) -> Bool:
+  match a:
+    case MkAuthContext{p1, f1, s1, t1}:
+      match b:
+        case MkAuthContext{p2, f2, s2, t2}:
+          bool_and(
+            nat_eq(p1, p2),
+            bool_and(nat_eq(f1, f2), bool_and(nat_eq(s1, s2), nat_eq(t1, t2)))
+          )
+
+def bool_not(a: Bool) -> Bool:
+  match a:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def auth_secret_cleared(old: AuthContext, new: AuthContext) -> Bool:
+  bool_not(auth_context_equal(old, new))
+
 law auth_secret_cleared_on_switch:
-  {auth_secret_cleared(True{}) == True{} : Bool}
+  {auth_secret_cleared(MkAuthContext{1n, 2n, 0n, 3n}, MkAuthContext{1n, 2n, 0n, 4n}) == True{} : Bool}
+
+law auth_secret_kept_on_same:
+  {auth_secret_cleared(MkAuthContext{1n, 2n, 0n, 3n}, MkAuthContext{1n, 2n, 0n, 3n}) == False{} : Bool}
 
 # Badge formatting is pure and total. A row badge shows at most 999 then
 # "999+"; the sidebar/All-chats badge is compact and caps at "99K+" so a

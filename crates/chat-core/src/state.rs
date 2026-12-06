@@ -1086,6 +1086,16 @@ impl AppState {
         )
     }
 
+    /// T-34: the earliest live mute end after `now`, used to wake `poll` when
+    /// the tray total must be recomputed. Expired mutes are ignored.
+    pub fn next_mute_expiry(&self, now: i64) -> Option<i64> {
+        self.room_states
+            .values()
+            .filter_map(|room| room.mute_until)
+            .filter(|until| *until > now)
+            .min()
+    }
+
     /// T-34: one platform's sidebar total at `now`, excluding live mutes and
     /// archived rooms.
     pub fn platform_unread(&self, platform: Platform, now: i64) -> u32 {

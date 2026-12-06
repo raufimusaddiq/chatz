@@ -563,6 +563,9 @@ def Laws.unread_total_keeps_unmuted():
 def Laws.auth_secret_cleared_on_switch():
   {==}
 
+def Laws.auth_secret_kept_on_same():
+  {==}
+
 def Laws.unread_badge_units_below_1000():
   {==}
 
