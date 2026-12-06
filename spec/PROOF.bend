@@ -174,19 +174,6 @@ def Laws.date_separator_same_day():
 def Laws.date_separator_new_day():
   {==}
 
-# T-28 retry: replace a failed row with the new sent row, never accumulate.
-def Laws.retry_replaces_failed():
-  {==}
-
-def Laws.retry_only_from_failed():
-  {==}
-
-def Laws.retry_store_deletes_failed():
-  {==}
-
-def Laws.retry_store_keeps_other():
-  {==}
-
 # ---------------------------------------------------------------------------
 # Auth flow
 # ---------------------------------------------------------------------------

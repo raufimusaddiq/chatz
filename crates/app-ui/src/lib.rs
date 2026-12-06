@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -147,9 +147,6 @@ pub struct Ui {
     /// First unread message captured when the room was opened, for the
     /// "New messages" divider. The badge itself is cleared by `RoomOpened`.
     first_unread: Option<MessageId>,
-    /// Failed message ids whose retry send is in flight. The next own message
-    /// echoed for the room is routed through `AppAction::RetryMessage`.
-    pending_retries: BTreeMap<(Platform, RoomId), VecDeque<MessageId>>,
     /// In-chat search box, toggled from the conversation header.
     chat_search: TextEdit,
     chat_search_open: bool,
@@ -388,7 +385,6 @@ fn headless_init() -> Ui {
         last_unread: 0,
         highlight: None,
         first_unread,
-        pending_retries: BTreeMap::new(),
         chat_search: TextEdit::new(""),
         chat_search_open: false,
         history_wanted: None,
@@ -596,50 +592,18 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
                 None
             };
         }
-        // A retry echo is routed through the retry reducer: it removes the
-        // failed row and applies the provider's new Sending row together.
-        let retry_failed = if let ProviderEvent::MessageReceived { message } = &event {
-            if message.is_from_me() && !history_row {
-                let key = (message.platform(), message.room_id().clone());
-                s.pending_retries
-                    .get_mut(&key)
-                    .and_then(VecDeque::pop_front)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         // `reduce` reports whether this message was a first delivery. A
         // redelivery/upsert therefore cannot toast again (notify_once_per_message).
         let is_new = if history_row {
             // Persisted above; history enters the window only via SQLite paging.
             false
-        } else if let ProviderEvent::MessageReceived { message } = &event {
-            if let Some(failed_id) = retry_failed {
-                if let Some(store) = s.store.as_ref()
-                    && let Err(error) =
-                        store.delete_failed_message(message.platform(), message.room_id(), &failed_id)
-                {
-                    let text = format!("store retry delete failed: {error}");
-                    eprintln!("chatmux: {text}");
-                    s.store_error = Some(text);
-                }
-                s.app.reduce(AppAction::RetryMessage {
-                    platform: message.platform(),
-                    room_id: message.room_id().clone(),
-                    failed_id,
-                    message: message.clone(),
-                    is_new_row: inserted.unwrap_or(false),
-                })
-            } else if let Some(is_new_row) = inserted {
-                s.app.reduce(AppAction::MessageArrived {
-                    message: message.clone(),
-                    is_new_row,
-                })
-            } else {
-                s.app.reduce(event)
-            }
+        } else if let ProviderEvent::MessageReceived { message } = &event
+            && let Some(is_new_row) = inserted
+        {
+            s.app.reduce(AppAction::MessageArrived {
+                message: message.clone(),
+                is_new_row,
+            })
         } else {
             s.app.reduce(event)
         };
@@ -847,7 +811,6 @@ fn init() -> Ui {
         last_unread: 0,
         highlight: None,
         first_unread: None,
-        pending_retries: BTreeMap::new(),
         chat_search: TextEdit::new(""),
         chat_search_open: false,
         history_wanted: None,
@@ -4046,70 +4009,29 @@ fn message_text(body: &str, t: Theme, from_me: bool) -> El {
     })
 }
 
-fn status_ticks(status: MessageStatus, t: Theme, retry: Option<El>) -> El {
-    let (glyph, color) = match status {
-        MessageStatus::Sending => ("◷", t.text_secondary),
-        MessageStatus::Sent => ("✓", t.text_secondary),
-        MessageStatus::Delivered => ("✓✓", t.text_secondary),
-        MessageStatus::Read => ("✓✓", tok::accent(0, true)),
-        MessageStatus::Failed => ("!", danger_color()),
+fn status_ticks(status: MessageStatus, t: Theme) -> El {
+    let (glyph, color, help) = match status {
+        MessageStatus::Failed => {
+            return row().gap(3.0).center_y().child(
+                text("Not sent".to_owned())
+                    .font(TextStyle::new(10.0, 550.0))
+                    .color(danger_color())
+                    .help("Not sent"),
+            );
+        }
+        MessageStatus::Sending => ("◷", t.text_secondary, "Sending"),
+        MessageStatus::Sent => ("✓", t.text_secondary, "Sent"),
+        MessageStatus::Delivered => ("✓✓", t.text_secondary, "Delivered"),
+        MessageStatus::Read => ("✓✓", tok::accent(0, true), "Read"),
     };
-    let mut ticks = row().gap(3.0).center_y().child(
-        text(glyph.to_owned())
-            .font(TextStyle::new(10.5, 550.0))
-            .color(color)
-            .help(match status {
-                MessageStatus::Sending => "Sending",
-                MessageStatus::Sent => "Sent",
-                MessageStatus::Delivered => "Delivered",
-                MessageStatus::Read => "Read",
-                MessageStatus::Failed => "Failed",
-            }),
-    );
-    if let Some(retry) = retry {
-        ticks = ticks.child(retry);
-    }
-    ticks
-}
-
-fn retry_send_button(
-    platform: Platform,
-    room_id: RoomId,
-    failed_id: MessageId,
-    body: String,
-    t: Theme,
-) -> El {
     row()
-        .key("retry-send")
-        .role("button")
-        .label("Retry")
-        .h(18.0)
-        .px(6.0)
-        .center()
-        .radius(radius::MD)
-        .fill(t.card)
-        .hover(t.hover)
-        .on_press(move |s: &mut Ui| {
-            let key = (platform, room_id.clone());
-            // Repeated Retry must not send twice or queue two replacements.
-            let already = s
-                .pending_retries
-                .get(&key)
-                .is_some_and(|queue| queue.iter().any(|id| id == &failed_id));
-            if already {
-                return;
-            }
-            if send_text_to(s, platform, room_id.clone(), &body) {
-                s.pending_retries
-                    .entry(key)
-                    .or_default()
-                    .push_back(failed_id.clone());
-            }
-        })
+        .gap(3.0)
+        .center_y()
         .child(
-            text("Retry")
-                .font(TextStyle::new(9.5, 550.0))
-                .color(danger_color()),
+            text(glyph.to_owned())
+                .font(TextStyle::new(10.5, 550.0))
+                .color(color)
+                .help(help),
         )
 }
 
@@ -4647,16 +4569,7 @@ fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32
             .help(full_date(message.timestamp())),
     );
     if from_me {
-        let retry = (message.status() == MessageStatus::Failed).then(|| {
-            retry_send_button(
-                message.platform(),
-                message.room_id().clone(),
-                message.id().clone(),
-                content_text(message.content()),
-                t,
-            )
-        });
-        meta = meta.child(status_ticks(message.status(), t, retry));
+        meta = meta.child(status_ticks(message.status(), t));
     }
     bubble = bubble.child(meta);
 

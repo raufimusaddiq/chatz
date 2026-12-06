@@ -187,18 +187,6 @@ pub enum AppAction {
         message: UnifiedMessage,
         is_new_row: bool,
     },
-    /// The user retried a failed send and the provider echoed the sent message
-    /// back. Removes the failed row (only while it is still `Failed`) and
-    /// applies the provider's new `Sending` row, so exactly one bubble remains
-    /// per logical message. Mirrors `retry_replaces_failed` /
-    /// `retry_only_from_failed` in spec/LAWS.bend.
-    RetryMessage {
-        platform: Platform,
-        room_id: RoomId,
-        failed_id: MessageId,
-        message: UnifiedMessage,
-        is_new_row: bool,
-    },
     /// One SQLite page for a room, loaded when the user scrolls up, scrolls
     /// back down, or jumps to latest (BLUEPRINT 7D). History never changes
     /// unread and never duplicates.
