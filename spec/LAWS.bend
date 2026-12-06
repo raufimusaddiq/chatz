@@ -47,6 +47,10 @@ type AuthState is Data:
 type Key is Data:
   MkKey{ts: Nat, id: Nat}
 
+# One row of the unified inbox: pinned flag + last-activity key.
+type InboxRow is Data:
+  MkInboxRow{pinned: Bool, key: Key}
+
 # A message as stored for L2/L3.
 type Msg is Data:
   MkMsg{key: Key, from_me: Bool}
@@ -283,6 +287,51 @@ law order_arrival_independent:
 law order_arrival_tiebreak:
   {ordered_insert(MkKey{2n, 7n}, ordered_insert(MkKey{2n, 1n}, Nil{})) ==
    ordered_insert(MkKey{2n, 1n}, ordered_insert(MkKey{2n, 7n}, Nil{})) : +List<Key>}
+
+# ---------------------------------------------------------------------------
+# Unified inbox: pinned first, then newest (timestamp, id) first
+# ---------------------------------------------------------------------------
+
+def cmp_rev(r: Cmp) -> Cmp:
+  match r:
+    case LT{}:
+      GT{}
+    case GT{}:
+      LT{}
+    case EQ{}:
+      EQ{}
+
+def inbox_cmp(a: InboxRow, b: InboxRow) -> Cmp:
+  match a:
+    case MkInboxRow{pa, ka}:
+      match pa:
+        case True{}:
+          match b:
+            case MkInboxRow{pb, kb}:
+              match pb:
+                case True{}:
+                  cmp_rev(key_cmp(ka, kb))
+                case False{}:
+                  LT{}
+        case False{}:
+          match b:
+            case MkInboxRow{pb, kb}:
+              match pb:
+                case True{}:
+                  GT{}
+                case False{}:
+                  cmp_rev(key_cmp(ka, kb))
+
+law inbox_pinned_first:
+  for ka: Key
+  for kb: Key
+  {inbox_cmp(MkInboxRow{True{}, ka}, MkInboxRow{False{}, kb}) == LT{} : Cmp}
+
+law inbox_newest_first:
+  {inbox_cmp(MkInboxRow{False{}, MkKey{2n, 0n}}, MkInboxRow{False{}, MkKey{1n, 9n}}) == LT{} : Cmp}
+
+law inbox_id_tiebreak:
+  {inbox_cmp(MkInboxRow{False{}, MkKey{5n, 9n}}, MkInboxRow{False{}, MkKey{5n, 2n}}) == LT{} : Cmp}
 
 # ---------------------------------------------------------------------------
 # L2: Idempotent upsert
