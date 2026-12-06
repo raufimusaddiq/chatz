@@ -569,6 +569,18 @@ pub fn sync_phase_for(complete: bool) -> SyncPhase {
     }
 }
 
+/// T-29: whether an outbound typing signal goes out now. Before the first
+/// signal of a session (`has_last == false`) it always goes; afterwards only
+/// once `quiet_ms` have passed since the last one. Mirrors `typing_emits` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: typing_first_emits
+/// LAW: typing_throttled_within_quiet
+/// LAW: typing_emits_after_quiet
+pub fn typing_emits(has_last: bool, now_ms: i64, last_ms: i64, quiet_ms: i64) -> bool {
+    !has_last || now_ms.saturating_sub(last_ms) >= quiet_ms
+}
+
 /// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
 ///
 /// LAW: unread_reset_is_zero
@@ -796,6 +808,62 @@ impl RoomState {
             && let Some(message) = self.messages.get_mut(&(timestamp, id.clone()))
         {
             message.advance_status(next);
+        }
+    }
+
+    /// T-29: the current status of one row, for the send pipeline's timeout
+    /// sweep and the UI's Retry gate.
+    pub fn status_of(&self, id: &MessageId) -> Option<MessageStatus> {
+        let timestamp = self.index.get(id).copied()?;
+        self.messages
+            .get(&(timestamp, id.clone()))
+            .map(UnifiedMessage::status)
+    }
+
+    /// T-29: one-step replace. The local send row's id becomes the provider's
+    /// server id: the local key is removed and the server row inserted in the
+    /// same step, so the room never holds both (no duplicate). A redelivered
+    /// ack for a server row that already exists refreshes its payload and
+    /// offers its status through the store guard, never regressing it.
+    ///
+    /// LAW: send_ack_replaces_local_id
+    pub(crate) fn acknowledge(&mut self, local_id: &MessageId, message: UnifiedMessage) {
+        if let Some(previous_ts) = self.index.remove(local_id) {
+            self.messages.remove(&(previous_ts, local_id.clone()));
+        }
+        let id = message.id().clone();
+        let key = (message.timestamp(), id.clone());
+        match self
+            .index
+            .get(&id)
+            .copied()
+            .and_then(|ts| self.messages.get_mut(&(ts, id.clone())))
+        {
+            Some(existing) => {
+                existing.refresh_content(
+                    message.content().clone(),
+                    key.0,
+                    message.sender_name().map(str::to_owned),
+                );
+                existing.replace_status(message.status());
+            }
+            None => {
+                insert_message(&mut self.messages, key.clone(), message);
+                self.index.insert(id, key.0);
+            }
+        }
+        self.prune_window();
+    }
+
+    /// T-29: retry a Failed row in place: the status moves Failed -> Sending
+    /// and the row keeps its id and key, so a retry never adds a second row.
+    ///
+    /// LAW: retry_reuses_row
+    pub(crate) fn retry_send(&mut self, id: &MessageId) {
+        if let Some(timestamp) = self.index.get(id).copied()
+            && let Some(message) = self.messages.get_mut(&(timestamp, id.clone()))
+        {
+            message.retry();
         }
     }
 
@@ -1039,6 +1107,40 @@ impl AppState {
                     .or_default()
                     .apply_incoming(message, is_new_row)
             }
+            // T-29: the optimistic Sending row of a local send. Its own send
+            // never bumps unread (L3), and the provider's SendAck replaces it.
+            AppAction::SendLocal { message } => {
+                let key = (message.platform(), message.room_id().clone());
+                self.room_states
+                    .entry(key)
+                    .or_default()
+                    .apply_incoming(message, true);
+                false
+            }
+            // T-29: one step, the local row's id becomes the server id.
+            AppAction::SendAck {
+                platform,
+                room_id,
+                local_id,
+                message,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.acknowledge(&local_id, message);
+                }
+                false
+            }
+            // T-29: Failed -> Sending on the same row; the UI re-dispatches
+            // the send with a fresh request id.
+            AppAction::SendRetry {
+                platform,
+                room_id,
+                message_id,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.retry_send(&message_id);
+                }
+                false
+            }
             AppAction::HistoryLoaded {
                 platform,
                 room_id,
@@ -1164,6 +1266,15 @@ impl AppState {
                     room.advance_status(&message_id, status);
                 }
                 false
+            }
+            // An ack whose local row is already gone (restart, late event) is
+            // just a delivery of the server row.
+            ProviderEvent::SendAck { message, .. } => {
+                let key = (message.platform(), message.room_id().clone());
+                self.room_states
+                    .entry(key)
+                    .or_default()
+                    .apply_incoming(message, true)
             }
             // The supervisor persists cookies; the model never sees them.
             ProviderEvent::SessionCookies { .. } => false,

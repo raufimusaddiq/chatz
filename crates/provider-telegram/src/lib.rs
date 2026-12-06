@@ -24,8 +24,8 @@ use chat_core::{
     sync_done, sync_phase_for,
 };
 use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStream};
-use grammers_client::message::Message;
-use grammers_client::peer::{Dialog, Peer};
+use grammers_client::message::{InputMessage, Message};
+use grammers_client::peer::{ActionSender, Dialog, Peer};
 use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::update::Update;
@@ -61,9 +61,23 @@ pub enum TelegramCommand {
     SendText {
         room: RoomId,
         text: String,
+        /// T-29: the message being replied to, when any.
+        reply_to: Option<MessageId>,
         /// Local request id used to report a failure before the server assigns
         /// a message id. Never empty.
         req_id: MessageId,
+    },
+    /// T-29: upload and send one file as a document.
+    SendFile {
+        room: RoomId,
+        path: PathBuf,
+        reply_to: Option<MessageId>,
+        req_id: MessageId,
+    },
+    /// T-29: outbound typing presence for one room.
+    Typing {
+        room: RoomId,
+        typing: bool,
     },
     FetchHistory {
         room: RoomId,
@@ -429,20 +443,64 @@ impl TelegramProvider {
 impl ChatProvider for TelegramProvider {
     type Platform = TelegramMark;
 
+    const SUPPORTS_FILES: bool = true;
+
     fn send_text(
         &self,
         token: &ConnectedToken<'_, Self::Platform>,
         room: &RoomId,
         text: &str,
+        reply_to: Option<&MessageId>,
+    ) -> Result<MessageId, CoreError> {
+        if token.platform() != Platform::Telegram {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = next_req_id();
+        self.commands
+            .try_send(TelegramCommand::SendText {
+                room: room.clone(),
+                text: text.to_owned(),
+                reply_to: reply_to.cloned(),
+                req_id: req_id.clone(),
+            })
+            .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))?;
+        Ok(req_id)
+    }
+
+    fn send_file(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        path: &Path,
+    ) -> Result<MessageId, CoreError> {
+        if token.platform() != Platform::Telegram {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = next_req_id();
+        self.commands
+            .try_send(TelegramCommand::SendFile {
+                room: room.clone(),
+                path: path.to_path_buf(),
+                reply_to: None,
+                req_id: req_id.clone(),
+            })
+            .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))?;
+        Ok(req_id)
+    }
+
+    fn send_typing(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        typing: bool,
     ) -> Result<(), CoreError> {
         if token.platform() != Platform::Telegram {
             return Err(CoreError::NotConnected(token.platform()));
         }
         self.commands
-            .try_send(TelegramCommand::SendText {
+            .try_send(TelegramCommand::Typing {
                 room: room.clone(),
-                text: text.to_owned(),
-                req_id: next_req_id(),
+                typing,
             })
             .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))
     }
@@ -711,8 +769,44 @@ pub async fn run(
                     TelegramCommand::AuthInput(input) => {
                         handle_auth(&client, &config, input, &events, &wake, &mut auth).await;
                     }
-                    TelegramCommand::SendText { room, text, req_id } => {
-                        send_text(&client, &events, &wake, &peers, &room, &text, req_id).await;
+                    TelegramCommand::SendText {
+                        room,
+                        text,
+                        reply_to,
+                        req_id,
+                    } => {
+                        send_text(
+                            &client,
+                            &events,
+                            &wake,
+                            &peers,
+                            &room,
+                            &text,
+                            reply_to.as_ref(),
+                            req_id,
+                        )
+                        .await;
+                    }
+                    TelegramCommand::SendFile {
+                        room,
+                        path,
+                        reply_to,
+                        req_id,
+                    } => {
+                        send_file(
+                            &client,
+                            &events,
+                            &wake,
+                            &peers,
+                            &room,
+                            &path,
+                            reply_to.as_ref(),
+                            req_id,
+                        )
+                        .await;
+                    }
+                    TelegramCommand::Typing { room, typing } => {
+                        send_typing(&client, &peers, &room, typing).await;
                     }
                     TelegramCommand::FetchHistory { room, before, limit } => {
                         fetch_history(&client, &events, &wake, &peers, &room, before, limit).await;
@@ -978,10 +1072,16 @@ fn typing_event(
         platform: Platform::Telegram,
         room_id: RoomId::new(peer.to_string()),
         is_typing,
+        // Telegram's raw typing updates carry no sender name; the UI falls
+        // back to the room name.
+        name: None,
     }
 }
 
-fn message_event(message: &Message) -> Option<ProviderEvent> {
+/// The body of one grammers message as a [`UnifiedMessage`], or `None` when
+/// it carries neither text nor a peer-able id. Shared by the update, history
+/// and send-ack paths.
+fn message_body(message: &Message) -> Option<UnifiedMessage> {
     media::remember(message);
     let room_id = RoomId::new(message.peer_id().to_string());
     let id = MessageId::new(message.id().to_string());
@@ -1008,7 +1108,11 @@ fn message_event(message: &Message) -> Option<ProviderEvent> {
         // Group/channel authors are shown by name, never by a raw id.
         unified.set_sender_name(Some(name));
     }
-    Some(ProviderEvent::MessageReceived { message: unified })
+    Some(unified)
+}
+
+fn message_event(message: &Message) -> Option<ProviderEvent> {
+    message_body(message).map(|unified| ProviderEvent::MessageReceived { message: unified })
 }
 
 async fn handle_auth(
@@ -1143,6 +1247,7 @@ async fn emit_auth_detail(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_text(
     client: &Client,
     events: &mpsc::Sender<ProviderEvent>,
@@ -1150,6 +1255,7 @@ async fn send_text(
     peers: &BTreeMap<RoomId, PeerRef>,
     room: &RoomId,
     text: &str,
+    reply_to: Option<&MessageId>,
     req_id: MessageId,
 ) {
     let Some(peer) = peers.get(room).copied() else {
@@ -1168,10 +1274,26 @@ async fn send_text(
         .await;
         return;
     };
-    match client.send_message(peer, text).await {
+    let mut input = InputMessage::new().text(text);
+    if let Some(reply) = reply_to
+        && let Ok(reply_id) = reply.as_str().parse::<i32>()
+    {
+        input = input.reply_to(Some(reply_id));
+    }
+    match client.send_message(peer, input).await {
         Ok(message) => {
-            if let Some(event) = message_event(&message) {
-                let _ = emit(events, wake, event).await;
+            if let Some(body) = message_body(&message) {
+                let _ = emit(
+                    events,
+                    wake,
+                    ProviderEvent::SendAck {
+                        platform: Platform::Telegram,
+                        room_id: room.clone(),
+                        req_id,
+                        message: body,
+                    },
+                )
+                .await;
             }
         }
         Err(_) => {
@@ -1188,6 +1310,116 @@ async fn send_text(
             .await;
         }
     }
+}
+
+/// T-29: the visible failure of one send, against its request id.
+async fn emit_send_failed(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    room: RoomId,
+    req_id: MessageId,
+) {
+    let _ = emit(
+        events,
+        wake,
+        ProviderEvent::MessageStatusUpdated {
+            platform: Platform::Telegram,
+            room_id: room,
+            message_id: req_id,
+            status: MessageStatus::Failed,
+        },
+    )
+    .await;
+}
+
+/// T-29: upload one file and send it as a document. The ack carries the
+/// provider's server id plus the local file name/size/path, so a Failed file
+/// row can retry from the same path.
+#[allow(clippy::too_many_arguments)]
+async fn send_file(
+    client: &Client,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    peers: &BTreeMap<RoomId, PeerRef>,
+    room: &RoomId,
+    path: &Path,
+    reply_to: Option<&MessageId>,
+    req_id: MessageId,
+) {
+    let Some(peer) = peers.get(room).copied() else {
+        emit_send_failed(events, wake, room.clone(), req_id).await;
+        return;
+    };
+    let Ok(uploaded) = client.upload_file(path).await else {
+        emit_send_failed(events, wake, room.clone(), req_id).await;
+        return;
+    };
+    let mut input = InputMessage::new().document(uploaded);
+    if let Some(reply) = reply_to
+        && let Ok(reply_id) = reply.as_str().parse::<i32>()
+    {
+        input = input.reply_to(Some(reply_id));
+    }
+    match client.send_message(peer, input).await {
+        Ok(message) => {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("file"));
+            let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+            let mut body = UnifiedMessage::new(
+                Platform::Telegram,
+                room.clone(),
+                MessageId::new(message.id().to_string()),
+                message.date().as_millisecond(),
+                true,
+                MessageContent::File {
+                    name,
+                    size,
+                    path: Some(path.to_string_lossy().into_owned()),
+                },
+            );
+            body.advance_status(MessageStatus::Sent);
+            let _ = emit(
+                events,
+                wake,
+                ProviderEvent::SendAck {
+                    platform: Platform::Telegram,
+                    room_id: room.clone(),
+                    req_id,
+                    message: body,
+                },
+            )
+            .await;
+        }
+        Err(_) => {
+            emit_send_failed(events, wake, room.clone(), req_id).await;
+        }
+    }
+}
+
+/// T-29: one-shot typing/cancel action for one room.
+async fn send_typing(
+    client: &Client,
+    peers: &BTreeMap<RoomId, PeerRef>,
+    room: &RoomId,
+    typing: bool,
+) {
+    let Some(peer) = peers.get(room).copied() else {
+        return;
+    };
+    let action = ActionSender::new(client, peer);
+    let result = if typing {
+        action
+            .oneshot(grammers_client::tl::enums::SendMessageAction::SendMessageTypingAction)
+            .await
+    } else {
+        action
+            .oneshot(grammers_client::tl::enums::SendMessageAction::SendMessageCancelAction)
+            .await
+    };
+    // A dropped typing action is invisible; the UI throttle re-fires it.
+    let _ = result;
 }
 
 async fn fetch_history(

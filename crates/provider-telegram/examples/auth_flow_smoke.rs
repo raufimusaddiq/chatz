@@ -346,7 +346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // bounded command for the worker. No network is touched.
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel::<TelegramCommand>(256);
     let provider = TelegramProvider::new(command_tx);
-    provider.send_text(&token, &RoomId::new("smoke-room"), "hello")?;
+    provider.send_text(&token, &RoomId::new("smoke-room"), "hello", None)?;
     match command_rx.try_recv()? {
         TelegramCommand::SendText { room, text, .. } => {
             check(room.as_str() == "smoke-room", "room id must round-trip")?;

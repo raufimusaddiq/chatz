@@ -99,6 +99,10 @@ fn snapshot_screen() -> Option<SnapScreen> {
                 Some("ig-2fa") => Some(SnapScreen::IgTwoFactor),
                 Some("msg-signin") => Some(SnapScreen::MsgSignIn),
                 Some("large-unread") => Some(SnapScreen::LargeUnread),
+                Some("composer-draft") => Some(SnapScreen::ComposerDraft),
+                Some("composer-reply") => Some(SnapScreen::ComposerReply),
+                Some("send-states") => Some(SnapScreen::SendStates),
+                Some("attachment") => Some(SnapScreen::Attachment),
                 _ => None,
             };
         }
@@ -172,6 +176,12 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             let status = format!("status-{platform}");
             if runtime.find(&status).is_none() {
                 return Err(format!("{status}: missing platform status"));
+            }
+        }
+        // T-29: the composer and its controls must lay out.
+        for key in ["composer", "composer-shell", "send", "attach-button", "emoji-button"] {
+            if runtime.find(key).is_none() {
+                return Err(format!("{key}: missing composer control"));
             }
         }
         if cfg!(debug_assertions) && runtime.find("chat-header").is_none() {

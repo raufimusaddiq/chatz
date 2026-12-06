@@ -5,8 +5,10 @@
 //! `ProviderEvent` stream as every other provider.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
@@ -240,12 +242,18 @@ impl SlackTransport for MorphismTransport {
         &mut self,
         room: &RoomId,
         text: &str,
+        reply_to: Option<&MessageId>,
     ) -> Result<UnifiedMessage, SlackError> {
         let session = self.client.open_session(&self.token);
-        let request = SlackApiChatPostMessageRequest::new(
+        let mut request = SlackApiChatPostMessageRequest::new(
             SlackChannelId(room.as_str().to_owned()),
             SlackMessageContent::new().with_text(text.to_owned()),
         );
+        // T-29: a reply threads under the replied-to message (Slack's
+        // thread root ts); without one the send is a plain channel post.
+        if let Some(reply) = reply_to {
+            request.thread_ts = Some(SlackTs(reply.as_str().to_owned()));
+        }
         let response = session
             .chat_post_message(&request)
             .await
@@ -258,6 +266,43 @@ impl SlackTransport for MorphismTransport {
             slack_ts_millis(&timestamp),
             true,
             MessageContent::Text(text.to_owned()),
+        );
+        message.advance_status(MessageStatus::Sent);
+        Ok(message)
+    }
+
+    /// T-29: upload one file and post it as a Slack file message. The ack
+    /// carries the local path so a Failed file row can retry.
+    // ponytail: files.upload is deprecated by Slack in favour of the external
+    // upload flow; it still works and keeps this one call. Upgrade when a
+    // second file feature needs the external flow anyway.
+    #[allow(deprecated)]
+    async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError> {
+        let bytes = std::fs::read(path).map_err(|error| SlackError::Retryable {
+            detail: error.to_string(),
+        })?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("file"));
+        let size = bytes.len() as u64;
+        let session = self.client.open_session(&self.token);
+        let request = SlackApiFilesUploadRequest::new()
+            .with_channels(vec![SlackChannelId(room.as_str().to_owned())])
+            .with_filename(name.clone())
+            .with_binary_content(bytes);
+        let response = session.files_upload(&request).await.map_err(map_error)?;
+        let mut message = UnifiedMessage::new(
+            Platform::Slack,
+            room.clone(),
+            MessageId::new(response.file.id.0.clone()),
+            now_millis(),
+            true,
+            MessageContent::File {
+                name,
+                size,
+                path: Some(path.to_string_lossy().into_owned()),
+            },
         );
         message.advance_status(MessageStatus::Sent);
         Ok(message)
@@ -505,4 +550,12 @@ fn slack_ts_millis(ts: &str) -> i64 {
         _ => digits.parse::<i64>().unwrap_or(0),
     };
     seconds.saturating_mul(1_000).saturating_add(millis)
+}
+
+/// Wall-clock milliseconds for the file-send ack timestamp (T-29). The file
+/// upload response carries no usable ts, so the ack lands at send time.
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }

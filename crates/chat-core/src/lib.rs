@@ -6,6 +6,7 @@
 
 pub mod avatar;
 pub mod auth;
+pub mod drafts;
 pub mod event;
 pub mod media;
 pub mod model;
@@ -20,13 +21,14 @@ pub use avatar::{
     AVATAR_TICK_BUDGET, AvatarFace, AvatarOwner, AvatarQueue, AvatarRef, avatar_budget,
     avatar_face, avatar_needs_fetch,
 };
+pub use drafts::Drafts;
 pub use event::{
     AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, Secret,
     SidecarCommand, SyncPhase,
 };
 pub use model::{
     MessageContent, MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
-    transition_status,
+    local_send_message, retry_send, send_row_replace, send_timeout_settle, transition_status,
 };
 pub use media::{
     DiskCache, DownloadEvent, DownloadState, MAX_AUDIO_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES,
@@ -56,7 +58,8 @@ pub use state::{
     platform_status, preferred_name, relink_clears_local, relink_next_auth,
     relink_notifies_removal, row_badge_label, row_badge_scale, snapshot_unread,
     snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for, sync_progress_allowed,
-    unread_total, unread_total_visible, visible_unread_count, whatsapp_history_missing,
+    typing_emits, unread_total, unread_total_visible, visible_unread_count,
+    whatsapp_history_missing,
     window_capacity, window_state_for_has_newer, window_trim_len,
 };
 pub use store::{

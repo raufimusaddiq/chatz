@@ -6,8 +6,9 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::path::Path;
 
-use crate::model::{Platform, RoomId};
+use crate::model::{MessageId, Platform, RoomId};
 use crate::state::PlatformSlot;
 
 /// Proof that `platform` is currently connected.
@@ -68,10 +69,38 @@ pub enum CoreError {
 pub trait ChatProvider {
     type Platform;
 
+    /// T-29: whether this platform can send files (Telegram, WhatsApp and
+    /// Slack can; Instagram and Messenger cannot). The UI checks this before
+    /// opening the file picker.
+    const SUPPORTS_FILES: bool = false;
+
+    /// Enqueues one text send and returns the provider's request id, which
+    /// routes the ack/failure back to the optimistic local row (T-29 send
+    /// pipeline). `reply_to` is the message being replied to, when any.
     fn send_text(
         &self,
         token: &ConnectedToken<'_, Self::Platform>,
         room: &RoomId,
         text: &str,
-    ) -> Result<(), CoreError>;
+        reply_to: Option<&MessageId>,
+    ) -> Result<MessageId, CoreError>;
+
+    /// T-29: enqueues one file send (a document) and returns the request id.
+    fn send_file(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        path: &Path,
+    ) -> Result<MessageId, CoreError>;
+
+    /// T-29: outbound typing presence. Providers without a typing concept
+    /// keep the default no-op.
+    fn send_typing(
+        &self,
+        _token: &ConnectedToken<'_, Self::Platform>,
+        _room: &RoomId,
+        _typing: bool,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
 }

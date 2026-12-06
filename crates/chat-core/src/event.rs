@@ -123,10 +123,25 @@ pub enum ProviderEvent {
         message_id: MessageId,
         status: MessageStatus,
     },
+    /// T-29: the provider acknowledged one of OUR sends. `req_id` is the
+    /// request id returned by `send_text`/`send_file`; `message` carries the
+    /// provider's server id. The UI routes it to the optimistic local row by
+    /// `req_id` (never by room order) and replaces the local id with the
+    /// server id in one reducer step (law `send_ack_replaces_local_id`).
+    SendAck {
+        platform: Platform,
+        room_id: RoomId,
+        req_id: MessageId,
+        message: UnifiedMessage,
+    },
     Typing {
         platform: Platform,
         room_id: RoomId,
         is_typing: bool,
+        /// T-29: who is typing, when the provider knows (a group member or
+        /// the contact). `None` lets the UI fall back to the room name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// A `fetch_history` request settled. `rows` is how many history rows the
     /// provider emitted, so the UI can clear SQLite exhaustion. Providers whose
@@ -187,6 +202,7 @@ impl ProviderEvent {
         match self {
             Self::AuthChanged { platform, .. }
             | Self::MessageStatusUpdated { platform, .. }
+            | Self::SendAck { platform, .. }
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
             | Self::DialogUpserted { platform, .. }
@@ -233,6 +249,28 @@ pub enum AppAction {
     MessageArrived {
         message: UnifiedMessage,
         is_new_row: bool,
+    },
+    /// T-29: the optimistic local row of a send. Inserted immediately under
+    /// the client-generated local id with status `Sending` (laws
+    /// `send_local_row_sending`, `send_local_row_mine`); the provider's
+    /// `SendAck` later replaces it with the server row.
+    SendLocal {
+        message: UnifiedMessage,
+    },
+    /// T-29: the provider acknowledged a send. The local row's id becomes
+    /// the server id in one step (law `send_ack_replaces_local_id`).
+    SendAck {
+        platform: Platform,
+        room_id: RoomId,
+        local_id: MessageId,
+        message: UnifiedMessage,
+    },
+    /// T-29: the user retried a Failed row. The row goes Failed -> Sending
+    /// under the SAME id (laws `retry_only_from_failed`, `retry_reuses_row`).
+    SendRetry {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
     },
     /// One SQLite page for a room, loaded when the user scrolls up, scrolls
     /// back down, or jumps to latest (BLUEPRINT 7D). History never changes
@@ -349,6 +387,17 @@ pub enum SidecarCommand {
         room_id: RoomId,
         text: String,
         reply_to: Option<MessageId>,
+    },
+    /// T-29: upload and send one file as a document.
+    SendFile {
+        req_id: String,
+        room_id: RoomId,
+        path: String,
+    },
+    /// T-29: outbound typing/composing presence for one room.
+    Typing {
+        room_id: RoomId,
+        typing: bool,
     },
     MarkRead {
         room_id: RoomId,

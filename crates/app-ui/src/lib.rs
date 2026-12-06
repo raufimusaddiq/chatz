@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,15 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
-    MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
-    RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, CoreError, Drafts, FetchOutcome,
+    HistoryShift, MessageContent, MessageId, MessageStatus, Platform, PlatformStatus,
+    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState,
+    burst_individual, burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
     fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
-    inbox_cmp, is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
-    own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
-    relink_notifies_removal, row_badge_label, seed_purge_needed, toast_body, toast_preview,
-    whatsapp_history_missing, window_capacity,
+    inbox_cmp, is_live_message, local_send_message, notifications_allowed, notify_decision,
+    notify_on_new_row, own_message_while_shifted, platform_status, relink_clears_local,
+    relink_next_auth, relink_notifies_removal, row_badge_label, seed_purge_needed,
+    send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_history_missing,
+    window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -37,9 +38,9 @@ use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramP
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, Span, SystemMaterial, Taskbar, TextEdit, TextStyle,
-    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
-    text_input,
+    AppSpec, ClipboardContent, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, Span,
+    SystemMaterial, Taskbar, TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Tx, Waker, WindowHandle, auto_grow, col, el, row, text, text_input,
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -60,6 +61,33 @@ const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Live search runs this long after the last keystroke.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// T-29: a send with no provider ack within this window fails its row.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// T-29: pending-marker cap. Past it the oldest marker is failed instead of
+/// kept, so the set can never grow without bound.
+const PENDING_SEND_CAP: usize = 64;
+
+/// T-29: one outbound typing signal per quiet window (law `typing_throttled_*`).
+const TYPING_QUIET_MS: i64 = 3_000;
+
+/// T-29: how long an inbound "X is typing..." stays in the header.
+const TYPING_VISIBLE_MS: i64 = 6_000;
+
+/// T-29: the attachment size cap. A bigger file shows a notice, never a send.
+// ponytail: one cap for every platform (Telegram/WhatsApp/Slack all accept
+// it); raise per-platform when a provider's real limit bites.
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// T-29: the static emoji set the picker offers. Rendered through the system
+/// font fallback (USE RUNE note).
+const EMOJI: [&str; 32] = [
+    "😀", "😄", "😁", "😆", "😅", "😂", "🤣", "🙂",
+    "😉", "😊", "😍", "😘", "😜", "🤪", "🤗", "🤔",
+    "😐", "😴", "😪", "😷", "🤑", "😎", "🥳", "😭",
+    "😤", "😱", "🤯", "👍", "👎", "👏", "🙏", "💪",
+];
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
 /// one thing (T-16, BLUEPRINT 8C.4). `provider-sidecar` extracts and
@@ -91,6 +119,44 @@ enum AuthField {
 /// T-34: everything that identifies the sign-in surface. A change clears the
 /// shared secret fields and re-masks them.
 type AuthContext = (Platform, Option<Platform>, Screen, AuthState);
+
+/// T-29: one in-flight send. `req_id` is the provider's request id; the
+/// provider's ack/failure is routed back to `local_id` by it, never by room
+/// order. The deadline is the ack timeout (law `send_timeout_fails`).
+#[derive(Debug, Clone)]
+struct PendingSend {
+    req_id: MessageId,
+    local_id: MessageId,
+    platform: Platform,
+    room: RoomId,
+    deadline: Instant,
+}
+
+/// T-29: the message the composer is replying to. The quote bar shows
+/// `label` + `preview`; the send passes `message_id` to the provider.
+#[derive(Debug, Clone)]
+struct ReplyTarget {
+    message_id: MessageId,
+    label: String,
+    preview: String,
+}
+
+/// T-29: a file picked for attachment, shown as a chip until it is sent.
+#[derive(Debug, Clone)]
+struct PendingAttachment {
+    path: PathBuf,
+    name: String,
+    size: u64,
+}
+
+/// T-29: the inbound typing indicator, with the wall-clock ms it expires.
+#[derive(Debug, Clone)]
+struct TypingState {
+    platform: Platform,
+    room: RoomId,
+    name: Option<String>,
+    until: i64,
+}
 
 pub struct Ui {
     app: AppState,
@@ -201,6 +267,30 @@ pub struct Ui {
     /// Oldest id already requested from the provider, so an unchanged top does
     /// not request the same page again.
     history_fetch_cursor: BTreeMap<(Platform, RoomId), MessageId>,
+    /// T-29: per-room composer drafts. Kept across room switches in memory and
+    /// persisted to `drafts.json` on quit (settings-free local state).
+    drafts: Drafts,
+    /// T-29: pending sends, bounded by `PENDING_SEND_CAP`. Cleared on
+    /// ack/failure/timeout/disconnect; the cap fails the oldest marker.
+    pending_sends: VecDeque<PendingSend>,
+    /// T-29: client-side sequence for local send ids (`local-<n>`).
+    send_seq: u64,
+    /// T-29: the message the composer is replying to (quote bar above it).
+    reply_to: Option<ReplyTarget>,
+    /// T-29: a file picked for attachment, shown as a chip until sent.
+    attachment: Option<PendingAttachment>,
+    /// T-29: the emoji picker panel is open.
+    emoji_open: bool,
+    /// T-29: a file is hovering over the composer (drop highlight).
+    drop_hover: bool,
+    /// T-29: a transient composer notice ("not supported on X", "too large").
+    composer_notice: Option<String>,
+    /// T-29: the inbound typing indicator, cleared when it expires.
+    typing: Option<TypingState>,
+    /// T-29: wall-clock ms of the last outbound typing signal (throttle).
+    typing_last: Option<i64>,
+    /// T-29: the message whose row is hovered; its Reply control shows.
+    hovered: Option<MessageId>,
 }
 
 impl std::fmt::Debug for Ui {
@@ -223,6 +313,19 @@ pub fn app_spec() -> AppSpec<Ui> {
     }
 }
 
+/// T-29: the quit path: the live composer text becomes its room's draft, and
+/// the whole book is written atomically to `drafts.json`.
+fn flush_drafts(s: &mut Ui, _tx: &mut Tx) {
+    if let Some((platform, room_id)) = s.selected.clone() {
+        s.drafts
+            .set(platform, &room_id, s.composer.text.trim_end());
+    }
+    let path = s.data_dir.join("drafts.json");
+    if let Err(error) = s.drafts.save(&path) {
+        eprintln!("chatmux: drafts save failed: {error}");
+    }
+}
+
 /// Runs the real app on this machine's window server.
 ///
 /// Closing the window keeps the process alive and hides to the tray; Quit from
@@ -235,7 +338,10 @@ pub fn run() {
             if let Some(window) = s.window.as_ref() {
                 window.hide();
             }
-        });
+        })
+        // T-29: quitting flushes the composer into the draft book and
+        // persists it, so a restart restores every room's draft.
+        .on_quit(flush_drafts);
     let app_handle = app.handle();
     let ready = app_handle.clone();
     let app = app.on_ready(move |window: &WindowHandle| {
@@ -331,6 +437,9 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
 
 /// T-34: sign-in and unread states for the headless screenshots. Debug-only
 /// demo data; release builds fall back to an empty main view.
+///
+/// T-29 adds the composer states: a multiline draft, the reply-to preview,
+/// the Sending/Failed+Retry send rows, and an attachment chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapScreen {
     Main,
@@ -341,6 +450,10 @@ pub enum SnapScreen {
     IgTwoFactor,
     MsgSignIn,
     LargeUnread,
+    ComposerDraft,
+    ComposerReply,
+    SendStates,
+    Attachment,
 }
 
 pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
@@ -364,6 +477,9 @@ fn snap_init(snap: SnapScreen) -> fn() -> Ui {
         SnapScreen::IgTwoFactor => headless_ig_2fa_init,
         SnapScreen::MsgSignIn => headless_msg_init,
         SnapScreen::LargeUnread => headless_large_unread_init,
+        SnapScreen::ComposerDraft => headless_composer_draft_init,
+        SnapScreen::ComposerReply => headless_composer_reply_init,
+        SnapScreen::Attachment => headless_attachment_init,
         _ => headless_init,
     }
 }
@@ -386,6 +502,45 @@ fn headless_msg_init() -> Ui {
 
 fn headless_large_unread_init() -> Ui {
     headless_snap_init(SnapScreen::LargeUnread)
+}
+
+/// T-29: a multiline draft in the composer, auto-grown past one line.
+fn headless_composer_draft_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.composer.text = String::from(
+        "Shipping plan for the release:\n1. Windows installer signed today\n2. macOS notarisation tomorrow\n3. Release notes by Friday - ping me if the checklist moves.",
+    );
+    ui.composer.set_caret(0);
+    ui
+}
+
+/// T-29: the reply-to preview above the composer.
+fn headless_composer_reply_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.reply_to = Some(ReplyTarget {
+        message_id: MessageId::new("demo-tg-team-3"),
+        label: String::from("Mara"),
+        preview: String::from("Reminder: the release checklist is in the pinned message."),
+    });
+    ui.composer.text = String::from("On it - walking through the native sync prototype now.");
+    ui.composer.set_caret(0);
+    ui
+}
+
+/// T-29: an attachment chip waiting above the composer.
+fn headless_attachment_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.attachment = Some(PendingAttachment {
+        path: PathBuf::from("reports/q4-release-checklist.pdf"),
+        name: String::from("q4-release-checklist.pdf"),
+        size: 1_234_567,
+    });
+    ui.composer.text = String::from("Attaching the signed checklist:");
+    ui.composer.set_caret(0);
+    ui
 }
 
 fn headless_snap_init(snap: SnapScreen) -> Ui {
@@ -445,6 +600,8 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
                 ui.filter = None;
             }
             SnapScreen::Main | SnapScreen::Welcome | SnapScreen::Settings => {}
+            // The composer snaps build their own state above.
+            _ => {}
         }
     }
     let _ = snap;
@@ -573,6 +730,17 @@ fn headless_init() -> Ui {
         history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
+        drafts: Drafts::default(),
+        pending_sends: VecDeque::new(),
+        send_seq: 0,
+        reply_to: None,
+        attachment: None,
+        emoji_open: false,
+        drop_hover: false,
+        composer_notice: None,
+        typing: None,
+        typing_last: None,
+        hovered: None,
     }
 }
 
@@ -621,6 +789,30 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     for key in expired {
         changed = resolve_older_fetch(s, &key, FetchOutcome::Timeout, 0) || changed;
     }
+    // T-29: a send with no ack within SEND_TIMEOUT fails its row; an already
+    // settled row is never moved (law `send_timeout_settled_untouched`).
+    if !s.pending_sends.is_empty() {
+        let mut kept: VecDeque<PendingSend> = VecDeque::with_capacity(s.pending_sends.len());
+        let mut expired_sends: Vec<PendingSend> = Vec::new();
+        for pending in s.pending_sends.drain(..) {
+            if pending.deadline <= deadline {
+                expired_sends.push(pending);
+            } else {
+                kept.push_back(pending);
+            }
+        }
+        s.pending_sends = kept;
+        for pending in expired_sends {
+            let current = s
+                .app
+                .room(pending.platform, &pending.room)
+                .and_then(|state| state.status_of(&pending.local_id))
+                .unwrap_or(MessageStatus::Sending);
+            let next = send_timeout_settle(current);
+            fail_send_row(s, pending.platform, &pending.room, &pending.local_id, next);
+            changed = true;
+        }
+    }
     // Live search: run once the debounce elapses, never inside `view`.
     if let Some(due) = s.search_due {
         if Instant::now() >= due {
@@ -632,7 +824,73 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    while let Ok(event) = s.events.try_recv() {
+    while let Ok(mut event) = s.events.try_recv() {
+        // T-29: a status event for a request id routes to its local row, and
+        // the failure clears the pending marker.
+        if let ProviderEvent::MessageStatusUpdated { message_id, .. } = &event
+            && let Some(index) = s
+                .pending_sends
+                .iter()
+                .position(|pending| pending.req_id == *message_id)
+            && let Some(pending) = s.pending_sends.remove(index)
+            && let ProviderEvent::MessageStatusUpdated {
+                message_id: routed, ..
+            } = &mut event
+        {
+            *routed = pending.local_id;
+        }
+        // T-29: the provider acknowledged one of our sends: route by req id
+        // to the local row and replace its id with the server id in one
+        // reducer step (law `send_ack_replaces_local_id`).
+        if let ProviderEvent::SendAck {
+            platform,
+            room_id,
+            req_id,
+            message,
+        } = &event
+        {
+            let known = s
+                .pending_sends
+                .iter()
+                .position(|pending| pending.req_id == *req_id);
+            if let Some(index) = known
+                && let Some(pending) = s.pending_sends.remove(index)
+            {
+                if let Some(store) = s.store.as_ref()
+                    && let Err(error) =
+                        store.acknowledge(*platform, room_id, &pending.local_id, message)
+                {
+                    let text = format!("store ack failed: {error}");
+                    eprintln!("chatmux: {text}");
+                    s.store_error = Some(text);
+                }
+                s.app.reduce(AppAction::SendAck {
+                    platform: *platform,
+                    room_id: room_id.clone(),
+                    local_id: pending.local_id,
+                    message: message.clone(),
+                });
+            } else {
+                // Unknown req id (restart, late ack): a plain delivery.
+                let mut inserted = false;
+                if let Some(store) = s.store.as_ref() {
+                    match store.upsert_message(message) {
+                        Ok(is_new) => inserted = is_new,
+                        Err(error) => {
+                            let text = format!("store upsert failed: {error}");
+                            eprintln!("chatmux: {text}");
+                            s.store_error = Some(text);
+                        }
+                    }
+                }
+                s.app.reduce(AppAction::MessageArrived {
+                    message: message.clone(),
+                    is_new_row: inserted,
+                });
+            }
+            changed = true;
+            continue;
+        }
         // Real-time provider events are persisted before the reducer sees them,
         // so SQLite and RAM apply the same idempotent upsert. SQLite reports
         // whether the row was new; only that answer may bump unread or toast.
@@ -813,6 +1071,45 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                 None
             };
         }
+        // T-29: the inbound typing indicator. A typing event sets it for the
+        // room; a cancel clears it. `poll` re-arms a wake so the header
+        // refreshes and the expiry clears it.
+        if let ProviderEvent::Typing {
+            platform,
+            room_id,
+            is_typing,
+            name,
+        } = &event
+        {
+            if *is_typing {
+                s.typing = Some(TypingState {
+                    platform: *platform,
+                    room: room_id.clone(),
+                    name: name.clone(),
+                    until: now_ms().saturating_add(TYPING_VISIBLE_MS),
+                });
+            } else if s
+                .typing
+                .as_ref()
+                .is_some_and(|typing| typing.platform == *platform && typing.room == *room_id)
+            {
+                s.typing = None;
+            }
+        }
+        // T-29: disconnect, sign-out and a crash fail every pending send of
+        // that platform; no marker may leak.
+        if let ProviderEvent::AuthChanged {
+            platform,
+            state,
+            ..
+        } = &event
+            && *state != AuthState::Connected
+        {
+            fail_platform_pending(s, *platform);
+        }
+        if let ProviderEvent::SidecarCrashed { platform } = &event {
+            fail_platform_pending(s, *platform);
+        }
         // `reduce` reports whether this message was a first delivery. A
         // redelivery/upsert therefore cannot toast again (notify_once_per_message).
         let is_new = if history_row {
@@ -866,6 +1163,17 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     show_notifications(&s.app, s.settings, &eligible);
     focus_auth_input(s, tx);
     arm_mute_expiry_tick(s, tx);
+    // T-29: clear an expired typing indicator and keep one frame armed until
+    // it does (same wake pattern as the mute expiry).
+    if let Some(typing) = &s.typing {
+        if typing.until <= now_ms() {
+            s.typing = None;
+            changed = true;
+        } else {
+            let delta = typing.until.saturating_sub(now_ms()).clamp(1_000, 60_000);
+            tx.wake_after(Duration::from_millis(u64::try_from(delta).unwrap_or(60_000)));
+        }
+    }
     publish_unread(s);
     changed
 }
@@ -1059,6 +1367,9 @@ fn init() -> Ui {
     let sidecar_dir = sidecar_data_dir();
     let settings_path = data_dir.join("settings.json");
     let mut settings = Settings::load(&settings_path);
+    // T-29: the draft book is settings-free local state, loaded before the
+    // UI exists and written back on quit.
+    let drafts = Drafts::load(&data_dir.join("drafts.json"));
     let (store, store_error) = match open_store(&data_dir) {
         Ok(store) => {
             purge_demo_rows(&store, &mut settings, &settings_path);
@@ -1136,6 +1447,17 @@ fn init() -> Ui {
         history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
+        drafts,
+        pending_sends: VecDeque::new(),
+        send_seq: 0,
+        reply_to: None,
+        attachment: None,
+        emoji_open: false,
+        drop_hover: false,
+        composer_notice: None,
+        typing: None,
+        typing_last: None,
+        hovered: None,
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -1470,6 +1792,22 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     }
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
+    // T-29: the composer belongs to the room being opened: its draft is
+    // restored (law `draft_survives_switch`), and the reply, attachment,
+    // notice, emoji panel and typing state are per-room too.
+    s.composer.text = s
+        .drafts
+        .get(platform, &room_id)
+        .unwrap_or_default()
+        .to_owned();
+    s.composer.set_caret(0);
+    s.reply_to = None;
+    s.attachment = None;
+    s.composer_notice = None;
+    s.emoji_open = false;
+    s.typing = None;
+    s.typing_last = None;
+    s.hovered = None;
     // Capture the first unread id before RoomOpened resets the badge.
     let unread = s.app.unread_count(platform, &room_id);
     s.first_unread = if unread > 0 {
@@ -4713,10 +5051,29 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                     .unwrap_or_else(|| String::from("Sync stopped.")),
                 _ => status_text(status, sync),
             };
-            let subtitle = if member_count > 2 {
-                format!("{member_count} members · {status_line}")
-            } else {
-                status_line
+            let subtitle = {
+                // T-29: the header shows "X is typing..." while the indicator
+                // is live; the name falls back to the room name.
+                let typing_line = s
+                    .typing
+                    .as_ref()
+                    .filter(|typing| {
+                        typing.platform == room.platform
+                            && typing.room.as_str() == room.id.as_str()
+                            && typing.until > now_ms()
+                    })
+                    .map(|typing| {
+                        let who = typing
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| room.name.clone());
+                        format!("{who} is typing...")
+                    });
+                match typing_line {
+                    Some(line) => line,
+                    None if member_count > 2 => format!("{member_count} members · {status_line}"),
+                    None => status_line,
+                }
             };
             let subtitle_color = if status == PlatformStatus::UpToDate {
                 t.text_secondary
@@ -4948,7 +5305,27 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                                         .highlight
                                         .as_ref()
                                         .is_some_and(|id| id == display.message.id());
-                                    message_row(display, highlighted, t, bubble_max)
+                                    let hovered = s
+                                        .hovered
+                                        .as_ref()
+                                        .is_some_and(|id| id == display.message.id());
+                                    let message_id = display.message.id().clone();
+                                    let line = message_row(display, highlighted, t, bubble_max, hovered);
+                                    // T-29: hovering a row reveals its Reply
+                                    // control; the hover state is UI-only.
+                                    line.on_hover_change(
+                                        move |s: &mut Ui, entered: bool, _tx| {
+                                            if entered {
+                                                s.hovered = Some(message_id.clone());
+                                            } else if s
+                                                .hovered
+                                                .as_ref()
+                                                .is_some_and(|id| *id == message_id)
+                                            {
+                                                s.hovered = None;
+                                            }
+                                        },
+                                    )
                                 }
                             }
                         },
@@ -4998,35 +5375,223 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                 ),
         );
     }
-    body = body.child(
+    // T-29: the composer stack. Notice, reply bar, attachment chip and emoji
+    // panel sit above the multiline input; Attach/Emoji/Send stay bottom
+    // aligned while the field auto-grows (rune `auto_grow`, 1..6 lines, then
+    // scrolls). Enter sends, Shift+Enter breaks a line (rune text_input).
+    let mut composer_stack = col().key("composer-stack").w_full().gap(space::S2);
+    if let Some(notice) = s.composer_notice.as_ref() {
+        composer_stack = composer_stack.child(
+            row()
+                .key("composer-notice")
+                .w_full()
+                .px(16.0)
+                .child(
+                    text(notice.clone())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    if let Some(reply) = s.reply_to.as_ref() {
+        let label = reply.label.clone();
+        let preview = reply.preview.clone();
+        composer_stack = composer_stack.child(
+            row()
+                .key("reply-bar")
+                .w_full()
+                .px(16.0)
+                .gap(space::S2)
+                .center_y()
+                .child(el().w(3.0).h(30.0).fill(tok::accent(0, true)).radius(radius::SM))
+                .child(
+                    col()
+                        .key("reply-quote")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(format!("Replying to {label}"))
+                                .font(TextStyle::new(10.5, 560.0))
+                                .color(t.text_secondary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(preview)
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("reply-cancel")
+                        .role("button")
+                        .label("Cancel reply")
+                        .on_press(|s: &mut Ui| {
+                            s.reply_to = None;
+                        })
+                        .child(
+                            text("✕")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        );
+    }
+    if let Some(attachment) = s.attachment.as_ref() {
+        let chip = format!("📄 {} ({})", attachment.name, human_size(attachment.size));
+        composer_stack = composer_stack.child(
+            row()
+                .key("attachment-chip")
+                .px(10.0)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(text(chip).font(type_::LABEL).color(t.text))
+                .child(
+                    row()
+                        .key("attachment-remove")
+                        .role("button")
+                        .label("Remove attachment")
+                        .on_press(|s: &mut Ui| {
+                            s.attachment = None;
+                        })
+                        .child(
+                            text("✕")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        );
+    }
+    if s.emoji_open {
+        let mut panel = row()
+            .key("emoji-panel")
+            .w_full()
+            .px(16.0)
+            .flex_wrap()
+            .gap(space::S2);
+        for emoji in EMOJI {
+            panel = panel.child(
+                row()
+                    .key(format!("emoji-{emoji}"))
+                    .role("button")
+                    .label(format!("Insert {emoji}"))
+                    .px(6.0)
+                    .center()
+                    .radius(radius::SM)
+                    .hover(t.hover)
+                    .on_press(move |s: &mut Ui| {
+                        s.composer.insert(emoji);
+                    })
+                    .child(text(emoji).font(type_::BODY).color(t.text)),
+            );
+        }
+        composer_stack = composer_stack.child(panel);
+    }
+    let field = text_input(&s.composer, type_::BODY)
+        .key("composer")
+        .w_full()
+        .label("Message")
+        .placeholder("Message", t.text_secondary)
+        .color(t.text)
+        .on_edit(|s: &mut Ui| &mut s.composer)
+        .on_submit(|s: &mut Ui, _tx| send_from_composer(s))
+        .on_input_change(|s: &mut Ui, tx: &mut Tx| on_composer_change(s, tx))
+        .on_input_paste(|s: &mut Ui, content: &ClipboardContent, _tx| {
+            paste_into_composer(s, content)
+        });
+    let composer_shell = el()
+        .key("composer-shell")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(space::S3)
+        .py(4.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(
+            1.0,
+            if s.drop_hover {
+                tok::accent(0, true)
+            } else {
+                t.card_border
+            },
+        )
+        .on_drop_files(|s: &mut Ui, paths: &[PathBuf], _tx| {
+            if let Some(path) = paths.first() {
+                let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+                accept_attachment(s, path.clone(), size);
+            }
+        })
+        .accepts_files(|path: &Path| path.is_file())
+        .on_drop_hover(|s: &mut Ui, hovering: bool, _tx| {
+            s.drop_hover = hovering;
+        })
+        .child(auto_grow(field, 1, 6));
+    composer_stack = composer_stack.child(
         row()
             .key("composer-bar")
             .w_full()
             .px(16.0)
             .py(space::S3)
             .gap(space::S2)
-            .center_y()
+            .items_end()
             .fill(t.card.alpha(0.5))
+            .child(composer_shell)
             .child(
-                el().key("composer-shell")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
+                row()
+                    .key("attach-button")
+                    .role("button")
+                    .label("Attach file")
                     .h(36.0)
-                    .px(space::S3)
-                    .center_y()
+                    .px(12.0)
+                    .center()
                     .radius(radius::MD)
                     .fill(t.card)
-                    .border(1.0, t.card_border)
+                    .hover(t.hover)
+                    .on_press_tx(|_s: &mut Ui, tx: &mut Tx| {
+                        let options = FileDialogOptions {
+                            title: String::from("Attach a file"),
+                            ..Default::default()
+                        };
+                        tx.open_file(options, |s: &mut Ui, result, _tx| match result {
+                            Ok(Some(path)) => {
+                                let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                                accept_attachment(s, path, size);
+                            }
+                            Ok(None) => {}
+                            Err(error) => s.composer_notice = Some(error.to_string()),
+                        });
+                    })
                     .child(
-                        text_input(&s.composer, type_::BODY)
-                            .key("composer")
-                            .w_full()
-                            .single_line()
-                            .label("Message")
-                            .color(t.text)
-                            .on_edit(|s: &mut Ui| &mut s.composer)
-                            .on_submit(|s: &mut Ui, _tx| send_from_composer(s)),
+                        text("Attach")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    ),
+            )
+            .child(
+                row()
+                    .key("emoji-button")
+                    .role("button")
+                    .label("Emoji")
+                    .h(36.0)
+                    .px(12.0)
+                    .center()
+                    .radius(radius::MD)
+                    .fill(t.card)
+                    .hover(t.hover)
+                    .on_press(|s: &mut Ui| {
+                        s.emoji_open = !s.emoji_open;
+                    })
+                    .child(
+                        text("Emoji")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
                     ),
             )
             .child(
@@ -5044,6 +5609,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                     .child(text("Send").font(type_::LABEL).color(rune::Color::WHITE)),
             ),
     );
+    body = body.child(composer_stack);
 
     let mut chat = col()
         .key("chat")
@@ -5106,7 +5672,13 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
     chat.child(body)
 }
 
-fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32) -> El {
+fn message_row(
+    display: &DisplayMessage,
+    highlighted: bool,
+    t: Theme,
+    max_w: f32,
+    hovered: bool,
+) -> El {
     let message = &display.message;
     let from_me = message.is_from_me();
     let fill = if highlighted {
@@ -5147,7 +5719,7 @@ fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32
         MessageContent::Image { url } => {
             bubble.child(media_card("🖼", &file_name_from_url(url), "Photo", t))
         }
-        MessageContent::File { name, size } => {
+        MessageContent::File { name, size, .. } => {
             let detail = human_size(*size);
             bubble.child(media_card(
                 "📄",
@@ -5201,6 +5773,50 @@ fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32
         });
         line = line.child(bubble).child(el().grow(1.0));
     }
+    // T-29: hovering a row reveals Reply; a Failed row of ours offers Retry.
+    // Both act on the row through Ui state, never through the borrow.
+    if hovered {
+        let label = message.sender_name().unwrap_or("You").to_owned();
+        let preview = content_text(message.content()).to_owned();
+        let message_id = message.id().clone();
+        line = line.child(
+            row()
+                .key(format!("msg-reply-{}", message.id()))
+                .role("button")
+                .label("Reply")
+                .on_press(move |s: &mut Ui| {
+                    s.reply_to = Some(ReplyTarget {
+                        message_id: message_id.clone(),
+                        label: label.clone(),
+                        preview: preview.clone(),
+                    });
+                })
+                .child(
+                    text("Reply")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+    if from_me && message.status() == MessageStatus::Failed {
+        let platform = message.platform();
+        let room = message.room_id().clone();
+        let message_id = message.id().clone();
+        line = line.child(
+            row()
+                .key(format!("msg-retry-{}", message.id()))
+                .role("button")
+                .label("Retry")
+                .on_press(move |s: &mut Ui| {
+                    retry_failed_send(s, platform, room.clone(), message_id.clone());
+                })
+                .child(
+                    text("Retry")
+                        .font(type_::LABEL)
+                        .color(danger_color()),
+                ),
+        );
+    }
     line.motion(motion::SNAPPY)
 }
 
@@ -5221,49 +5837,430 @@ fn empty_hint(label: &str, t: Theme) -> El {
     )
 }
 
+/// T-29: composer send: an optimistic Sending row per part (text, then the
+/// attachment), each dispatched to the provider with its request id. Draft,
+/// reply, attachment and notice clear on dispatch.
 fn send_from_composer(s: &mut Ui) {
     let body = s.composer.text.trim().to_owned();
-    if body.is_empty() {
-        return;
-    }
     let Some((platform, room_id)) = s.selected.clone() else {
         return;
     };
-    if send_text_to(s, platform, room_id, &body) {
+    if body.is_empty() && s.attachment.is_none() {
+        return;
+    }
+    let reply = s.reply_to.clone();
+    let mut dispatched = false;
+    if !body.is_empty() {
+        dispatched = dispatch_text_send(s, platform, room_id.clone(), body, reply.as_ref());
+    }
+    if let Some(attachment) = s.attachment.take() {
+        dispatched = dispatch_file_send(s, platform, room_id.clone(), attachment) || dispatched;
+    }
+    if dispatched {
         s.composer.text.clear();
         s.composer.set_caret(0);
+        s.reply_to = None;
+        s.composer_notice = None;
+        s.drafts.set(platform, &room_id, "");
+        s.typing_last = None;
+        send_typing_to(s, platform, room_id, false);
     }
+}
+
+/// T-29: insert the optimistic Sending row (persisted immediately), hand the
+/// text to the provider and track its request id. Returns whether the
+/// provider accepted the command.
+fn dispatch_text_send(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    body: String,
+    reply_to: Option<&ReplyTarget>,
+) -> bool {
+    let local_id = next_local_id(s);
+    let message = local_send_message(
+        platform,
+        room_id.clone(),
+        local_id.clone(),
+        now_ms(),
+        MessageContent::Text(body.clone()),
+    );
+    insert_local_row(s, &message);
+    let result = send_text_to(
+        s,
+        platform,
+        room_id.clone(),
+        &body,
+        reply_to.map(|reply| reply.message_id.clone()),
+    );
+    let accepted = result.is_ok();
+    track_send(s, platform, room_id, local_id, result);
+    accepted
+}
+
+/// T-29: the same pipeline for a picked file (document).
+fn dispatch_file_send(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    attachment: PendingAttachment,
+) -> bool {
+    let local_id = next_local_id(s);
+    let message = local_send_message(
+        platform,
+        room_id.clone(),
+        local_id.clone(),
+        now_ms(),
+        MessageContent::File {
+            name: attachment.name.clone(),
+            size: attachment.size,
+            path: Some(attachment.path.to_string_lossy().into_owned()),
+        },
+    );
+    insert_local_row(s, &message);
+    let result = send_file_to(s, platform, room_id.clone(), &attachment.path);
+    let accepted = result.is_ok();
+    track_send(s, platform, room_id, local_id, result);
+    accepted
+}
+
+/// T-29: persist and show the optimistic row before the provider sees it.
+fn insert_local_row(s: &mut Ui, message: &UnifiedMessage) {
+    if let Some(store) = s.store.as_ref()
+        && let Err(error) = store.upsert_message(message)
+    {
+        let text = format!("store upsert failed: {error}");
+        eprintln!("chatmux: {text}");
+        s.store_error = Some(text);
+    }
+    s.app.reduce(AppAction::SendLocal {
+        message: message.clone(),
+    });
+}
+
+/// T-29: record the provider's request id against the local row, or fail the
+/// row at once when the command was not even enqueued. Bounded: past the cap
+/// the oldest unacked marker fails instead of leaking.
+fn track_send(
+    s: &mut Ui,
+    platform: Platform,
+    room: RoomId,
+    local_id: MessageId,
+    result: Result<MessageId, CoreError>,
+) {
+    match result {
+        Ok(req_id) => {
+            while s.pending_sends.len() >= PENDING_SEND_CAP {
+                if let Some(stale) = s.pending_sends.pop_front() {
+                    fail_send_row(
+                        s,
+                        stale.platform,
+                        &stale.room,
+                        &stale.local_id,
+                        MessageStatus::Failed,
+                    );
+                }
+            }
+            s.pending_sends.push_back(PendingSend {
+                req_id,
+                local_id,
+                platform,
+                room,
+                deadline: Instant::now() + SEND_TIMEOUT,
+            });
+        }
+        Err(error) => {
+            s.composer_notice = Some(error.to_string());
+            fail_send_row(s, platform, &room, &local_id, MessageStatus::Failed);
+        }
+    }
+}
+
+/// T-29: mark one send row with a status in RAM and SQLite; the failure and
+/// timeout paths share it.
+fn fail_send_row(
+    s: &mut Ui,
+    platform: Platform,
+    room: &RoomId,
+    local_id: &MessageId,
+    status: MessageStatus,
+) {
+    s.app.reduce(ProviderEvent::MessageStatusUpdated {
+        platform,
+        room_id: room.clone(),
+        message_id: local_id.clone(),
+        status,
+    });
+    if let Some(store) = s.store.as_ref()
+        && let Err(error) = store.advance_status(platform, room, local_id, status)
+    {
+        let text = format!("store status update failed: {error}");
+        eprintln!("chatmux: {text}");
+        s.store_error = Some(text);
+    }
+}
+
+/// T-29: disconnect, sign-out and crash fail every pending send of one
+/// platform; no marker may leak.
+fn fail_platform_pending(s: &mut Ui, platform: Platform) {
+    let stale: Vec<(RoomId, MessageId)> = s
+        .pending_sends
+        .iter()
+        .filter(|pending| pending.platform == platform)
+        .map(|pending| (pending.room.clone(), pending.local_id.clone()))
+        .collect();
+    s.pending_sends.retain(|pending| pending.platform != platform);
+    for (room, local_id) in stale {
+        fail_send_row(s, platform, &room, &local_id, MessageStatus::Failed);
+    }
+}
+
+/// T-29: the client-generated local id of the next send row.
+fn next_local_id(s: &mut Ui) -> MessageId {
+    s.send_seq = s.send_seq.saturating_add(1);
+    MessageId::new(format!("local-{}", s.send_seq))
+}
+
+/// T-29: retry a Failed row: the reducer moves it Failed -> Sending under the
+/// same id (laws `retry_only_from_failed`, `retry_reuses_row`), SQLite follows,
+/// and the content is re-dispatched with a fresh request id.
+fn retry_failed_send(s: &mut Ui, platform: Platform, room: RoomId, message_id: MessageId) {
+    let Some(content) = s.app.room(platform, &room).and_then(|state| {
+        state
+            .messages()
+            .find(|message| message.id() == &message_id)
+            .map(|message| message.content().clone())
+    }) else {
+        return;
+    };
+    s.app.reduce(AppAction::SendRetry {
+        platform,
+        room_id: room.clone(),
+        message_id: message_id.clone(),
+    });
+    if let Some(store) = s.store.as_ref()
+        && let Err(error) = store.retry_status(platform, &room, &message_id)
+    {
+        let text = format!("store retry failed: {error}");
+        eprintln!("chatmux: {text}");
+        s.store_error = Some(text);
+    }
+    let result = match content {
+        MessageContent::Text(body) => send_text_to(s, platform, room.clone(), &body, None),
+        MessageContent::File { path: Some(path), .. } => {
+            send_file_to(s, platform, room.clone(), Path::new(&path))
+        }
+        _ => Err(CoreError::Provider(String::from("nothing to retry"))),
+    };
+    track_send(s, platform, room, message_id, result);
+}
+
+/// T-29: a composer edit keeps the room's draft current (law
+/// `draft_isolation_other_room`) and fires the throttled typing signal.
+fn on_composer_change(s: &mut Ui, _tx: &mut Tx) {
+    if let Some((platform, room_id)) = s.selected.clone() {
+        s.drafts
+            .set(platform, &room_id, s.composer.text.trim_end());
+    }
+    maybe_send_typing(s);
+}
+
+/// T-29: the throttled typing signal: the first always goes, later ones only
+/// after TYPING_QUIET_MS (laws `typing_first_emits`,
+/// `typing_throttled_within_quiet`, `typing_emits_after_quiet`). An empty
+/// composer cancels immediately.
+fn maybe_send_typing(s: &mut Ui) {
+    let Some((platform, room_id)) = s.selected.clone() else {
+        return;
+    };
+    if s.composer.text.trim().is_empty() {
+        s.typing_last = None;
+        send_typing_to(s, platform, room_id, false);
+        return;
+    }
+    let now = now_ms();
+    let last = s.typing_last.unwrap_or(0);
+    if typing_emits(s.typing_last.is_some(), now, last, TYPING_QUIET_MS) {
+        s.typing_last = Some(now);
+        send_typing_to(s, platform, room_id, true);
+    }
+}
+
+/// T-29: paste handling: a clipboard image becomes a temp-file attachment
+/// chip (USE RUNE: `ClipboardContent::image()`).
+fn paste_into_composer(s: &mut Ui, content: &ClipboardContent) -> bool {
+    let Some(image) = content.image() else {
+        return false;
+    };
+    let dir = s.data_dir.join("pastes");
+    let path = dir.join(format!("paste-{}.png", now_ms()));
+    if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, image.png()).is_err() {
+        s.composer_notice = Some(String::from("could not save the pasted image"));
+        return true;
+    }
+    let size = u64::try_from(image.png().len()).unwrap_or(0);
+    accept_attachment(s, path, size);
+    true
+}
+
+/// T-29: accept one picked/dropped/pasted file: platform support and the size
+/// cap gate it; the winner becomes the attachment chip.
+fn accept_attachment(s: &mut Ui, path: PathBuf, size: u64) {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let Some(platform) = s.selected.as_ref().map(|(platform, _)| *platform) else {
+        return;
+    };
+    if !platform_supports_files(platform) {
+        s.composer_notice =
+            Some(format!("not supported on {}", platform_label(platform)));
+        return;
+    }
+    if size > MAX_ATTACHMENT_BYTES {
+        s.composer_notice = Some(format!(
+            "{} is over the {} cap",
+            name,
+            human_size(MAX_ATTACHMENT_BYTES)
+        ));
+        return;
+    }
+    s.attachment = Some(PendingAttachment { path, name, size });
+    s.composer_notice = None;
+}
+
+/// T-29: which platforms can receive a document send.
+fn platform_supports_files(platform: Platform) -> bool {
+    matches!(
+        platform,
+        Platform::Telegram | Platform::WhatsApp | Platform::Slack
+    )
 }
 
 /// L4: every send takes its capability token from AppState, so no platform can
 /// send while it is not Connected. There is no mock fallback in any build.
-fn send_text_to(s: &mut Ui, platform: Platform, room_id: RoomId, body: &str) -> bool {
+/// Returns the provider's request id (T-29 send pipeline).
+fn send_text_to(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    body: &str,
+    reply_to: Option<MessageId>,
+) -> Result<MessageId, CoreError> {
     match platform {
-        Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
-            s.app
-                .connected::<TelegramMark>(Platform::Telegram)
-                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
-        }),
-        Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
-            s.app
-                .connected::<WhatsAppMark>(Platform::WhatsApp)
-                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
-        }),
-        Platform::Instagram => s.instagram.as_ref().is_some_and(|provider| {
-            s.app
-                .connected::<InstagramMark>(Platform::Instagram)
-                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
-        }),
-        Platform::Messenger => s.messenger.as_ref().is_some_and(|provider| {
-            s.app
-                .connected::<MessengerMark>(Platform::Messenger)
-                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
-        }),
-        Platform::Slack => s.slack.as_ref().is_some_and(|provider| {
-            s.app
-                .connected::<SlackMark>(Platform::Slack)
-                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
-        }),
+        Platform::Telegram => match s.telegram.as_ref() {
+            Some(provider) => match s.app.connected::<TelegramMark>(Platform::Telegram) {
+                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::WhatsApp => match s.whatsapp.as_ref() {
+            Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
+                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Instagram => match s.instagram.as_ref() {
+            Some(provider) => match s.app.connected::<InstagramMark>(Platform::Instagram) {
+                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Messenger => match s.messenger.as_ref() {
+            Some(provider) => match s.app.connected::<MessengerMark>(Platform::Messenger) {
+                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Slack => match s.slack.as_ref() {
+            Some(provider) => match s.app.connected::<SlackMark>(Platform::Slack) {
+                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+    }
+}
+
+/// T-29: file sends through the same L4 token gate.
+fn send_file_to(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    path: &Path,
+) -> Result<MessageId, CoreError> {
+    match platform {
+        Platform::Telegram => match s.telegram.as_ref() {
+            Some(provider) => match s.app.connected::<TelegramMark>(Platform::Telegram) {
+                Some(token) => provider.send_file(&token, &room_id, path),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::WhatsApp => match s.whatsapp.as_ref() {
+            Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
+                Some(token) => provider.send_file(&token, &room_id, path),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Slack => match s.slack.as_ref() {
+            Some(provider) => match s.app.connected::<SlackMark>(Platform::Slack) {
+                Some(token) => provider.send_file(&token, &room_id, path),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Instagram | Platform::Messenger => Err(CoreError::Provider(format!(
+            "not supported on {}",
+            platform_label(platform)
+        ))),
+    }
+}
+
+/// T-29: outbound typing through the same L4 token gate.
+fn send_typing_to(s: &mut Ui, platform: Platform, room_id: RoomId, typing: bool) {
+    match platform {
+        Platform::Telegram => {
+            if let Some(provider) = s.telegram.as_ref()
+                && let Some(token) = s.app.connected::<TelegramMark>(Platform::Telegram)
+            {
+                let _ = provider.send_typing(&token, &room_id, typing);
+            }
+        }
+        Platform::WhatsApp => {
+            if let Some(provider) = s.whatsapp.as_ref()
+                && let Some(token) = s.app.connected::<WhatsAppMark>(Platform::WhatsApp)
+            {
+                let _ = provider.send_typing(&token, &room_id, typing);
+            }
+        }
+        Platform::Instagram => {
+            if let Some(provider) = s.instagram.as_ref()
+                && let Some(token) = s.app.connected::<InstagramMark>(Platform::Instagram)
+            {
+                let _ = provider.send_typing(&token, &room_id, typing);
+            }
+        }
+        Platform::Messenger => {
+            if let Some(provider) = s.messenger.as_ref()
+                && let Some(token) = s.app.connected::<MessengerMark>(Platform::Messenger)
+            {
+                let _ = provider.send_typing(&token, &room_id, typing);
+            }
+        }
+        Platform::Slack => {
+            if let Some(provider) = s.slack.as_ref()
+                && let Some(token) = s.app.connected::<SlackMark>(Platform::Slack)
+            {
+                let _ = provider.send_typing(&token, &room_id, typing);
+            }
+        }
     }
 }
 

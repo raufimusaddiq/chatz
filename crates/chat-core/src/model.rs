@@ -166,6 +166,11 @@ pub enum MessageContent {
         /// Bytes when the provider reports it; 0 means unknown.
         #[serde(default)]
         size: u64,
+        /// T-29: the local file a document send came from, kept so a Failed
+        /// file row can retry (and survive a restart). `None` for provider
+        /// history rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     Sticker {
         url: String,
@@ -348,6 +353,105 @@ impl UnifiedMessage {
         self.status = transition_status(self.status, next);
         self.status
     }
+
+    /// T-29: retry a Failed row: Failed -> Sending under the same id. Only the
+    /// pure `retry_send` moves the status, so a non-Failed row is untouched
+    /// (law `retry_only_from_failed`).
+    pub fn retry(&mut self) {
+        self.status = retry_send(self.status);
+    }
+
+    /// T-29: the store delete/replace guard for a re-delivered write of the
+    /// same key: a non-failed stored row survives; a Failed row is replaced
+    /// (laws `send_row_replace_guard_holds`, `send_row_replace_failed_replaced`).
+    pub(crate) fn replace_status(&mut self, incoming: MessageStatus) {
+        self.status = send_row_replace(self.status, incoming);
+    }
+}
+
+/// The status a fresh local send row starts with: Sending. Mirrors
+/// `send_row_start` in `spec/LAWS.bend`.
+///
+/// LAW: send_local_row_sending
+fn send_row_start() -> MessageStatus {
+    MessageStatus::Sending
+}
+
+/// Whether a local send row is from me: always. Mirrors `send_row_mine`.
+///
+/// LAW: send_local_row_mine
+fn send_row_mine() -> bool {
+    true
+}
+
+/// Builds the optimistic local row of one send: from me, status Sending,
+/// keyed by the client-generated local id. Called by the UI on every send
+/// before the provider is asked (T-29 send pipeline).
+///
+/// The two `send_local_row_*` laws are this constructor's two facts: the row
+/// starts Sending and it is always from me.
+pub fn local_send_message(
+    platform: Platform,
+    room_id: RoomId,
+    id: MessageId,
+    timestamp: i64,
+    content: MessageContent,
+) -> UnifiedMessage {
+    UnifiedMessage::new(
+        platform,
+        room_id,
+        id,
+        timestamp,
+        send_row_mine(),
+        content,
+    )
+    .with_status(send_row_start())
+}
+
+impl UnifiedMessage {
+    /// Applies an explicit starting status (the send pipeline's only entry).
+    fn with_status(mut self, status: MessageStatus) -> Self {
+        self.status = status;
+        self
+    }
+}
+
+/// What a send timeout does to a row: an unacked (Sending) row becomes
+/// Failed; an already-settled row is never moved. Mirrors
+/// `send_timeout_settle` in `spec/LAWS.bend`.
+///
+/// LAW: send_timeout_fails
+/// LAW: send_timeout_settled_untouched
+pub fn send_timeout_settle(status: MessageStatus) -> MessageStatus {
+    match status {
+        MessageStatus::Sending => MessageStatus::Failed,
+        settled => settled,
+    }
+}
+
+/// Retry: only a Failed row moves (Failed -> Sending); every other status is
+/// ignored. Mirrors `retry_send` in `spec/LAWS.bend`.
+///
+/// LAW: retry_only_from_failed
+/// LAW: retry_non_failed_ignored
+pub fn retry_send(status: MessageStatus) -> MessageStatus {
+    match status {
+        MessageStatus::Failed => MessageStatus::Sending,
+        other => other,
+    }
+}
+
+/// The store delete/replace guard: when a row with the same key already
+/// exists, a non-failed stored row survives a re-delivered write; a Failed
+/// row is replaced. Mirrors `send_row_replace` in `spec/LAWS.bend`.
+///
+/// LAW: send_row_replace_guard_holds
+/// LAW: send_row_replace_failed_replaced
+pub fn send_row_replace(stored: MessageStatus, incoming: MessageStatus) -> MessageStatus {
+    match stored {
+        MessageStatus::Failed => incoming,
+        other => other,
+    }
 }
 
 /// Total, monotonic status transition. One-to-one with `transition_status` in
@@ -360,6 +464,7 @@ impl UnifiedMessage {
 /// LAW: status_delivered_no_regress
 /// LAW: status_sent_to_delivered
 /// LAW: status_delivered_to_read
+/// LAW: send_failure_marks_failed
 pub fn transition_status(current: MessageStatus, next: MessageStatus) -> MessageStatus {
     match current {
         // Terminal states ignore everything.

@@ -66,6 +66,26 @@ const fn me_read(text: &'static str) -> DemoMsg {
     }
 }
 
+/// T-29: an optimistic send still waiting for its ack.
+const fn me_sending(text: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: true,
+        sender: "",
+        body: Body::Text(text),
+        status: MessageStatus::Sending,
+    }
+}
+
+/// T-29: a send the provider rejected; the row offers Retry.
+const fn me_failed(text: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: true,
+        sender: "",
+        body: Body::Text(text),
+        status: MessageStatus::Failed,
+    }
+}
+
 const fn them_image(sender: &'static str, url: &'static str) -> DemoMsg {
     DemoMsg {
         from_me: false,
@@ -109,6 +129,10 @@ static ROOMS: &[DemoRoom] = &[
                 "Mara",
                 "Heads up before the call: the full release checklist with every artifact link now lives at https://internal.example.com/chatmux/releases/2026-12-06/windows-installer-and-macos-signing/checklist.md so nobody has to dig through the pinned thread again.",
             ),
+            // T-29: the send pipeline's two unsettled states, visible in the
+            // headless screenshots: a Sending row and a Failed row with Retry.
+            me_sending("Uploading the signed artifact now - 40 MB, bear with me."),
+            me_failed("Push failed: the release branch moved. Retry when ready."),
         ],
     },
     DemoRoom {
@@ -577,6 +601,7 @@ pub(crate) fn seed_state(now: i64) -> AppState {
                 Body::File(name) => MessageContent::File {
                     name: (*name).to_owned(),
                     size: 0,
+                    path: None,
                 },
             };
             let id = MessageId::new(format!("demo-{}-{msg_index}", room.id));

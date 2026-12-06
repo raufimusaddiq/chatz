@@ -414,6 +414,56 @@ impl Store {
         Ok(())
     }
 
+    /// T-29: the ack replace in SQLite: insert the server row under the same
+    /// status guard as [`Store::upsert_message`] (a re-delivered server row
+    /// with the same key keeps its stored status unless it was Failed), then
+    /// delete the local row it replaces. One call, no duplicate rows.
+    ///
+    /// Returns whether the server row was newly inserted.
+    pub fn acknowledge(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        local_id: &MessageId,
+        server: &UnifiedMessage,
+    ) -> Result<bool, CoreError> {
+        let inserted = self.upsert_message(server)?;
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE platform = ?1 AND room_id = ?2 AND id = ?3",
+                params![platform.as_str(), room_id.as_str(), local_id.as_str()],
+            )
+            .map_err(store_err)?;
+        Ok(inserted)
+    }
+
+    /// T-29: retry write: a Failed row goes back to Sending; any other stored
+    /// status survives (the SQL mirror of `retry_send` / `send_row_replace`).
+    pub fn retry_status(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        message_id: &MessageId,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                r#"
+UPDATE messages SET status = CASE status
+    WHEN 'failed' THEN 'sending'
+    ELSE status
+END
+WHERE platform = ?1 AND room_id = ?2 AND id = ?3
+"#,
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    message_id.as_str(),
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// Number of rows for one platform room. Used by the store smoke check.
     pub fn message_count(&self, platform: Platform, room_id: &RoomId) -> Result<u32, CoreError> {
         let count: i64 = self
