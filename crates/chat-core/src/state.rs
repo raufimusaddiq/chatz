@@ -600,8 +600,24 @@ pub enum EchoDecision {
 #[derive(Debug, Clone)]
 struct EchoHold {
     server_id: MessageId,
+    /// T-29 review round 2: the otid the echo carries, when the provider
+    /// exposed one; the ack drops the hold by otid even when the ids differ.
+    otid: Option<MessageId>,
     message: UnifiedMessage,
     deadline: i64,
+}
+
+/// T-29 review round 2: whether an echo's otid matches the ack's otid (the
+/// offline threading id): both present and equal. Mirrors `echo_matches_otid`
+/// in `spec/LAWS.bend`.
+///
+/// LAW: send_echo_matches_otid
+/// LAW: send_echo_matches_otid_missing
+pub fn echo_matches_otid(echo_otid: Option<&MessageId>, ack_otid: Option<&MessageId>) -> bool {
+    match (echo_otid, ack_otid) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// T-29 review: the bounded echo-before-ack buffer. An own-message echo
@@ -655,6 +671,7 @@ impl EchoHolds {
         };
         self.holds.push_back(EchoHold {
             server_id: message.id().clone(),
+            otid: message.otid().cloned(),
             message: message.clone(),
             deadline: now.saturating_add(timeout_ms),
         });
@@ -676,9 +693,25 @@ impl EchoHolds {
     }
 
     /// The SendAck for `server_id` landed: its buffered echo is dropped, the
-    /// ack row is the server row.
-    pub fn drop_ack(&mut self, server_id: &MessageId) {
-        self.holds.retain(|hold| hold.server_id != *server_id);
+    /// ack row is the server row. When the ack carries an otid, a hold with
+    /// that otid is dropped too even when its server id differs (the ack
+    /// invented a temporary id on Instagram/Messenger).
+    pub fn drop_ack(&mut self, server_id: &MessageId, otid: Option<&MessageId>) {
+        self.holds.retain(|hold| {
+            hold.server_id != *server_id
+                && !otid.is_some_and(|otid| hold.otid.as_ref() == Some(otid))
+        });
+    }
+
+    /// T-29 review round 2: take the held echo whose otid matches, so the ack
+    /// replaces the local row with the echo's REAL server id instead of the
+    /// invented one. `None` when no hold carries that otid.
+    pub fn take_otid(&mut self, otid: &MessageId) -> Option<UnifiedMessage> {
+        let index = self
+            .holds
+            .iter()
+            .position(|hold| hold.otid.as_ref() == Some(otid))?;
+        self.holds.remove(index).map(|hold| hold.message)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -960,7 +993,19 @@ impl RoomState {
         self.prune_window();
     }
 
-    /// T-29: retry a Failed row in place: the status moves Failed -> Sending
+    /// T-29 review round 2: discard one row (the user dropping a failed
+    /// send): exactly that row leaves the room; the others stay. Mirrors
+    /// `rows_after_discard` in `spec/LAWS.bend`.
+    ///
+    /// LAW: send_discard_drops_row
+    pub(crate) fn discard_row(&mut self, id: &MessageId) -> bool {
+        let Some(timestamp) = self.index.remove(id) else {
+            return false;
+        };
+        self.messages.remove(&(timestamp, id.clone())).is_some()
+    }
+
+/// T-29: retry a Failed row in place: the status moves Failed -> Sending
     /// and the row keeps its id and key, so a retry never adds a second row.
     /// Returns whether it transitioned, so a double activation (a second
     /// press while the row is already Sending) dispatches nothing.
@@ -1239,6 +1284,17 @@ impl AppState {
             } => {
                 if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
                     room.acknowledge(&local_id, message);
+                }
+                false
+            }
+            // T-29 review round 2: the discarded row leaves the room.
+            AppAction::RowDiscarded {
+                platform,
+                room_id,
+                message_id,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.discard_row(&message_id);
                 }
                 false
             }

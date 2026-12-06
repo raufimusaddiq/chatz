@@ -464,6 +464,61 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
         Ok(())
     }
 
+    /// T-29 review round 2: whether SQLite already holds this message id (in
+    /// any room). The UI checks a freshly generated local id against it before
+    /// use, so a collision regenerates instead of overwriting.
+    pub fn has_message_id(&self, id: &MessageId) -> Result<bool, CoreError> {
+        let held: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(store_err)?;
+        Ok(held)
+    }
+
+    /// T-29 review round 2: every file path a persisted row references, for
+    /// the startup paste sweep: a paste temp file no row references is a
+    /// leftover from an older session.
+    pub fn stored_file_paths(&self) -> Result<Vec<String>, CoreError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT content_json FROM messages")
+            .map_err(store_err)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(store_err)?;
+        let mut paths = Vec::new();
+        for row in rows {
+            let content_json = row.map_err(store_err)?;
+            if let Ok(MessageContent::File {
+                path: Some(path), ..
+            }) = serde_json::from_str::<MessageContent>(&content_json)
+            {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// T-29 review round 2: delete one stored row (the discarded failed send).
+    pub fn delete_message(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        message_id: &MessageId,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE platform = ?1 AND room_id = ?2 AND id = ?3",
+                params![platform.as_str(), room_id.as_str(), message_id.as_str()],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// T-29 review: the launch sweep. A Sending row restored from a crash was
     /// never acked, so once at startup it becomes Failed; every settled status
     /// survives. The SQL CASE mirrors `send_restored_settle` in

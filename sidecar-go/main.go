@@ -127,6 +127,7 @@ type providerEvent struct {
 	Message   *message `json:"message,omitempty"`
 	RoomID    string   `json:"room_id,omitempty"`
 	ReqID     string   `json:"req_id,omitempty"`
+	Otid      string   `json:"otid,omitempty"`
 	MessageID string   `json:"message_id,omitempty"`
 	Status    string   `json:"status,omitempty"`
 	IsTyping  *bool    `json:"is_typing,omitempty"`
@@ -158,6 +159,10 @@ type message struct {
 	Content    any       `json:"content"`
 	Status     string    `json:"status"`
 	Media      *mediaRef `json:"media,omitempty"`
+	// Otid is the offline threading id: messagix stamps it on the inserted
+	// message, and the send ack carries the same value, so the app correlates
+	// an own echo with its ack even when the ids differ.
+	Otid string `json:"otid,omitempty"`
 }
 
 // mediaRef mirrors chat_core::MediaRef. Additive: an older Rust build ignores
@@ -612,13 +617,13 @@ func (s *sidecarServer) handleInstagramEvent(platform string, raw any) {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text, msg.OfflineThreadingId)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text, msg.OfflineThreadingId)
 	}
 }
 
@@ -628,6 +633,7 @@ func (s *sidecarServer) emitInstagramMessage(
 	messageID string,
 	senderID int64,
 	text string,
+	otid string,
 ) {
 	if messageID == "" {
 		return
@@ -658,6 +664,7 @@ func (s *sidecarServer) emitInstagramMessage(
 			IsFromMe:  fromMe,
 			Content:   content,
 			Status:    status,
+			Otid:      otid,
 		},
 	})
 }
@@ -706,6 +713,9 @@ func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
 		Platform: platform,
 		RoomID:   cmd.RoomID,
 		ReqID:    cmd.ReqID,
+		// T-29 review round 2: the ack carries the otid so the echo (which
+		// carries the REAL server id) can be correlated with it.
+		Otid: strconv.FormatInt(otid, 10),
 		Message: &message{
 			Platform:  platform,
 			RoomID:    cmd.RoomID,

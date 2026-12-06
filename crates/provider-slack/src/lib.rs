@@ -713,6 +713,7 @@ pub async fn run_with<T: SlackTransport>(
                                 platform: Platform::Slack,
                                 room_id: room,
                                 req_id,
+                                otid: None,
                                 message,
                             },
                         )
@@ -759,6 +760,7 @@ pub async fn run_with<T: SlackTransport>(
                                 platform: Platform::Slack,
                                 room_id: room,
                                 req_id,
+                                otid: None,
                                 message,
                             },
                         )
@@ -894,6 +896,7 @@ pub async fn run_with<T: SlackTransport>(
                                     platform: Platform::Slack,
                                     room_id: send.room,
                                     req_id: send.req_id,
+                                    otid: None,
                                     message,
                                 },
                             )

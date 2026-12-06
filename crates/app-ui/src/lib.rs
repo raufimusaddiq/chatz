@@ -22,8 +22,9 @@ use chat_core::{
     EchoHolds, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus, Platform,
     PlatformStatus, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage,
     WindowState, burst_individual, burst_summary, compact_badge_label, date_separator,
-    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
-    history_fetch_allowed, inbox_cmp, is_live_message, local_id, local_send_message,
+    echo_matches_otid, exhausted_after_fetch, fetch_history_settles, fetch_history_throttled,
+    group_continues, history_fetch_allowed, inbox_cmp, is_live_message, local_id,
+    local_send_message,
     notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
     platform_status, relink_clears_local, relink_next_auth, relink_notifies_removal,
     row_badge_label, seed_purge_needed, send_timeout_settle, toast_body, toast_preview,
@@ -68,6 +69,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// T-29: pending-marker cap. Past it the oldest marker is failed instead of
 /// kept, so the set can never grow without bound.
 const PENDING_SEND_CAP: usize = 64;
+
+/// T-29 review round 2: bounded otid index cap. Past it the oldest recorded
+/// ack id is dropped, so the index can never grow without bound.
+const OTID_INDEX_CAP: usize = 32;
 
 /// T-29: one outbound typing signal per quiet window (law `typing_throttled_*`).
 const TYPING_QUIET_MS: i64 = 3_000;
@@ -296,6 +301,9 @@ pub struct Ui {
     launch_nonce: i64,
     /// T-29 review: bounded echo-before-ack buffer.
     echo_holds: EchoHolds,
+    /// T-29 review round 2: bounded index of otid -> invented ack id, waiting
+    /// for the echo that carries the REAL server id.
+    otid_index: VecDeque<(MessageId, MessageId)>,
 }
 
 impl std::fmt::Debug for Ui {
@@ -748,6 +756,7 @@ fn headless_init() -> Ui {
         hovered: None,
         launch_nonce: now_ms(),
         echo_holds: EchoHolds::default(),
+        otid_index: VecDeque::new(),
     }
 }
 
@@ -862,6 +871,7 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             room_id,
             req_id,
             message,
+            otid,
         } = &event
         {
             let known = s
@@ -871,9 +881,15 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             if let Some(index) = known
                 && let Some(pending) = s.pending_sends.remove(index)
             {
+                // T-29 review round 2: when the echo was already held under
+                // its otid, the ack replaces the local row with the echo's
+                // REAL server id; otherwise the invented ack row stands and
+                // the otid is indexed so the echo can replace it later.
+                let held_real = otid.as_ref().and_then(|otid| s.echo_holds.take_otid(otid));
+                let replacement = held_real.as_ref().unwrap_or(message);
                 if let Some(store) = s.store.as_ref()
                     && let Err(error) =
-                        store.acknowledge(*platform, room_id, &pending.local_id, message)
+                        store.acknowledge(*platform, room_id, &pending.local_id, replacement)
                 {
                     let text = format!("store ack failed: {error}");
                     eprintln!("chatmux: {text}");
@@ -883,8 +899,15 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                     platform: *platform,
                     room_id: room_id.clone(),
                     local_id: pending.local_id,
-                    message: message.clone(),
+                    message: replacement.clone(),
                 });
+                if held_real.is_none() && let Some(otid) = otid.as_ref() {
+                    push_otid(s, otid.clone(), message.id().clone());
+                }
+                // T-29 review: the paste temp file dies with its ack.
+                if let MessageContent::File { path: Some(path), .. } = replacement.content() {
+                    drop_paste_file(&s.data_dir, Path::new(path));
+                }
             } else {
                 // Unknown req id (restart, late ack): a plain delivery.
                 let mut inserted = false;
@@ -906,7 +929,7 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             changed = true;
             // The ack row is the server row: its buffered echo (if any) is
             // dropped, never inserted beside it.
-            s.echo_holds.drop_ack(message.id());
+            s.echo_holds.drop_ack(message.id(), otid.as_ref());
             continue;
         }
         // T-29 review: an own-message echo while the room has in-flight sends
@@ -914,6 +937,38 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         // so it never inserts a second row next to the local one. Matched by
         // server id only, never by content or room order.
         if let ProviderEvent::MessageReceived { message } = &event {
+            // T-29 review round 2: an echo whose otid matches a recorded ack
+            // replaces the invented row with its REAL server id (one row).
+            if message.otid().is_some() {
+                let position = s
+                    .otid_index
+                    .iter()
+                    .position(|(recorded, _)| echo_matches_otid(message.otid(), Some(recorded)));
+                if let Some(index) = position
+                    && let Some((_, meta_id)) = s.otid_index.remove(index)
+                {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) = store.acknowledge(
+                            message.platform(),
+                            message.room_id(),
+                            &meta_id,
+                            message,
+                        )
+                    {
+                        let text = format!("store ack failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
+                    s.app.reduce(AppAction::SendAck {
+                        platform: message.platform(),
+                        room_id: message.room_id().clone(),
+                        local_id: meta_id,
+                        message: message.clone(),
+                    });
+                    changed = true;
+                    continue;
+                }
+            }
             let in_flight = s.pending_sends.iter().any(|pending| {
                 pending.platform == message.platform()
                     && pending.room.as_str() == message.room_id().as_str()
@@ -1429,7 +1484,13 @@ fn init() -> Ui {
         eprintln!("chatmux: {text}");
         store_error = Some(text);
     }
-    sweep_pastes(&data_dir);
+    // T-29 review round 2: paste temp files survive the sweep only while a
+    // persisted row references them (a Failed row kept for Retry).
+    let referenced: BTreeSet<String> = store
+        .as_ref()
+        .and_then(|store| store.stored_file_paths().ok())
+        .map_or_else(BTreeSet::new, |paths| paths.into_iter().collect());
+    sweep_pastes(&data_dir, &referenced);
 
     let mut ui = Ui {
         app,
@@ -1510,6 +1571,7 @@ fn init() -> Ui {
         hovered: None,
         launch_nonce: now_ms(),
         echo_holds: EchoHolds::default(),
+        otid_index: VecDeque::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -5532,7 +5594,11 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                                 .label("Remove attachment")
                                 .focusable(true)
                                 .on_press(|s: &mut Ui| {
-                                    s.attachment = None;
+                                    // T-29 review: discarding the chip drops
+                                    // its paste temp file.
+                                    if let Some(attachment) = s.attachment.take() {
+                                        drop_paste_file(&s.data_dir, &attachment.path);
+                                    }
                                 })
                                 .child(
                                     text("✕")
@@ -5908,8 +5974,14 @@ fn message_retry_button(
 ) -> El {
     let press_room = room.clone();
     let press_id = message_id.clone();
+    let key_room = room.clone();
+    let key_id = message_id.clone();
+    let discard_room = room;
+    let discard_id = message_id;
+    let retry_key = format!("msg-retry-{}", key_id);
+    let discard_key = format!("msg-discard-{}", key_id);
     row()
-        .key(format!("msg-retry-{}", message_id))
+        .key(retry_key)
         .role("button")
         .label("Retry")
         .focusable(true)
@@ -5924,13 +5996,32 @@ fn message_retry_button(
             if key.key != Key::Enter {
                 return false;
             }
-            retry_failed_send(s, platform, room.clone(), message_id.clone());
+            retry_failed_send(s, platform, key_room.clone(), key_id.clone());
             true
         })
         .child(
             text("Retry")
                 .font(type_::LABEL)
                 .color(danger_color()),
+        )
+        .child(
+            row()
+                .key(discard_key)
+                .role("button")
+                .label("Discard")
+                .focusable(true)
+                .center()
+                .px(4.0)
+                .radius(radius::SM)
+                .hover(t.hover)
+                .on_press(move |s: &mut Ui| {
+                    discard_failed_row(s, platform, discard_room.clone(), discard_id.clone());
+                })
+                .child(
+                    text("✕")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
         )
 }
 
@@ -5967,15 +6058,11 @@ fn send_from_composer(s: &mut Ui) {
     if !body.is_empty() {
         dispatched = dispatch_text_send(s, platform, room_id.clone(), body, reply.as_ref());
     }
+    // T-29 review: the paste temp file survives the enqueue - the provider
+    // reads it after - and dies with the row's ack, its final enqueue
+    // failure, a chip/row discard, or the startup sweep.
     if let Some(attachment) = s.attachment.take() {
-        // T-29 review: a paste temp file lives for one send, success or
-        // failure; a restart sweeps the rest.
-        let owned_paste = attachment.path.starts_with(s.data_dir.join("pastes"));
-        let path = attachment.path.clone();
         dispatched = dispatch_file_send(s, platform, room_id.clone(), attachment) || dispatched;
-        if owned_paste {
-            drop_paste_file(&s.data_dir, &path);
-        }
     }
     if dispatched {
         s.composer.text.clear();
@@ -6041,6 +6128,11 @@ fn dispatch_file_send(
     insert_local_row(s, &message);
     let result = send_file_to(s, platform, room_id.clone(), &attachment.path);
     let accepted = result.is_ok();
+    // T-29 review: an enqueue failure is the final failure - the provider
+    // never reads the paste file, so it goes now.
+    if !accepted {
+        drop_paste_file(&s.data_dir, &attachment.path);
+    }
     track_send(s, platform, room_id, local_id, result);
     accepted
 }
@@ -6117,6 +6209,45 @@ fn track_send(
     }
 }
 
+/// T-29 review round 2: record an ack's invented id against its otid, so the
+/// echo carrying the REAL server id can replace it. Bounded: past the cap the
+/// oldest entry is dropped.
+fn push_otid(s: &mut Ui, otid: MessageId, meta_id: MessageId) {
+    while s.otid_index.len() >= OTID_INDEX_CAP
+        && s.otid_index.pop_front().is_some()
+    {}
+    s.otid_index.push_back((otid, meta_id));
+}
+
+/// T-29 review round 2: discard a failed send: the row leaves the room, its
+/// SQLite row goes with it, and its paste temp file too.
+fn discard_failed_row(s: &mut Ui, platform: Platform, room: RoomId, message_id: MessageId) {
+    let paste = s.app.room(platform, &room).and_then(|state| {
+        state
+            .messages()
+            .find(|message| message.id() == &message_id)
+            .and_then(|message| match message.content() {
+                MessageContent::File { path: Some(path), .. } => Some(path.clone()),
+                _ => None,
+            })
+    });
+    s.app.reduce(AppAction::RowDiscarded {
+        platform,
+        room_id: room.clone(),
+        message_id: message_id.clone(),
+    });
+    if let Some(store) = s.store.as_ref()
+        && let Err(error) = store.delete_message(platform, &room, &message_id)
+    {
+        let text = format!("store discard failed: {error}");
+        eprintln!("chatmux: {text}");
+        s.store_error = Some(text);
+    }
+    if let Some(path) = paste {
+        drop_paste_file(&s.data_dir, Path::new(&path));
+    }
+}
+
 /// T-29: mark one send row with a status in RAM and SQLite; the failure and
 /// timeout paths share it.
 fn fail_send_row(
@@ -6157,10 +6288,29 @@ fn fail_platform_pending(s: &mut Ui, platform: Platform) {
 }
 
 /// T-29: the client-generated local id of the next send row. T-29 review:
-/// `local-<launch nonce>-<seq>`, unique across restarts.
+/// `local-<launch nonce>-<seq>-<random>`, unique across restarts; T-29 review
+/// round 2 adds the random component and a store check, so a fresh id never
+/// equals a persisted one.
 fn next_local_id(s: &mut Ui) -> MessageId {
-    s.send_seq = s.send_seq.saturating_add(1);
-    local_id(s.launch_nonce, s.send_seq)
+    let mut attempts = 0_usize;
+    loop {
+        s.send_seq = s.send_seq.saturating_add(1);
+        let candidate = local_id(s.launch_nonce, s.send_seq, random_nonce());
+        let held = s
+            .store
+            .as_ref()
+            .is_some_and(|store| store.has_message_id(&candidate).unwrap_or(true));
+        attempts = attempts.saturating_add(1);
+        if !held || attempts >= 4 {
+            return candidate;
+        }
+    }
+}
+
+/// T-29 review round 2: the random component of a local id; the clock is the
+/// fallback when the OS RNG refuses.
+fn random_nonce() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| u64::try_from(now_ms()).unwrap_or(0))
 }
 
 /// T-29: retry a Failed row: the reducer moves it Failed -> Sending under the
@@ -6319,15 +6469,24 @@ pub fn drop_paste_file(data_dir: &Path, path: &Path) {
 }
 
 /// T-29 review: startup sweep of `<data>/pastes`: paste temp files only live
-/// for one session. Returns how many files it removed.
-pub fn sweep_pastes(data_dir: &Path) -> usize {
+/// for one session. T-29 review round 2: a file a persisted row still
+/// references (a Failed row kept for Retry) survives the sweep. Returns how
+/// many files it removed.
+pub fn sweep_pastes(data_dir: &Path, referenced: &BTreeSet<String>) -> usize {
     let dir = data_dir.join("pastes");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
     let mut removed = 0_usize;
     for entry in entries.flatten() {
-        if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if referenced.contains(path.to_string_lossy().as_ref()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
             removed = removed.saturating_add(1);
         }
     }

@@ -1290,6 +1290,7 @@ async fn send_text(
                         platform: Platform::Telegram,
                         room_id: room.clone(),
                         req_id,
+                        otid: None,
                         message: body,
                     },
                 )
@@ -1387,6 +1388,7 @@ async fn send_file(
                     platform: Platform::Telegram,
                     room_id: room.clone(),
                     req_id,
+                    otid: None,
                     message: body,
                 },
             )

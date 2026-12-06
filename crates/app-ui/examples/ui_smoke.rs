@@ -24,7 +24,7 @@ fn paste_and_retry_checks() -> Result<(), String> {
     std::fs::create_dir_all(&pastes).map_err(|error| error.to_string())?;
     std::fs::write(pastes.join("a.png"), b"a").map_err(|error| error.to_string())?;
     std::fs::write(pastes.join("b.png"), b"bb").map_err(|error| error.to_string())?;
-    if sweep_pastes(&dir) != 2 {
+    if sweep_pastes(&dir, &std::collections::BTreeSet::new()) != 2 {
         return Err(String::from("T-29 r1: startup sweep did not clear the pastes dir"));
     }
     std::fs::write(pastes.join("c.png"), b"c").map_err(|error| error.to_string())?;

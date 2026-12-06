@@ -222,6 +222,13 @@ pub struct UnifiedMessage {
     /// contact push name). Never a raw JID in the UI; `None` when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_name: Option<String>,
+    /// T-29 review round 2: the offline threading id (otid) an own-message
+    /// echo carries, when the provider exposes one. The sidecar stamps it on
+    /// BOTH the ack and the echo, so the app correlates a send with its real
+    /// server id even when the ack invents a temporary one. Session-scoped:
+    /// never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    otid: Option<MessageId>,
     content: MessageContent,
     status: MessageStatus,
     /// Attachment metadata, separate from `MessageContent` so media can evolve
@@ -247,6 +254,7 @@ impl UnifiedMessage {
             timestamp,
             is_from_me,
             sender_name: None,
+            otid: None,
             content,
             status: MessageStatus::Sending,
             media: None,
@@ -275,6 +283,7 @@ impl UnifiedMessage {
             timestamp,
             is_from_me,
             sender_name,
+            otid: None,
             content,
             status,
             media: media.map(Box::new),
@@ -303,6 +312,20 @@ impl UnifiedMessage {
 
     pub fn sender_name(&self) -> Option<&str> {
         self.sender_name.as_deref()
+    }
+
+    /// T-29 review round 2: the otid of an own-message echo, when the provider
+    /// exposed one (session-scoped, never persisted).
+    pub fn otid(&self) -> Option<&MessageId> {
+        self.otid.as_ref()
+    }
+
+    /// Sets the otid on a freshly built echo message. `None` keeps the
+    /// existing value (same rule as `set_sender_name`).
+    pub fn set_otid(&mut self, otid: Option<MessageId>) {
+        if otid.is_some() {
+            self.otid = otid;
+        }
     }
 
     pub fn content(&self) -> &MessageContent {
@@ -376,8 +399,9 @@ impl UnifiedMessage {
 ///
 /// LAW: send_local_id_unique
 /// LAW: send_local_id_seq_unique
-pub fn local_id(launch: i64, seq: u64) -> MessageId {
-    MessageId::new(format!("local-{launch}-{seq}"))
+/// LAW: send_local_id_random_unique
+pub fn local_id(launch: i64, seq: u64, nonce: u64) -> MessageId {
+    MessageId::new(format!("local-{launch}-{seq}-{nonce}"))
 }
 
 /// The status a fresh local send row starts with: Sending. Mirrors

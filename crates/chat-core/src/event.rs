@@ -133,6 +133,12 @@ pub enum ProviderEvent {
         room_id: RoomId,
         req_id: MessageId,
         message: UnifiedMessage,
+        /// T-29 review round 2: the offline threading id (otid) when the
+        /// provider exposes one. The ack and the echo both carry it, so the
+        /// app correlates a send with its real server id even when the ack
+        /// invents a temporary one (`meta-<otid>` on Instagram/Messenger).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        otid: Option<MessageId>,
     },
     Typing {
         platform: Platform,
@@ -268,6 +274,14 @@ pub enum AppAction {
     /// T-29: the user retried a Failed row. The row goes Failed -> Sending
     /// under the SAME id (laws `retry_only_from_failed`, `retry_reuses_row`).
     SendRetry {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+    },
+    /// T-29 review round 2: the user discarded a failed send. Exactly that
+    /// row leaves the room (law `send_discard_drops_row`); the caller also
+    /// deletes its SQLite row and its paste temp file.
+    RowDiscarded {
         platform: Platform,
         room_id: RoomId,
         message_id: MessageId,

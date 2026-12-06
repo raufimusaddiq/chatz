@@ -53,7 +53,7 @@ pub use state::{
     AppState, BadgeScale, EchoDecision, EchoHolds, ECHO_HOLD_CAP, FetchOutcome, PlatformSlot,
     PlatformStatus, RAM_ROOM_WINDOW, RoomState, RowBadge, SyncState, WindowState,
     advance_snapshot_watermark, badge_cap, badge_cap_rank, badge_units_scale, compact_badge_label,
-    date_separator, exhausted_after_fetch, fetch_clears_guard, fetch_history_settles,
+    date_separator, echo_matches_otid, exhausted_after_fetch, fetch_clears_guard, fetch_history_settles,
     fetch_history_throttled, group_continues, history_fetch_allowed, inbox_cmp, live_enters_window,
     next_sync_phase, next_unread_live, next_unread_row, notify_on_new_row,
     own_message_while_shifted, pill_increments, platform_status, preferred_name,

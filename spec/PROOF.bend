@@ -1824,3 +1824,19 @@ def Laws.send_echo_idle_room_inserts():
 
 def Laws.send_echo_other_sender_inserts():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 2: random local ids, otid echo matching, discarded rows
+# ---------------------------------------------------------------------------
+
+def Laws.send_local_id_random_unique():
+  {==}
+
+def Laws.send_echo_matches_otid():
+  {==}
+
+def Laws.send_echo_matches_otid_missing():
+  {==}
+
+def Laws.send_discard_drops_row():
+  {==}

@@ -4632,37 +4632,44 @@ law send_restored_settled_kept:
 # `local_id`.
 
 type LocalId is Data:
-  MkLocalId{launch: Nat, n: Nat}
+  MkLocalId{launch: Nat, n: Nat, r: Nat}
 
-def local_id(launch: Nat, n: Nat) -> LocalId:
-  MkLocalId{launch, n}
+def local_id(launch: Nat, n: Nat, r: Nat) -> LocalId:
+  MkLocalId{launch, n, r}
 
-def local_id_cmp_seq(r: Cmp) -> Bool:
+def local_id_cmp_random(r: Cmp) -> Bool:
   match r:
     case EQ{}:
       True{}
     case _:
       False{}
 
-def local_id_cmp_launch(r: Cmp, an: Nat, bn: Nat) -> Bool:
+def local_id_cmp_seq(r: Cmp, ar: Nat, br: Nat) -> Bool:
   match r:
     case EQ{}:
-      local_id_cmp_seq(Nat.cmp(an, bn))
+      local_id_cmp_random(Nat.cmp(ar, br))
+    case _:
+      False{}
+
+def local_id_cmp_launch(r: Cmp, an: Nat, ar: Nat, bn: Nat, br: Nat) -> Bool:
+  match r:
+    case EQ{}:
+      local_id_cmp_seq(Nat.cmp(an, bn), ar, br)
     case _:
       False{}
 
 def local_id_same(a: LocalId, b: LocalId) -> Bool:
   match a:
-    case MkLocalId{al, an}:
+    case MkLocalId{al, an, ar}:
       match b:
-        case MkLocalId{bl, bn}:
-          local_id_cmp_launch(Nat.cmp(al, bl), an, bn)
+        case MkLocalId{bl, bn, br}:
+          local_id_cmp_launch(Nat.cmp(al, bl), an, ar, bn, br)
 
 law send_local_id_unique:
-  {local_id_same(local_id(1n, 0n), local_id(2n, 7n)) == False{} : Bool}
+  {local_id_same(local_id(1n, 0n, 0n), local_id(2n, 7n, 9n)) == False{} : Bool}
 
 law send_local_id_seq_unique:
-  {local_id_same(local_id(5n, 1n), local_id(5n, 2n)) == False{} : Bool}
+  {local_id_same(local_id(5n, 1n, 3n), local_id(5n, 2n, 3n)) == False{} : Bool}
 
 # Echo-before-ack: an own-message echo while the room has in-flight sends is
 # held (bounded) until its SendAck arrives or the send times out, so the room
@@ -4687,3 +4694,54 @@ law send_echo_idle_room_inserts:
 
 law send_echo_other_sender_inserts:
   {echo_holds(False{}, True{}) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 2: random local ids, otid echo matching, discarded rows
+# ---------------------------------------------------------------------------
+# The local id carries a random component on top of launch and sequence, so a
+# fresh id never equals a persisted one even when launch and sequence repeat.
+
+law send_local_id_random_unique:
+  {local_id_same(local_id(5n, 1n, 3n), local_id(5n, 1n, 4n)) == False{} : Bool}
+
+# Echo matching by the offline threading id: the sidecar stamps the otid on
+# BOTH the ack and the echo, so an echo whose otid equals the ack's otid
+# matches the held echo even when their server ids differ (the invented
+# `meta-<otid>` versus the real id). Mirrors `echo_matches_otid`.
+
+def echo_otid_eq(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def echo_matches_otid(echo_otid: Nat, ack_otid: Nat) -> Bool:
+  match echo_otid:
+    case 0n:
+      False{}
+    case 1n+p:
+      match ack_otid:
+        case 0n:
+          False{}
+        case 1n+q:
+          echo_otid_eq(Nat.cmp(p, q))
+
+law send_echo_matches_otid:
+  {echo_matches_otid(3n, 3n) == True{} : Bool}
+
+law send_echo_matches_otid_missing:
+  {echo_matches_otid(0n, 3n) == False{} : Bool}
+
+# Discarding a failed row drops exactly that row; the others stay. Mirrors
+# `RoomState::discard_row`.
+
+def rows_after_discard(rows: Nat) -> Nat:
+  match rows:
+    case 0n:
+      0n
+    case 1n+p:
+      p
+
+law send_discard_drops_row:
+  {rows_after_discard(1n) == 0n : Nat}

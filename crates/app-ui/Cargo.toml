@@ -10,6 +10,7 @@ workspace = true
 chat-core = { path = "../chat-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
+getrandom = "0.4"
 provider-telegram = { path = "../provider-telegram" }
 provider-sidecar = { path = "../provider-sidecar" }
 provider-slack = { path = "../provider-slack" }
