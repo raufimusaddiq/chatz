@@ -10,7 +10,7 @@
 use std::process::{Command, ExitCode};
 
 use app_ui::design::chat_fx::{
-    ActionBarAction, date_separator, highlight_flash, jump_to_latest, message_action_bar,
+    self, ActionBarAction, date_separator, highlight_flash, jump_to_latest, message_action_bar,
     quick_reaction_picker, status_ticks, typing_indicator, unread_badge,
 };
 use app_ui::design::icons::Icon;
@@ -42,6 +42,8 @@ struct Demo {
     new_since: u32,
     /// Bumped by "flash": replays the highlight on message 0.
     flash: u32,
+    /// The generation of the badge pop on screen; `badge_replays` bumps it.
+    badge_gen: u32,
 }
 
 fn init() -> Demo {
@@ -54,6 +56,7 @@ fn init() -> Demo {
         at_bottom: true,
         new_since: 0,
         flash: 0,
+        badge_gen: 0,
     }
 }
 
@@ -140,9 +143,10 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
             .radius(theme::BUBBLE_RADIUS)
             .fill(if *mine { r.bubble_out } else { r.bubble_in })
             .border(1.0, if *mine { r.accent_fill } else { r.border });
-        // The jump highlight: a wash pinned over this bubble, replayed on
-        // "flash". Message 0 is the jumped-to one.
-        if index == 0 {
+        // The jump highlight: a wash pinned over this bubble, mounted only
+        // while a flash is active and replayed on "flash". Message 0 is the
+        // jumped-to one.
+        if index == 0 && s.flash > 0 {
             bubble = bubble.child(highlight_flash(s.flash, &kit));
         }
         bubble = bubble
@@ -234,7 +238,6 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
                                         .color(r.accent_text.alpha(0.8)),
                                 )
                                 .child(status_ticks(s.status, &kit, &motion))
-                                .child(unread_badge(s.unread, s.unread_prev, &kit)),
                         ),
                 ),
         );
@@ -335,7 +338,7 @@ fn controls(s: &Demo, kit: &Kit, r: &Roles, motion: &Motion) -> El {
                 .key("ctl-badge-row")
                 .gap(spacing::S2)
                 .center_y()
-                .child(unread_badge(s.unread, s.unread_prev, kit))
+                .child(unread_badge(s.unread, s.unread_prev, s.badge_gen, kit))
                 .child(
                     text("unread badge (pops on change)")
                         .font(kit.ty.text_xsmall)
@@ -407,8 +410,7 @@ fn shots() -> ExitCode {
         "bubble-1",
         "message-0",
         "tick-sending",
-        "unread-badge-2",
-        "highlight-flash-0",
+        "unread-badge-0",
     ]
     .iter()
     .copied()
@@ -417,6 +419,17 @@ fn shots() -> ExitCode {
     if !missing.is_empty() {
         eprintln!("proto_chat_fx: missing: {missing:?}");
         return ExitCode::FAILURE;
+    }
+    // The read tick's ink must clear 3:1 on an own bubble in both themes.
+    for dark in [true, false] {
+        let kit = theme::kit(dark, rune::SystemAccent::DEFAULT.accent(dark));
+        let roles = Roles::of(&kit);
+        let ratio = theme::contrast(chat_fx::read_ink(&roles), roles.bubble_out);
+        println!("proto_chat_fx: read ink/own bubble ({theme}): {ratio:.2}:1", theme = if dark { "dark" } else { "light" });
+        if ratio < 3.0 {
+            eprintln!("proto_chat_fx: read ink only {ratio:.2}:1 on {dark}-theme own bubble");
+            return ExitCode::FAILURE;
+        }
     }
 
     let Ok(exe) = std::env::current_exe() else {

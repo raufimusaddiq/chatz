@@ -105,6 +105,13 @@ pub fn typing_indicator(kit: &Kit) -> El {
 // Send-status ticks
 // ---------------------------------------------------------------------------
 
+/// The read tick's ink: the accent lightened 60 % toward white so it clears
+/// 3:1 on an own bubble's accent fill in both themes — the gallery measures
+/// the pair (shots) and fails below 3:1.
+pub fn read_ink(r: &Roles) -> Color {
+    r.accent_link.mix(Color::WHITE, 0.6)
+}
+
 /// The tick a message's status draws: clock while sending, one check when
 /// sent, two when delivered, two in the accent when read, an alert when
 /// failed. The order is chat-core's proven lattice (`transition_status`), so
@@ -115,10 +122,8 @@ pub fn status_ticks(status: MessageStatus, kit: &Kit, motion: &Motion) -> El {
         MessageStatus::Sending => (Icon::Clock, r.text_muted),
         MessageStatus::Sent => (Icon::Check, r.text_muted),
         MessageStatus::Delivered => (Icon::DoubleCheck, r.text_muted),
-        // Read only ever draws on an own bubble (the accent fill), so the ink
-        // is the accent lightened past the fill's own blue: still blue, but
-        // clear of it at 3:1.
-        MessageStatus::Read => (Icon::DoubleCheck, r.accent_link.mix(Color::WHITE, 0.45)),
+        // Read only ever draws on an own bubble (the accent fill).
+        MessageStatus::Read => (Icon::DoubleCheck, read_ink(&r)),
         MessageStatus::Failed => (Icon::Error, r.danger),
     };
     // Keyed by status: a change swaps the glyph through the presence fade, and
@@ -143,17 +148,18 @@ const POP: [Beat; 3] = [
     Beat::new(0.28).scale(1.0).opacity(1.0),
 ];
 
-/// The unread badge. `prev` is the count it last drew: unchanged keeps the
-/// same key (no replay), changed mounts a new one and the pop plays
-/// ([`badge_replays`]). Zero draws nothing.
-pub fn unread_badge(count: u32, prev: u32, kit: &Kit) -> El {
+/// The unread badge. `prev` is the count it last drew and `held` the
+/// generation of the pop currently on screen: [`badge_replays`] decides
+/// whether the generation bumps (a new key, the pop replays) or the held pop
+/// stays (same key, no replay). Zero draws nothing.
+pub fn unread_badge(count: u32, prev: u32, held: u32, kit: &Kit) -> El {
     if count == 0 {
         return row().key("unread-badge-none");
     }
     let r = Roles::of(kit);
-    let shown = if badge_replays(prev, count) { count } else { prev };
+    let generation = if badge_replays(prev, count) { held + 1 } else { held };
     row()
-        .key(format!("unread-badge-{shown}"))
+        .key(format!("unread-badge-{generation}"))
         .h(18.0)
         .px(7.0)
         .center()
@@ -216,7 +222,8 @@ pub fn highlight_flash(generation: u32, kit: &Kit) -> El {
 
 /// The date separator between message groups: holds to the top of the scroll
 /// viewport while its group scrolls under it, with a hairline shadow once
-/// stuck (`El::sticky_top` / `El::stuck_shadow`).
+/// stuck (`El::sticky_top` / `El::stuck_shadow`). It fills with the card
+/// surface so it never reads as a strip over the chat.
 pub fn date_separator(label: &str, kit: &Kit) -> El {
     let r = Roles::of(kit);
     let hairline = || row().grow(1.0).h(1.0).fill(r.border);
@@ -226,7 +233,7 @@ pub fn date_separator(label: &str, kit: &Kit) -> El {
         .center_y()
         .gap(spacing::S2)
         .py(spacing::S2)
-        .fill(r.bg)
+        .fill(kit.c.layer_01)
         .sticky_top(0.0)
         .stuck_shadow(Shadow {
             y: 1.0,

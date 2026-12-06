@@ -35,12 +35,19 @@ the single `pub mod design;` line.
   the runtime, and the only essential feedback (button colours) keeps its
   curve through `Motion`. That is the T-39 law applied, not re-proved.
 - **Read ticks lightened.** Read draws only on an own bubble (the accent
-  fill), so its ink is `accent_link` mixed 45 % toward white: still blue, but
-  clear of the fill at 3:1 (the raw accent fails on its own fill).
+  fill), so its ink (`chat_fx::read_ink`) is `accent_link` mixed 60 % toward
+  white: still blue, and measured at 3.28:1 (dark) / 3.24:1 (light) on the
+  fill — the gallery's `--shots` fails the run below 3:1, so the pair stays
+  measured. The raw accent was 2.75:1 and failed.
 - **The flash is a wash, not a bubble animation.** A pinned accent wash
-  (alpha 0.8, halved again mid-fade by the sequence) fades out over 1.2 s;
+  (alpha 0.8, halved again mid-fade by the sequence) fades out over 1.2 s,
+  mounted only while a flash is active so an idle chat never tints;
   animating the bubble itself would dip the text too. A new `generation`
   replays it via the key.
+- **The badge lives on inbox rows and the jump pill**, never inside a bubble.
+  It carries the held pop generation: `badge_replays(prev, count)` bumps the
+  generation (a new key, the pop replays) only when the count changed, so the
+  mirror decides the replay instead of a dead branch.
 - **Copy icon.** The action bar needs a fourth glyph; T-43's set had none, so
   `assets/icons/copy.svg` (Lucide, ISC) joins the set as `Icon::Copy`.
 
@@ -58,8 +65,11 @@ the single `pub mod design;` line.
   card `surface3` + 1 pt `border` + soft shadow; enters on `Motion::overlay`.
 - Pill: 30 pt tall, radius 15, padding S3, 14 pt chevron, `text_xsmall_medium`
   label on `accent_fill` with white ink.
-- Ticks: 13 pt glyphs; ink `text_muted` (sending/sent/delivered), lightened
-  accent (read), `danger` (failed).
+- Ticks: 13 pt glyphs; ink `text_muted` (sending/sent/delivered),
+  `read_ink` = accent lightened 60 % (read, measured ≥ 3:1), `danger`
+  (failed).
+- Date separator: fills the card surface (`kit.c.layer_01`), hairlines
+  `border`, stuck shadow y 1 / blur 8 at black 25 %.
 - Spacing and radii: `design::theme::spacing` and the kit's, never new values.
 
 ## Screenshots (`target/ux/`, written by `--shots`, all 0.6 s in)
