@@ -1,0 +1,504 @@
+//! DEBUG-ONLY demo dataset for headless screenshots (T-26).
+//!
+//! `mod demo` is compiled only under `cfg(debug_assertions)`, so a release
+//! build has no seed at all: a platform that is not signed in shows the
+//! sign-in state, never demo chats. The room ids here must stay inside
+//! `chat_core::DEMO_ROOM_IDS`, which is what a release build deletes from an
+//! older install once at startup.
+
+use std::collections::BTreeSet;
+
+use chat_core::{
+    AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
+    RoomId, SyncPhase, UnifiedMessage,
+};
+
+/// Fixed clock so screenshots are byte-stable. ~7 days of history in total.
+const BASE_MS: i64 = 1_700_000_000_000;
+const HOUR_MS: i64 = 3_600_000;
+
+enum Body {
+    Text(&'static str),
+    Image(&'static str),
+    File(&'static str),
+}
+
+struct DemoMsg {
+    from_me: bool,
+    sender: &'static str,
+    body: Body,
+    status: MessageStatus,
+}
+
+struct DemoRoom {
+    platform: Platform,
+    id: &'static str,
+    name: &'static str,
+    msgs: &'static [DemoMsg],
+}
+
+const fn them(sender: &'static str, text: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: false,
+        sender,
+        body: Body::Text(text),
+        status: MessageStatus::Read,
+    }
+}
+
+const fn me(text: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: true,
+        sender: "",
+        body: Body::Text(text),
+        status: MessageStatus::Delivered,
+    }
+}
+
+const fn me_read(text: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: true,
+        sender: "",
+        body: Body::Text(text),
+        status: MessageStatus::Read,
+    }
+}
+
+const fn them_image(sender: &'static str, url: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: false,
+        sender,
+        body: Body::Image(url),
+        status: MessageStatus::Read,
+    }
+}
+
+const fn them_file(sender: &'static str, name: &'static str) -> DemoMsg {
+    DemoMsg {
+        from_me: false,
+        sender,
+        body: Body::File(name),
+        status: MessageStatus::Read,
+    }
+}
+
+static ROOMS: &[DemoRoom] = &[
+    // ------------------------------------------------------------------ Telegram
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-team",
+        name: "Team Standup",
+        msgs: &[
+            them("Mara", "Morning all - standup in 10? I'll start the call."),
+            them("Jules", "On my way, coffee first ☕"),
+            me_read("I'll walk through the native sync prototype."),
+            them("Mara", "Reminder: the release checklist is in the pinned message. Two things left, the Windows installer and the macOS signing."),
+            them_file("Mara", "release-checklist.md"),
+            them("Ravi", "Windows installer is green on my machine, I'll upload the artifact after this call."),
+            me("Perfect. macOS signing is next on my list."),
+            them("Mara", "Great, see you in a minute."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-rust",
+        name: "Rustacean Lounge",
+        msgs: &[
+            them("Sven", "Borrow checker finally happy with the window state machine."),
+            me_read("No Arc<Mutex> in sight."),
+            them("Ada", "Next step is the reducer, everything through one entry point."),
+            them("Ada", "Took me a while but the typestate token is worth it."),
+            me("Now the paging edge cases. History never counts as unread."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-mom",
+        name: "Mom",
+        msgs: &[
+            them("Mom", "Did you eat something proper today? 🍲"),
+            me_read("Yes, made pasta with the sauce you gave me."),
+            them("Mom", "Good. Call me when you have a minute, nothing urgent."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-trip",
+        name: "Iceland Trip 🏔",
+        msgs: &[
+            them("Nina", "Flights booked! 14-21 March, Reykjavik in, Akureyri out."),
+            them("Tomas", "Who is driving? I can rent the 4x4 under my name."),
+            me_read("I'll split the rental with you."),
+            them("Nina", "Sending the route as a PDF, it has the huts and the fuel stops."),
+            them_file("Nina", "iceland-route.pdf"),
+            them("Tomas", "That second hut has no signal, download the maps offline 🌋"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-design",
+        name: "Design Crew",
+        msgs: &[
+            them("Iris", "New sidebar mock is up, the status labels replace the dots."),
+            them_image("Iris", "https://cdn.example.com/sidebar-status.png"),
+            me("Love it. One label per platform, no guessing."),
+            them("Iris", "Exactly. If it's syncing, it says the percentage."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Telegram,
+        id: "tg-alerts",
+        name: "Deploy Alerts",
+        msgs: &[
+            them("Deploy Bot", "release-2026.12.05 deployed to production at 21:14 UTC."),
+            them("Deploy Bot", "gate-linux passed in 8m 12s."),
+            them("Deploy Bot", "gate-windows passed in 11m 03s."),
+        ],
+    },
+    // ------------------------------------------------------------------ WhatsApp
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-family",
+        name: "Family",
+        msgs: &[
+            them("Dad", "Dinner at 7? Your aunt is coming over."),
+            me_read("I'll bring dessert."),
+            them("Sister", "I can do the salad 🥗"),
+            them("Dad", "Great, see you both then."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-plans",
+        name: "Weekend Plans",
+        msgs: &[
+            them("Owen", "Trail starts at 8, bring water."),
+            them("Priya", "Forecast says light rain, take a shell."),
+            me("I'll be there. Car park or the station?"),
+            them("Owen", "Car park, the north entrance."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-football",
+        name: "Sunday Football ⚽",
+        msgs: &[
+            them("Coach Ben", "We are one short for Sunday, anyone free?"),
+            me_read("I can play, count me in."),
+            them("Luca", "Same, I'll bring the bibs."),
+            them("Coach Ben", "Perfect, 10am at the usual pitch."),
+            them_file("Coach Ben", "team-sheet-week12.pdf"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-bookclub",
+        name: "Book Club",
+        msgs: &[
+            them("Hana", "Chapter 12 broke me. That last paragraph."),
+            them("Marco", "I had to put it down for a minute, honestly."),
+            me("Same here. The ending earns it though."),
+            them("Hana", "Next meeting is at mine, Thursday 7:30."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-neighbours",
+        name: "Maple Street",
+        msgs: &[
+            them("Mrs. Patel", "Does anyone know why the bins were not collected?"),
+            them("Tom", "Council says tomorrow, there was a driver shortage."),
+            me("Thanks for checking Tom."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::WhatsApp,
+        id: "wa-work",
+        name: "Work Friends",
+        msgs: &[
+            them("Elena", "Lunch at the place across the road? The new one."),
+            them("Sam", "Yes please, I need out of this building for an hour."),
+            me("Meet in the lobby at 12:30."),
+            them("Elena", "Bringing the intern too, she has not seen the good sandwich place yet."),
+        ],
+    },
+    // ----------------------------------------------------------------- Instagram
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-ana",
+        name: "Ana",
+        msgs: &[
+            them("Ana", "That UI screenshot looks clean."),
+            me_read("Thanks! Native GPU, no WebView."),
+            them("Ana", "Sending you the photo from the shoot, pick whichever you like."),
+            them_image("Ana", "https://cdn.example.com/ana-shoot-04.jpg"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-leo",
+        name: "Leo",
+        msgs: &[
+            them("Leo", "Are you coming on Saturday? It's at the place by the river."),
+            me("Wouldn't miss it. What time?"),
+            them("Leo", "8ish, bring something to share 🎉"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-studio",
+        name: "Nova Studio",
+        msgs: &[
+            them("Nova", "New drop is live, the reels are doing well."),
+            them_image("Nova", "https://cdn.example.com/nova-drop-12.jpg"),
+            me("The second frame is the one."),
+            them("Nova", "Agreed, we are using it for the banner."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-climbing",
+        name: "Climbing Crew",
+        msgs: &[
+            them("Kit", "Indoor session tonight, the new bouldering wall is open."),
+            me_read("I'm in, need to shake off the week."),
+            them("Kit", "Meet at 6:30 by the lockers."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-coffee",
+        name: "Coffee Club",
+        msgs: &[
+            them("Rosa", "Tried the new Ethiopian bean, it is all citrus and honey."),
+            them("Dev", "Save me a cup, I'll swing by after work."),
+            me("Putting the kettle on now ☕"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Instagram,
+        id: "ig-tattoo",
+        name: "Tattoo Ideas",
+        msgs: &[
+            them("Mila", "Found the artist I told you about, she has a waitlist."),
+            them_image("Mila", "https://cdn.example.com/tattoo-flash-set.jpg"),
+            me("The fine line one in the corner is perfect."),
+            them("Mila", "Booked you a consult for next month."),
+        ],
+    },
+    // ---------------------------------------------------------------- Messenger
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-jordan",
+        name: "Jordan",
+        msgs: &[
+            them("Jordan", "Did the native build finish? The old one keeps freezing on launch."),
+            me_read("Green gate, no WebView."),
+            them("Jordan", "Send it over, I'll test on the old laptop."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-dnd",
+        name: "D&D Night",
+        msgs: &[
+            them("Alex", "Session moved to Thursday, the babysitter cancelled."),
+            them("Bea", "Works for me. I'll bring snacks."),
+            me("Thursday is good. Someone remind the bard about the cursed lute."),
+            them("Alex", "He remembers. That is the problem 🎲"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-landlord",
+        name: "Landlord",
+        msgs: &[
+            them("Mr. Hale", "The plumber is coming Monday between 9 and 11."),
+            me("I'll be home, thanks for arranging it."),
+            them("Mr. Hale", "Please leave the key with the neighbour if you get called in."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-gym",
+        name: "Gym Buddies",
+        msgs: &[
+            them("Ola", "Leg day, 7am, no excuses."),
+            me_read("I'll be there. Barely."),
+            them("Ola", "That's the spirit 💪"),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-music",
+        name: "Music Swap",
+        msgs: &[
+            them("Theo", "This album is exactly your thing, the bass lines are huge."),
+            them_file("Theo", "late-night-drive.txt"),
+            me("Halfway through, you were right."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Messenger,
+        id: "msg-hostel",
+        name: "Hostel Friends",
+        msgs: &[
+            them("Ines", "Anyone still in town next week? I have a spare bed."),
+            me("I leave on Sunday, but thanks!"),
+            them("Ines", "Next time then. Safe travels ✈️"),
+        ],
+    },
+    // --------------------------------------------------------------------- Slack
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-general",
+        name: "#general",
+        msgs: &[
+            them("Priya", "Build is green on main."),
+            them("Tom", "Store smoke passed too."),
+            me("Shipping the sidebar status labels this afternoon."),
+            them("Priya", "Nice, the colored dots were impossible to read."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-incidents",
+        name: "#incidents",
+        msgs: &[
+            them("Oncall", "Nothing on fire. Yet."),
+            them("Oncall", "Resolved: relay timeouts on the EU region, 14 minutes of errors."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-design",
+        name: "#design",
+        msgs: &[
+            them("Iris", "Status label spec is in the doc, one line per platform."),
+            them_image("Iris", "https://cdn.example.com/status-labels.png"),
+            me("Approved, let's keep it to five states."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-backend",
+        name: "#backend",
+        msgs: &[
+            them("Ravi", "Sync progress now reports a total, so the UI can show a real percentage."),
+            them("Elena", "Does it regress if the provider resends an older phase?"),
+            them("Ravi", "No, the reducer clamps it, that is one of the proven laws."),
+            me("Tests cover the clamp, ship it."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-random",
+        name: "#random",
+        msgs: &[
+            them("Sam", "The office plant has a name now. It is Gerald."),
+            them("Elena", "Gerald is thriving."),
+            me("Gerald outlasted two monitors."),
+        ],
+    },
+    DemoRoom {
+        platform: Platform::Slack,
+        id: "sl-release",
+        name: "#release",
+        msgs: &[
+            them("Release Bot", "Tag v0.9.0 created, artifacts queued."),
+            them("Release Bot", "Windows installer signed, macOS notarisation in progress."),
+            them("Release Bot", "All artifacts published."),
+        ],
+    },
+];
+
+/// Demo rooms shown with a mute glyph. UI decoration only: no message routing,
+/// notifications or unread behaviour depends on it.
+pub(crate) fn muted_rooms() -> BTreeSet<(Platform, RoomId)> {
+    ["wa-neighbours", "msg-gym", "sl-random"]
+        .into_iter()
+        .filter_map(|id| {
+            ROOMS
+                .iter()
+                .find(|room| room.id == id)
+                .map(|room| (room.platform, RoomId::new(room.id)))
+        })
+        .collect()
+}
+
+/// The whole demo state: rooms, multi-day history, unread counts, and one
+/// platform per status so a screenshot shows every state. Auth events arrive
+/// before their sync report, because a sync is accepted only while connected.
+pub(crate) fn seed_state() -> AppState {
+    let mut app = AppState::default();
+    for (room_index, room) in ROOMS.iter().enumerate() {
+        app.reduce(ProviderEvent::RoomUpserted {
+            room: Room {
+                id: RoomId::new(room.id),
+                platform: room.platform,
+                name: room.name.to_owned(),
+            },
+        });
+        for (msg_index, msg) in room.msgs.iter().enumerate() {
+            let offset = (room_index as i64) * 6 * HOUR_MS + (msg_index as i64) * 7 * 60_000;
+            let content = match &msg.body {
+                Body::Text(text) => MessageContent::Text((*text).to_owned()),
+                Body::Image(url) => MessageContent::Image {
+                    url: (*url).to_owned(),
+                },
+                Body::File(name) => MessageContent::File {
+                    name: (*name).to_owned(),
+                },
+            };
+            let id = MessageId::new(format!("demo-{}-{msg_index}", room.id));
+            let mut message = UnifiedMessage::new(
+                room.platform,
+                RoomId::new(room.id),
+                id.clone(),
+                BASE_MS.saturating_add(offset),
+                msg.from_me,
+                content,
+            );
+            if !msg.from_me {
+                message.set_sender_name(Some(msg.sender.to_owned()));
+            }
+            app.reduce(ProviderEvent::MessageReceived { message });
+            if msg.from_me {
+                app.reduce(ProviderEvent::MessageStatusUpdated {
+                    platform: room.platform,
+                    room_id: RoomId::new(room.id),
+                    message_id: id,
+                    status: msg.status,
+                });
+            }
+        }
+    }
+    for (platform, state) in [
+        (Platform::Telegram, AuthState::Connected),
+        (Platform::WhatsApp, AuthState::Connected),
+        (Platform::Slack, AuthState::Connected),
+        (Platform::Instagram, AuthState::Connected),
+        (Platform::Messenger, AuthState::Disconnected),
+    ] {
+        app.reduce(ProviderEvent::AuthChanged {
+            platform,
+            state,
+            detail: None,
+            flow_id: None,
+        });
+    }
+    for (platform, phase, done, total) in [
+        (Platform::Telegram, SyncPhase::Syncing, 12, Some(50)),
+        (Platform::WhatsApp, SyncPhase::UpToDate, 100, Some(100)),
+        (Platform::Slack, SyncPhase::Connecting, 0, None),
+        (Platform::Instagram, SyncPhase::Error, 3, Some(10)),
+    ] {
+        app.reduce(ProviderEvent::SyncProgress {
+            platform,
+            phase,
+            done,
+            total,
+        });
+    }
+    app
+}

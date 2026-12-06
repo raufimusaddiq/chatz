@@ -143,6 +143,19 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
     if runtime.find(key).is_none() {
         return Err(format!("{key}: screen did not lay out"));
     }
+    if screen == Screen::Main {
+        // T-26: one status label per platform, and the demo seed is present so
+        // the screenshot shows a realistic chat list.
+        for platform in ["telegram", "whats_app", "slack", "instagram", "messenger"] {
+            let status = format!("status-{platform}");
+            if runtime.find(&status).is_none() {
+                return Err(format!("{status}: missing platform status"));
+            }
+        }
+        if cfg!(debug_assertions) && runtime.find("chat-header").is_none() {
+            return Err(String::from("chat-header: demo main view missing header"));
+        }
+    }
     if screen == Screen::Welcome {
         for platform in ["telegram", "whats_app", "slack", "instagram", "messenger"] {
             let action = format!("welcome-signin-{platform}");

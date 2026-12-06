@@ -137,6 +137,43 @@ LIMIT ?2 OFFSET ?3
 /// Largest page the search UI may request. Mirrors `50n` in spec/LAWS.bend.
 pub const SEARCH_PAGE_MAX: u32 = 50;
 
+/// Every room id the debug-only demo seed has ever produced (T-26). Release
+/// builds delete exactly these cached rows once, so a demo/development install
+/// never turns into fake chats in a release build. Real provider ids (JIDs,
+/// numeric chat ids) are never in this list.
+pub const DEMO_ROOM_IDS: &[&str] = &[
+    "tg-team",
+    "tg-rust",
+    "tg-mom",
+    "tg-trip",
+    "tg-design",
+    "tg-alerts",
+    "wa-family",
+    "wa-plans",
+    "wa-football",
+    "wa-bookclub",
+    "wa-neighbours",
+    "wa-work",
+    "ig-ana",
+    "ig-leo",
+    "ig-studio",
+    "ig-climbing",
+    "ig-coffee",
+    "ig-tattoo",
+    "msg-jordan",
+    "msg-dnd",
+    "msg-landlord",
+    "msg-gym",
+    "msg-music",
+    "msg-hostel",
+    "sl-general",
+    "sl-incidents",
+    "sl-design",
+    "sl-backend",
+    "sl-random",
+    "sl-release",
+];
+
 /// Clamp a requested search page size into `1..=SEARCH_PAGE_MAX`. Mirrors
 /// `search_page_size` in spec/LAWS.bend.
 ///
@@ -288,6 +325,25 @@ impl Store {
                 params![platform.as_str()],
             )
             .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(removed)
+    }
+
+    /// Room ids the debug demo seed has ever used (T-26). A release build
+    /// deletes exactly these cached rows once at startup, so fake chats from a
+    /// demo build can never survive into a release install.
+    ///
+    /// LAW: seed_cleanup_clears_demo
+    /// LAW: seed_cleanup_keeps_real
+    pub fn purge_demo_rows(&self) -> Result<usize, CoreError> {
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        let mut removed = 0_usize;
+        for id in DEMO_ROOM_IDS {
+            removed = removed.saturating_add(
+                tx.execute("DELETE FROM messages WHERE room_id = ?1", params![id])
+                    .map_err(store_err)?,
+            );
+        }
         tx.commit().map_err(store_err)?;
         Ok(removed)
     }
