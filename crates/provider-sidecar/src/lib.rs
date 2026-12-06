@@ -33,6 +33,7 @@
 pub mod binary;
 pub mod cookies;
 pub mod ipc;
+pub mod logs;
 pub mod media;
 
 #[cfg(target_os = "linux")]
@@ -758,8 +759,12 @@ pub struct SidecarConfig {
     /// exercise the bounded reader; normally empty.
     pub env: Vec<(OsString, OsString)>,
     /// Smoke-test hook: capture the child's stderr here so a test can prove a
-    /// password never appears in the logs. Production keeps `None` (inherit).
+    /// password never appears in the logs. Production routes it through the
+    /// rotating field log (T-33).
     pub stderr_file: Option<PathBuf>,
+    /// Production app log for provider/sync events (T-33). `None` in tests that
+    /// do not inspect it.
+    pub log_file: Option<PathBuf>,
     /// Embedded image (release builds); `None` for the debug override and the
     /// smoke tests, which pass an explicit binary.
     image: Option<&'static [u8]>,
@@ -773,6 +778,7 @@ impl std::fmt::Debug for SidecarConfig {
             .field("platform", &self.platform)
             .field("env", &self.env)
             .field("stderr_file", &self.stderr_file)
+            .field("log_file", &self.log_file)
             .field("image_bytes", &self.image.map(<[u8]>::len))
             .finish()
     }
@@ -786,6 +792,7 @@ impl SidecarConfig {
             platform: Platform::WhatsApp,
             env: Vec::new(),
             stderr_file: None,
+            log_file: None,
             image: None,
         }
     }
@@ -793,11 +800,18 @@ impl SidecarConfig {
     /// Standard-location config: the embedded image is extracted under
     /// `<data_local_dir>/ChatMux/bin`. A debug build prefers a developer-built
     /// sidecar from [`find_binary`] (`CHATMUX_SIDECAR`, next to the exe, ...).
+    /// Both logs live under `<data_local_dir>/ChatMux/logs` (T-33).
     pub fn resolve_embedded(image: &'static [u8]) -> Result<Self, SidecarError> {
         let data_dir = data_dir();
+        let logs = data_dir.join("logs");
+        let stderr_file = Some(logs.join("wa-sidecar.log"));
+        let log_file = Some(logs.join("chatmux.log"));
         #[cfg(debug_assertions)]
         if let Some(binary) = find_binary() {
-            return Ok(Self::new(binary, data_dir));
+            let mut config = Self::new(binary, data_dir);
+            config.stderr_file = stderr_file;
+            config.log_file = log_file;
+            return Ok(config);
         }
         let binary = data_dir.join("bin").join(binary_name());
         Ok(Self {
@@ -805,7 +819,8 @@ impl SidecarConfig {
             data_dir,
             platform: Platform::WhatsApp,
             env: Vec::new(),
-            stderr_file: None,
+            stderr_file,
+            log_file,
             image: Some(image),
         })
     }
@@ -908,13 +923,20 @@ impl<M: PlatformMark> SidecarProvider<M> {
     /// selected. The command is remembered so a respawned child receives it.
     pub fn start(&self, data_dir: &Path) -> Result<(), SidecarError> {
         self.clear_login_flow();
-        self.remember_start(data_dir, None)
+        self.remember_start(data_dir, None, false)
+    }
+
+    /// T-33: start WhatsApp and let it seed the chat list from contacts when
+    /// the local store has almost no rows.
+    pub fn start_seeding_contacts(&self, data_dir: &Path) -> Result<(), SidecarError> {
+        self.clear_login_flow();
+        self.remember_start(data_dir, None, true)
     }
 
     /// Meta only: start with the pasted cookie string already in hand.
     pub fn start_with_cookies(&self, cookies: &str) -> Result<(), SidecarError> {
         self.clear_login_flow();
-        self.remember_start(&self.data_dir, Some(CookieJar::new(cookies)))
+        self.remember_start(&self.data_dir, Some(CookieJar::new(cookies)), false)
     }
 
     /// Guided cookie import (Cookie header, cookies.txt, JSON, or cURL):
@@ -992,7 +1014,7 @@ impl<M: PlatformMark> SidecarProvider<M> {
         self.clear_login_flow();
         let stored = cookies::load_cookies(&self.cookie_path(), M::PLATFORM)
             .map_err(|error| SidecarError::Cookie(error.to_string()))?;
-        self.remember_start(&self.data_dir, stored.map(CookieJar::new))
+        self.remember_start(&self.data_dir, stored.map(CookieJar::new), false)
     }
 
     fn cookie_path(&self) -> PathBuf {
@@ -1004,11 +1026,13 @@ impl<M: PlatformMark> SidecarProvider<M> {
         &self,
         data_dir: &Path,
         cookies: Option<CookieJar>,
+        seed_contacts: bool,
     ) -> Result<(), SidecarError> {
         let command = SidecarCommand::Start {
             platform: M::PLATFORM,
             data_dir: data_dir.to_string_lossy().into_owned(),
             cookies,
+            seed_contacts,
         };
         if let Ok(mut guard) = self.start.lock() {
             *guard = Some(command.clone());
@@ -1042,6 +1066,13 @@ impl<M: PlatformMark> SidecarProvider<M> {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         let _ = self.commands.try_send(SidecarCommand::Stop);
+    }
+
+    /// T-33: log the linked device out cleanly and clear the local session, so
+    /// the supervisor's next run scans a fresh QR. The next auth state is
+    /// modeled by `chat_core::relink_next_auth`.
+    pub fn relink(&self) -> Result<(), SidecarError> {
+        self.send(SidecarCommand::Relink)
     }
 
     /// Test/teardown hook: terminate the current child immediately.
@@ -1413,7 +1444,7 @@ impl Supervisor {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         match self.config.stderr_file.as_ref() {
             Some(path) => {
-                let file = std::fs::File::create(path)
+                let file = logs::open_rotated(path, logs::LOG_MAX_BYTES)
                     .map_err(|error| SidecarError::Io(error.to_string()))?;
                 command.stderr(Stdio::from(file));
             }
@@ -1493,6 +1524,9 @@ impl Supervisor {
                 self.config.platform.as_str()
             );
             return true;
+        }
+        if let Some(path) = self.config.log_file.as_ref() {
+            logs::log_event(path, &event);
         }
         let event = match event {
             ProviderEvent::AuthChanged {

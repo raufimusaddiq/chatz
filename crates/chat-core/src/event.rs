@@ -134,6 +134,7 @@ pub enum ProviderEvent {
     HistoryFetchDone {
         platform: Platform,
         room_id: RoomId,
+        #[serde(default)]
         rows: u32,
     },
     /// The password login produced a fresh cookie set. The supervisor persists
@@ -304,6 +305,10 @@ pub enum SidecarCommand {
         /// stray log line can never print them; serialized as a plain string.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cookies: Option<CookieJar>,
+        /// T-33: seed WhatsApp's chat list from app-state contacts when the
+        /// local message store is (almost) empty.
+        #[serde(default)]
+        seed_contacts: bool,
     },
     /// Start a native username/password login. The password is used once by
     /// the sidecar and never persisted; successful login emits
@@ -357,5 +362,8 @@ pub enum SidecarCommand {
         file_length: u64,
         media_type: String,
     },
+    /// T-33: log the linked WhatsApp device out cleanly, delete the local
+    /// session and return to a fresh QR. No other platform accepts it.
+    Relink,
     Stop,
 }

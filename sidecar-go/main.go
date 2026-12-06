@@ -111,6 +111,9 @@ type sidecarCommand struct {
 	FileSHA256    string  `json:"file_sha256,omitempty"`
 	FileLength    uint64  `json:"file_length,omitempty"`
 	MediaType     string  `json:"media_type,omitempty"`
+	// T-33: seed the chat list from app-state contacts when the local store is
+	// (almost) empty.
+	SeedContacts bool `json:"seed_contacts,omitempty"`
 }
 
 type providerEvent struct {
@@ -305,6 +308,16 @@ type sidecarServer struct {
 	// True when this process started with an existing link. Only then is a
 	// Connected a restore with no new history; a fresh pair still expects one.
 	restoredAtStart bool
+	// T-33: on-demand history requests, pending fetch settlements, rooms already
+	// emitted and whether any HistorySync has ever been seen this session.
+	lastInfo     map[string]types.MessageInfo
+	pending      map[string]*historyFetch
+	rooms        map[string]bool
+	sawHistory   bool
+	dataDir      string
+	seedContacts bool
+	appStateOne  sync.Once
+	fetchOnce    sync.Once
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -348,6 +361,8 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "chatmux-wa")
 	}
+	s.dataDir = dataDir
+	s.seedContacts = cmd.SeedContacts
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		s.mu.Unlock()
 		logger.Errorf("create data dir: %v", err)
@@ -421,6 +436,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	s.container = container
 	s.cancel = cancel
 	s.started = true
+	s.startFetchWatchdog()
 	s.mu.Unlock()
 
 	emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
@@ -428,6 +444,9 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		logger.Errorf("connect: %v", err)
 		emitAuth("error", stringPtr("WhatsApp connect failed: "+err.Error()))
 		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+	}
+	if restored {
+		go s.afterConnect()
 	}
 }
 
@@ -711,11 +730,25 @@ func (s *sidecarServer) handleEvent(raw any) {
 			total := uint32(100)
 			emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 		}
+		if paired {
+			go s.afterConnect()
+		}
 	case *events.PairSuccess:
 		emitAuth("connected", stringPtr(pairSignal))
 		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
+		go s.afterConnect()
 	case *events.HistorySync:
 		s.handleHistorySync(evt)
+	case *events.AppStateSyncComplete:
+		s.handleAppStateSyncComplete(evt)
+	case *events.Contact:
+		s.handleContact(evt)
+	case *events.Pin:
+		s.handlePin(evt)
+	case *events.Mute:
+		s.handleMute(evt)
+	case *events.Archive:
+		s.handleArchive(evt)
 	case *events.PushName:
 		s.rememberPushName(evt)
 	case *events.GroupInfo:
@@ -742,6 +775,7 @@ func (s *sidecarServer) handleEvent(raw any) {
 
 func (s *sidecarServer) handleMessage(evt *events.Message) {
 	chat := evt.Info.Chat.String()
+	s.markRoom(chat)
 	content := contentOf(evt.Message)
 	// A room upsert is idempotent on the Rust side; send it so the first
 	// message from a new chat creates the room.
@@ -757,6 +791,7 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 	if evt.Info.IsFromMe {
 		status = "delivered"
 	}
+	s.rememberInfo(evt.Info)
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
@@ -1199,6 +1234,9 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 		return
 	}
 	data := evt.Data
+	s.mu.Lock()
+	s.sawHistory = true
+	s.mu.Unlock()
 	// Learn names first so both room titles and sender labels are human.
 	for _, push := range data.GetPushnames() {
 		name := strings.TrimSpace(push.GetPushname())
@@ -1226,6 +1264,9 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 	emitSyncProgress(platformWhatsApp, syncSyncing, done, &total)
 	for _, conv := range data.GetConversations() {
 		s.handleHistoryConversation(conv)
+	}
+	if data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+		s.settleOnDemand(data)
 	}
 	s.markHistoryType(data.GetSyncType())
 	if done >= total || s.historyComplete() {
@@ -1258,16 +1299,7 @@ func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversati
 	if conv == nil {
 		return
 	}
-	chatJID, err := types.ParseJID(conv.GetID())
-	if err != nil {
-		// Older chunks may carry only one of the alternate JIDs.
-		for _, alt := range []string{conv.GetNewJID(), conv.GetOldJID(), conv.GetPnJID(), conv.GetLidJID()} {
-			if parsed, parseErr := types.ParseJID(alt); parseErr == nil {
-				chatJID, err = parsed, nil
-				break
-			}
-		}
-	}
+	chatJID, err := conversationJID(conv)
 	if err != nil {
 		logger.Warnf("history conversation has no usable JID")
 		return
@@ -1278,6 +1310,7 @@ func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversati
 		s.rememberName(conv.GetPnJID(), name)
 		s.rememberName(conv.GetLidJID(), name)
 	}
+	s.markRoom(chatJID.String())
 	emit(providerEvent{
 		Type: "room_upserted",
 		Room: &room{ID: chatJID.String(), Platform: platformWhatsApp, Name: s.roomName(chatJID)},
@@ -1306,6 +1339,7 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 		logger.Debugf("history message skipped: %v", err)
 		return
 	}
+	s.rememberInfo(evt.Info)
 	status := "read"
 	if evt.Info.IsFromMe {
 		status = "delivered"
@@ -1330,6 +1364,30 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 // the sidecar without dialing, and CHATMUX_TEST_HISTORY_FIXTURE feeds a real
 // HistorySync proto through the production handler.
 func (s *sidecarServer) runHistoryFixture() {
+	if path := os.Getenv("CHATMUX_TEST_ON_DEMAND_FIXTURE"); path != "" {
+		data, err := loadHistoryFixture(path)
+		if err != nil {
+			logger.Errorf("load on-demand fixture: %v", err)
+			emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+			return
+		}
+		// Pre-seed one pending fetch for the fixture's first chat so the
+		// production ON_DEMAND handler settles it exactly once.
+		if convs := data.GetConversations(); len(convs) > 0 {
+			if jid, jidErr := conversationJID(convs[0]); jidErr == nil {
+				s.mu.Lock()
+				if s.pending == nil {
+					s.pending = make(map[string]*historyFetch)
+				}
+				s.pending[jid.String()] = &historyFetch{
+					room:     jid.String(),
+					deadline: time.Now().Add(historyFetchTimeout),
+				}
+				s.mu.Unlock()
+			}
+		}
+		s.handleHistorySync(&events.HistorySync{Data: data})
+	}
 	path := os.Getenv("CHATMUX_TEST_HISTORY_FIXTURE")
 	if path == "" {
 		return
@@ -1664,10 +1722,13 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 				Rows:     0,
 			})
 		} else {
-			// whatsmeow does not expose a server-side history fetch primitive;
-			// history arrives through events.HistorySync after pairing.
-			logger.Infof("fetch_history: served from embedded history sync events")
+			// T-33: ask our own phone for older messages. The result arrives as
+			// an ON_DEMAND HistorySync; settle every request exactly once.
+			server.requestOnDemand(cmd)
 		}
+	case "relink":
+		server.relinkWhatsApp()
+		return false
 	case "stop":
 		server.shutdown()
 		return false

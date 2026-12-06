@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use chat_core::{
     AppAction, AppState, AuthState, HistoryShift, MessageContent, Platform, ProviderEvent, RoomId,
-    Store, SyncPhase, UnifiedMessage, is_live_message,
+    Store, SyncPhase, UnifiedMessage, is_live_message, whatsapp_history_missing,
 };
 use provider_sidecar::ipc::IpcReader;
 use provider_sidecar::{
@@ -76,7 +76,10 @@ fn check_history_sync(
     let dm_id = "15550002222@s.whatsapp.net";
     check(
         rooms.get(group_id).map(String::as_str) == Some("Team Lunch"),
-        "history group room title is not the group subject",
+        &format!(
+            "history group room title is not the group subject: {:?}",
+            rooms.get(group_id)
+        ),
     )?;
     check(
         rooms.get(dm_id).map(String::as_str) == Some("Bob Brown"),
@@ -325,6 +328,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     let binary = temp.join(binary_name());
     build_sidecar(&root, &binary)?;
 
+    // T-33: log redaction never echoes a full phone or a token. The live log
+    // line keeps the last two digits only.
+    let line = provider_sidecar::logs::redact_log_line(
+        "token abcdef0123456789abcdef0123456789 phone +62 812-3456-7890 body: secret message",
+    );
+    check(
+        !line.contains("81234567890") && line.contains("+***90"),
+        "log redaction leaked a full phone number",
+    )?;
+    check(
+        !line.contains("abcdef0123456789abcdef"),
+        "log redaction leaked a token",
+    )?;
+    // A linked device with almost no rows is missing history; rows or an
+    // observed chunk clear it.
+    check(
+        whatsapp_history_missing(true, false, 29)
+            && !whatsapp_history_missing(true, true, 29)
+            && !whatsapp_history_missing(true, false, 500)
+            && !whatsapp_history_missing(false, false, 0),
+        "missed-history state did not match the law",
+    )?;
+
     // 1) Real process: start, kill, require a crash followed by a restart that
     // replays Start and returns WhatsApp to a live auth state.
     let mut app = AppState::default();
@@ -358,6 +384,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         OsString::from("CHATMUX_TEST_HISTORY_FIXTURE"),
         fixture.into_os_string(),
     ));
+    // T-33: an ON_DEMAND chunk through the production handler settles a pending
+    // fetch exactly once.
+    let on_demand = root
+        .join("sidecar-go")
+        .join("testdata")
+        .join("history_sync_on_demand.json");
+    config.env.push((
+        OsString::from("CHATMUX_TEST_ON_DEMAND_FIXTURE"),
+        on_demand.into_os_string(),
+    ));
     // This fixture models a fresh pairing, so the core accepts its progress.
     config.env.push((
         OsString::from("CHATMUX_TEST_FAKE_CONNECTED"),
@@ -374,9 +410,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut history_rooms: BTreeMap<String, String> = BTreeMap::new();
     let mut history_messages: Vec<UnifiedMessage> = Vec::new();
     let mut sync_phases: Vec<SyncPhase> = Vec::new();
+    let mut on_demand_rows: Option<u32> = None;
     while Instant::now() < deadline {
         while let Ok(event) = event_rx.try_recv() {
             match &event {
+                ProviderEvent::HistoryFetchDone {
+                    platform: Platform::WhatsApp,
+                    room_id,
+                    rows,
+                } if room_id.as_str() == "15550003333@s.whatsapp.net" => {
+                    on_demand_rows = Some(*rows);
+                }
                 ProviderEvent::AuthChanged {
                     platform: Platform::WhatsApp,
                     state: AuthState::WaitingForQr | AuthState::Connected,
@@ -406,7 +450,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             app.reduce(event);
         }
-        if started && synced_up {
+        if started && synced_up && history_rooms.len() >= 3 && on_demand_rows == Some(2) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -415,16 +459,41 @@ fn main() -> Result<(), Box<dyn Error>> {
         started,
         "sidecar never emitted its initial auth state after Start",
     )?;
+    check(synced_up, "sidecar never finished the fixture history sync")?;
+    check_history_sync(&app, &history_rooms, &history_messages, &sync_phases, &temp)?;
     check(
-        synced_up,
-        "sidecar never finished the fixture history sync",
+        on_demand_rows == Some(2),
+        "ON_DEMAND HistorySync did not settle the pending fetch with its rows",
     )?;
-    check_history_sync(
-        &app,
-        &history_rooms,
-        &history_messages,
-        &sync_phases,
-        &temp,
+    check(
+        history_messages
+            .iter()
+            .any(|message| message.id().as_str() == "ondemand-dm-1"),
+        "ON_DEMAND history messages did not flow through the production handler",
+    )?;
+
+    // T-33: fetch_history always settles, even when no request can be sent.
+    provider.fetch_history(RoomId::new("15550002222@s.whatsapp.net"), None, 50)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut fetch_settled = false;
+    while Instant::now() < deadline && !fetch_settled {
+        while let Ok(event) = event_rx.try_recv() {
+            if let ProviderEvent::HistoryFetchDone {
+                platform: Platform::WhatsApp,
+                room_id,
+                ..
+            } = &event
+                && room_id.as_str() == "15550002222@s.whatsapp.net"
+            {
+                fetch_settled = true;
+            }
+            app.reduce(event);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check(
+        fetch_settled,
+        "fetch_history never emitted history_fetch_done",
     )?;
 
     // Kill without Stop: crash -> Disconnected -> backoff -> replay Start ->

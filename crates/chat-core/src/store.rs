@@ -333,6 +333,19 @@ impl Store {
         Ok(!existed)
     }
 
+    /// Counts cached rows for one platform. Used by the T-33 missed-history
+    /// check: a linked WhatsApp device with almost no rows shows a clear
+    /// "Re-link to import history" state instead of "Up to date".
+    pub fn count_messages(&self, platform: Platform) -> Result<u32, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE platform = ?1",
+                params![platform.as_str()],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(store_err)
+    }
+
     /// Deletes every cached row for one platform in one transaction. The
     /// `messages_ad` trigger removes the matching FTS rows, so search cannot
     /// return a purged message either. Other platforms are untouched (L5).

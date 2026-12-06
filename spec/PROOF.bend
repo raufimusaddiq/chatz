@@ -1576,3 +1576,63 @@ def Laws.media_autodl_file_off():
 
 def Laws.media_autodl_override_wins():
   {==}
+
+# T-33: WhatsApp recovery.
+
+def Laws.whatsapp_history_missing_when_paired_empty():
+  {==}
+
+def Laws.whatsapp_history_missing_requires_pairing(saw_history, rows):
+  match saw_history:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.whatsapp_history_missing_clears_on_rows():
+  {==}
+
+def Laws.whatsapp_history_missing_ignores_after_history(rows):
+  {==}
+
+def Laws.relink_returns_to_qr():
+  {==}
+
+def Laws.relink_without_device_qr():
+  {==}
+
+def Laws.fetch_history_always_settles(outcome):
+  match outcome:
+    case Laws.FetchDone{}:
+      {==}
+    case Laws.FetchFailed{}:
+      {==}
+    case Laws.FetchTimeout{}:
+      {==}
+
+def Laws.fetch_history_settles_once(outcome):
+  match outcome:
+    case Laws.FetchDone{}:
+      {==}
+    case Laws.FetchFailed{}:
+      {==}
+    case Laws.FetchTimeout{}:
+      {==}
+
+def Laws.log_redaction_phone_keeps_suffix():
+  {==}
+
+def Laws.log_redaction_phone_hides_prefix():
+  {==}
+
+def Laws.log_redaction_token_never_echoed(value):
+  {==}
+
+def Laws.app_state_name_prefers_full():
+  {==}
+
+def Laws.app_state_name_uses_push():
+  {==}
+
+def Laws.app_state_name_falls_back_to_jid():
+  {==}

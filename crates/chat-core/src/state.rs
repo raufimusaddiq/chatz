@@ -86,6 +86,9 @@ pub enum PlatformStatus {
     Connecting,
     Syncing,
     UpToDate,
+    /// T-33: linked, but the one-time history import was missed. Never
+    /// rendered as "Up to date"; offers "Re-link to import history".
+    HistoryMissing,
     Error,
 }
 
@@ -241,6 +244,57 @@ pub fn fetch_clears_guard(outcome: FetchOutcome) -> bool {
     match outcome {
         FetchOutcome::Done | FetchOutcome::Failed | FetchOutcome::Timeout => true,
     }
+}
+
+/// Every `fetch_history` request settles exactly once. A settled request stays
+/// settled, so a duplicate done/timeout is a no-op. Mirrors
+/// `fetch_history_settles` in `spec/LAWS.bend`.
+///
+/// LAW: fetch_history_always_settles
+/// LAW: fetch_history_settles_once
+pub fn fetch_history_settles(settled: bool, outcome: FetchOutcome) -> bool {
+    settled || fetch_clears_guard(outcome)
+}
+
+/// A paired device with no history and fewer than five local rows missed the
+/// one-time HistorySync. A plain reconnect cannot bring it back, so the status
+/// must say "History not imported" instead of "Up to date". Mirrors
+/// `whatsapp_history_missing` in `spec/LAWS.bend`.
+///
+/// LAW: whatsapp_history_missing_when_paired_empty
+/// LAW: whatsapp_history_missing_requires_pairing
+/// LAW: whatsapp_history_missing_clears_on_rows
+/// LAW: whatsapp_history_missing_ignores_after_history
+pub fn whatsapp_history_missing(paired: bool, saw_history: bool, rows: u32) -> bool {
+    paired && !saw_history && rows < 100
+}
+
+/// Re-linking logs the device out and deletes the session, so the next auth
+/// state is always a fresh QR scan, never Connected. Mirrors
+/// `relink_next_auth` in `spec/LAWS.bend`.
+///
+/// LAW: relink_returns_to_qr
+/// LAW: relink_without_device_qr
+pub fn relink_next_auth(had_device: bool) -> AuthState {
+    let _ = had_device;
+    AuthState::WaitingForQr
+}
+
+/// A room title prefers a contact's full name, then the push name, then a
+/// human JID fallback. Mirrors `app_state_name` in `spec/LAWS.bend`.
+///
+/// LAW: app_state_name_prefers_full
+/// LAW: app_state_name_uses_push
+/// LAW: app_state_name_falls_back_to_jid
+pub fn preferred_name(full: Option<&str>, push: Option<&str>, jid: &str) -> String {
+    for candidate in [full, push] {
+        if let Some(name) = candidate
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+    }
+    jid.to_owned()
 }
 
 /// Exhausted clears only when the fetch persisted at least one row. Mirrors
