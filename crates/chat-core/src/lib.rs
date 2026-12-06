@@ -32,13 +32,15 @@ pub use settings::{
     toast_body,
 };
 pub use state::{
-    AppState, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState, SyncState,
-    WindowState, advance_snapshot_watermark, date_separator, exhausted_after_fetch,
+    AppState, BadgeScale, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState,
+    RowBadge, SyncState, WindowState, advance_snapshot_watermark, badge_cap, badge_cap_rank,
+    badge_units_scale, compact_badge_label, date_separator, exhausted_after_fetch,
     fetch_clears_guard, group_continues, history_fetch_allowed, inbox_cmp, live_enters_window,
     next_sync_phase, next_unread_live, next_unread_row, notify_on_new_row,
-    own_message_while_shifted, pill_increments, platform_status, snapshot_unread,
-    snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for, sync_progress_allowed,
-    unread_total, window_capacity, window_state_for_has_newer, window_trim_len,
+    own_message_while_shifted, pill_increments, platform_status, row_badge_label, row_badge_scale,
+    snapshot_unread, snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for,
+    sync_progress_allowed, unread_total, unread_total_visible, visible_unread_count,
+    window_capacity, window_state_for_has_newer, window_trim_len,
 };
 pub use store::{
     DEMO_ROOMS, SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size,

@@ -1463,6 +1463,186 @@ law tray_total_zero_counts:
   {unread_total(Con{0n, Con{0n, Nil{}}}) == 0n : Nat}
 
 # ---------------------------------------------------------------------------
+# T-34: unread totals exclude muted and archived rooms
+# ---------------------------------------------------------------------------
+# A room's stored server unread still shows on its own row, but a live mute
+# and an archived room never add to the platform or All-chats total. A mute
+# whose end is at or before `now` has expired and counts again. Rust
+# counterpart: chat_core::unread_total_visible (via RoomState::visible_unread),
+# called from AppState::total_unread and AppState::platform_unread.
+
+type RoomUnread is Data:
+  MkRoomUnread{mute_until: Nat, archived: Bool, count: Nat}
+
+def mute_active_cmp(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      True{}
+    case _:
+      False{}
+
+def mute_active(now: Nat, mute_until: Nat) -> Bool:
+  mute_active_cmp(Nat.cmp(mute_until, now))
+
+def visible_unread_archived(archived: Bool, count: Nat) -> Nat:
+  match archived:
+    case True{}:
+      0n
+    case False{}:
+      count
+
+def visible_unread_mute(active: Bool, archived: Bool, count: Nat) -> Nat:
+  match active:
+    case True{}:
+      0n
+    case False{}:
+      visible_unread_archived(archived, count)
+
+def visible_unread(now: Nat, room: RoomUnread) -> Nat:
+  match room:
+    case MkRoomUnread{mute_until, archived, count}:
+      visible_unread_mute(mute_active(now, mute_until), archived, count)
+
+def unread_visible_total(rooms: +List<Nat>) -> Nat:
+  match rooms:
+    case Nil{}:
+      0n
+    case Con{+head, +tail}:
+      (head + unread_visible_total(tail) : Nat)
+
+law unread_total_excludes_muted:
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{200n, False{}, 5n}), Nil{}}) == 0n : Nat}
+
+law unread_total_mute_expiry:
+  {unread_visible_total(Con{visible_unread(300n, MkRoomUnread{200n, False{}, 5n}), Nil{}}) == 5n : Nat}
+
+law unread_total_excludes_archived:
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{0n, True{}, 5n}), Nil{}}) == 0n : Nat}
+
+law unread_total_keeps_unmuted:
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{0n, False{}, 5n}), Nil{}}) == 5n : Nat}
+
+# A shared sign-in field must be zeroized and re-masked whenever the platform,
+# filter, screen or auth step changes, so one platform's secret can never be
+# read from another. An unchanged context keeps the draft. Rust counterpart:
+# app_ui::auth_secret_cleared(old, new), called from sync_auth_context in poll.
+
+type AuthContext is Data:
+  MkAuthContext{platform: Nat, filter: Nat, screen: Nat, step: Nat}
+
+def nat_eq_cmp(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def nat_eq(a: Nat, b: Nat) -> Bool:
+  nat_eq_cmp(Nat.cmp(a, b))
+
+def bool_and(a: Bool, b: Bool) -> Bool:
+  match a:
+    case True{}:
+      b
+    case False{}:
+      False{}
+
+def auth_context_equal(a: AuthContext, b: AuthContext) -> Bool:
+  match a:
+    case MkAuthContext{p1, f1, s1, t1}:
+      match b:
+        case MkAuthContext{p2, f2, s2, t2}:
+          bool_and(
+            nat_eq(p1, p2),
+            bool_and(nat_eq(f1, f2), bool_and(nat_eq(s1, s2), nat_eq(t1, t2)))
+          )
+
+def bool_not(a: Bool) -> Bool:
+  match a:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def auth_secret_cleared(old: AuthContext, new: AuthContext) -> Bool:
+  bool_not(auth_context_equal(old, new))
+
+law auth_secret_cleared_on_switch:
+  {auth_secret_cleared(MkAuthContext{1n, 2n, 0n, 3n}, MkAuthContext{1n, 2n, 0n, 4n}) == True{} : Bool}
+
+law auth_secret_kept_on_same:
+  {auth_secret_cleared(MkAuthContext{1n, 2n, 0n, 3n}, MkAuthContext{1n, 2n, 0n, 3n}) == False{} : Bool}
+
+# Badge formatting is pure and total. A row badge shows at most 999 then
+# "999+"; the sidebar/All-chats badge is compact and caps at "99K+" so a
+# six-digit pill can never appear. Rust counterparts:
+# chat_core::row_badge_scale / badge_units_scale / badge_cap_rank, called from
+# row_badge_label / compact_badge_label.
+
+type BadgeScale is Data:
+  BadgeUnits{}
+  BadgeKilo{}
+
+def badge_units_choose(r: Cmp) -> BadgeScale:
+  match r:
+    case LT{}:
+      BadgeUnits{}
+    case _:
+      BadgeKilo{}
+
+def badge_units_scale(n: Nat) -> BadgeScale:
+  badge_units_choose(Nat.cmp(n, 1000n))
+
+def badge_cap_choose(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def badge_cap(n: Nat) -> Bool:
+  badge_cap_choose(Nat.cmp(n, 99000n))
+
+def badge_cap_rank(capped: Bool) -> Nat:
+  match capped:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+law unread_badge_units_below_1000:
+  {badge_units_scale(999n) == BadgeUnits{} : BadgeScale}
+
+law unread_badge_kilo_from_1000:
+  {badge_units_scale(1000n) == BadgeKilo{} : BadgeScale}
+
+law unread_badge_caps_at_99k:
+  {badge_cap(121891n) == True{} : Bool}
+
+type RowBadge is Data:
+  RowPlain{}
+  RowOverflow{}
+
+def row_badge_choose(r: Cmp) -> RowBadge:
+  match r:
+    case GT{}:
+      RowOverflow{}
+    case _:
+      RowPlain{}
+
+def row_badge_scale(n: Nat) -> RowBadge:
+  row_badge_choose(Nat.cmp(n, 999n))
+
+law unread_row_badge_plain:
+  {row_badge_scale(999n) == RowPlain{} : RowBadge}
+
+law unread_row_badge_capped:
+  {row_badge_scale(1000n) == RowOverflow{} : RowBadge}
+
+law unread_badge_monotonic:
+  {Nat.cmp(badge_cap_rank(badge_cap(1200n)), badge_cap_rank(badge_cap(121891n))) == LT{} : Cmp}
+
+# ---------------------------------------------------------------------------
 # T-6: Slack provider auth, reconnect backoff, rate limits, history bounds
 # ---------------------------------------------------------------------------
 # A Slack token from env/config decides auth: a token plus a reachable

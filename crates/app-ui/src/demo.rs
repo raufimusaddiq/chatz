@@ -540,6 +540,7 @@ pub(crate) fn pinned_rooms() -> BTreeSet<(Platform, RoomId)> {
 /// before their sync report, because a sync is accepted only while connected.
 pub(crate) fn seed_state(now: i64) -> AppState {
     let mut app = AppState::default();
+    let muted_rooms = muted_rooms();
     let span = (ROOMS.len() as i64)
         .saturating_sub(1)
         .saturating_mul(6)
@@ -616,6 +617,9 @@ pub(crate) fn seed_state(now: i64) -> AppState {
             unread,
             pinned: false,
             archived: false,
+            mute_until: muted_rooms
+                .contains(&(room.platform, RoomId::new(room.id)))
+                .then_some(i64::MAX),
             peer_kind: PeerKind::Group,
             last_preview: None,
             last_timestamp,

@@ -546,6 +546,44 @@ def Laws.tray_total_sums():
 def Laws.tray_total_zero_counts():
   {==}
 
+# T-34: unread totals exclude muted/archived; badge scale is capped.
+
+def Laws.unread_total_excludes_muted():
+  {==}
+
+def Laws.unread_total_mute_expiry():
+  {==}
+
+def Laws.unread_total_excludes_archived():
+  {==}
+
+def Laws.unread_total_keeps_unmuted():
+  {==}
+
+def Laws.auth_secret_cleared_on_switch():
+  {==}
+
+def Laws.auth_secret_kept_on_same():
+  {==}
+
+def Laws.unread_badge_units_below_1000():
+  {==}
+
+def Laws.unread_badge_kilo_from_1000():
+  {==}
+
+def Laws.unread_badge_caps_at_99k():
+  {==}
+
+def Laws.unread_row_badge_plain():
+  {==}
+
+def Laws.unread_row_badge_capped():
+  {==}
+
+def Laws.unread_badge_monotonic():
+  {==}
+
 # ---------------------------------------------------------------------------
 # Phase 3: WhatsApp sidecar lifecycle and auth gate
 # ---------------------------------------------------------------------------

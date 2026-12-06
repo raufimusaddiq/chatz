@@ -330,10 +330,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(String::from("L5 failed: opening a room cleared another platform's").into());
     }
     // The tray total equals the sum of every room's counter on both platforms.
-    if state.total_unread() != state.unread_count(other, &room) {
+    if state.total_unread(0) != state.unread_count(other, &room) {
         return Err(format!(
             "tray total is {}, expected {}",
-            state.total_unread(),
+            state.total_unread(0),
             state.unread_count(other, &room)
         )
         .into());

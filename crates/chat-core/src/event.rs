@@ -5,9 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::model::{
-    MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
-};
+use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
 
 /// Which way a loaded page moves the RAM window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +88,23 @@ pub enum ProviderEvent {
         unread: u32,
         pinned: bool,
         archived: bool,
+        /// T-34: Unix-ms end of the dialog mute, or `None` when unmuted. A
+        /// room with `mute_until > now` keeps a grey row count but adds
+        /// nothing to platform/All-chats totals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mute_until: Option<i64>,
         peer_kind: PeerKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_preview: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_timestamp: Option<i64>,
+    },
+    /// T-34: a live notification-setting change for one dialog. Only the mute
+    /// end changes; unread and archived flags are untouched.
+    DialogMuted {
+        platform: Platform,
+        room_id: RoomId,
+        mute_until: Option<i64>,
     },
     MessageReceived {
         message: UnifiedMessage,
@@ -154,6 +164,7 @@ impl ProviderEvent {
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
             | Self::DialogUpserted { platform, .. }
+            | Self::DialogMuted { platform, .. }
             | Self::SessionCookies { platform, .. }
             | Self::SidecarCrashed { platform }
             | Self::SyncProgress { platform, .. } => *platform,
@@ -174,6 +185,13 @@ pub enum AppAction {
     RoomOpened {
         platform: Platform,
         room_id: RoomId,
+    },
+    /// T-34: the user muted or unmuted one room. Muting changes only that
+    /// room's contribution to totals; its stored unread count is unchanged.
+    RoomMuted {
+        platform: Platform,
+        room_id: RoomId,
+        muted: bool,
     },
     /// Auth UI submitted one factor. `AppState::reduce` runs
     /// `auth::next_auth`, so the waiting-state machine has one mutation path.

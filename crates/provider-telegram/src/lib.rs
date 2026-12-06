@@ -458,6 +458,9 @@ pub struct DialogSnapshot {
     pub unread: u32,
     pub pinned: bool,
     pub archived: bool,
+    /// T-34: Unix-ms end of the dialog mute, or `None`. The core compares it
+    /// with the current time; an expired mute counts unread again.
+    pub mute_until: Option<i64>,
     pub preview: Option<String>,
     pub last_timestamp: Option<i64>,
 }
@@ -500,6 +503,16 @@ fn peer_kind(peer: &Peer) -> PeerKind {
     }
 }
 
+/// Telegram's mute end is Unix seconds; the core stores Unix milliseconds.
+/// `None` and 0 mean unmuted; i32::MAX stays a far-future mute.
+fn mute_until_ms(settings: &grammers_client::tl::enums::PeerNotifySettings) -> Option<i64> {
+    let grammers_client::tl::enums::PeerNotifySettings::Settings(inner) = settings;
+    inner
+        .mute_until
+        .filter(|until| *until > 0)
+        .map(|until| i64::from(until).saturating_mul(1000))
+}
+
 /// Last-message preview. Group/channel previews are prefixed with the
 /// sender's name (never a raw id) so a list row reads "Ada: hello".
 fn preview_of(message: &Message, kind: PeerKind) -> String {
@@ -520,12 +533,21 @@ fn preview_of(message: &Message, kind: PeerKind) -> String {
 /// Convert a grammers dialog to the pure snapshot. Folder/community pseudo
 /// entries have no room; they are skipped.
 fn dialog_snapshot(dialog: &Dialog) -> Option<DialogSnapshot> {
-    let (unread, pinned, folder_id) = match &dialog.raw {
-        grammers_client::tl::enums::Dialog::Dialog(raw) => (raw.unread_count, raw.pinned, raw.folder_id),
+    let (unread, pinned, folder_id, notify_settings) = match &dialog.raw {
+        grammers_client::tl::enums::Dialog::Dialog(raw) => (
+            raw.unread_count,
+            raw.pinned,
+            raw.folder_id,
+            Some(&raw.notify_settings),
+        ),
         _ => return None,
     };
     let kind = peer_kind(&dialog.peer);
-    let preview = dialog.last_message.as_ref().map(|message| preview_of(message, kind));
+    let mute_until = notify_settings.and_then(mute_until_ms);
+    let preview = dialog
+        .last_message
+        .as_ref()
+        .map(|message| preview_of(message, kind));
     let last_timestamp = dialog
         .last_message
         .as_ref()
@@ -538,6 +560,7 @@ fn dialog_snapshot(dialog: &Dialog) -> Option<DialogSnapshot> {
         pinned,
         // Telegram's archive is folder 1.
         archived: folder_id == Some(1),
+        mute_until,
         preview,
         last_timestamp,
     })
@@ -562,6 +585,7 @@ pub fn dialog_events(snapshot: DialogSnapshot) -> [ProviderEvent; 2] {
             unread: snapshot.unread,
             pinned: snapshot.pinned,
             archived: snapshot.archived,
+            mute_until: snapshot.mute_until,
             peer_kind: snapshot.peer_kind,
             last_preview: snapshot.preview,
             last_timestamp: snapshot.last_timestamp,
@@ -918,6 +942,22 @@ async fn handle_update(
                     },
                 )
                 .await;
+            }
+            // T-34: a live mute change. Only one peer's mute end changes.
+            grammers_client::tl::enums::Update::NotifySettings(update) => {
+                if let grammers_client::tl::enums::NotifyPeer::Peer(notify) = update.peer {
+                    let peer = PeerId::from(notify.peer);
+                    let _ = emit(
+                        events,
+                        wake,
+                        ProviderEvent::DialogMuted {
+                            platform: Platform::Telegram,
+                            room_id: RoomId::new(peer.to_string()),
+                            mute_until: mute_until_ms(&update.notify_settings),
+                        },
+                    )
+                    .await;
+                }
             }
             _ => {}
         },

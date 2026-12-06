@@ -515,6 +515,11 @@ pub struct RoomState {
     /// A live message at or behind it is already inside the server unread
     /// count, so it does not add again.
     snapshot_watermark: Option<i64>,
+    /// T-34: Unix-ms end of the dialog's mute, or `None` when unmuted. A room
+    /// keeps its own row count but adds nothing while `mute_until > now`.
+    mute_until: Option<i64>,
+    /// T-34: an archived room is excluded from totals.
+    archived: bool,
     /// AtLatest or Shifted into older history (T-13).
     window: WindowState,
     /// New incoming messages that arrived while shifted and are not in RAM.
@@ -529,6 +534,33 @@ impl RoomState {
 
     pub fn unread_count(&self) -> u32 {
         self.unread_count
+    }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        muted_at(now, self.mute_until)
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.archived
+    }
+
+    /// T-34: the count this room contributes to a platform/All-chats total.
+    /// The row still draws `unread_count` itself.
+    pub fn visible_unread_count(&self, now: i64) -> u32 {
+        visible_unread_count(now, self.mute_until, self.archived, self.unread_count)
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool) {
+        self.mute_until = if muted { Some(i64::MAX) } else { None };
+    }
+
+    pub(crate) fn set_mute_until(&mut self, until: Option<i64>) {
+        self.mute_until = until;
+    }
+
+    pub(crate) fn set_dialog_flags(&mut self, mute_until: Option<i64>, archived: bool) {
+        self.mute_until = mute_until;
+        self.archived = archived;
     }
 
     pub fn window_state(&self) -> WindowState {
@@ -568,8 +600,7 @@ impl RoomState {
         // T-25: everything we counted is now covered by the room watermark, so
         // a later snapshot older than this live message cannot undo its +1.
         if counted {
-            self.snapshot_watermark =
-                advance_snapshot_watermark(self.snapshot_watermark, key.0);
+            self.snapshot_watermark = advance_snapshot_watermark(self.snapshot_watermark, key.0);
         }
         if pill_increments(self.window, is_new, is_from_me) {
             self.pending_new = self.pending_new.saturating_add(1);
@@ -742,6 +773,125 @@ pub fn unread_total(counts: impl IntoIterator<Item = u32>) -> u32 {
     counts.into_iter().fold(0_u32, u32::saturating_add)
 }
 
+/// T-34: a mute is active only while its Unix-ms end is in the future.
+pub fn muted_at(now: i64, mute_until: Option<i64>) -> bool {
+    mute_until.is_some_and(|until| until > now)
+}
+
+/// T-34: one room's contribution to a platform or All-chats total. A live mute
+/// or archive makes it zero; an expired mute counts its messages again.
+pub fn visible_unread_count(
+    now: i64,
+    mute_until: Option<i64>,
+    archived: bool,
+    count: u32,
+) -> u32 {
+    if muted_at(now, mute_until) || archived {
+        0
+    } else {
+        count
+    }
+}
+
+/// T-34: sum only the rooms that add to a total at `now`.
+///
+/// LAW: unread_total_excludes_muted
+/// LAW: unread_total_mute_expiry
+/// LAW: unread_total_excludes_archived
+/// LAW: unread_total_keeps_unmuted
+pub fn unread_total_visible(
+    now: i64,
+    counts: impl IntoIterator<Item = (Option<i64>, bool, u32)>,
+) -> u32 {
+    unread_total(
+        counts
+            .into_iter()
+            .map(|(mute_until, archived, count)| {
+                visible_unread_count(now, mute_until, archived, count)
+            }),
+    )
+}
+
+/// Sidebar/All-chats badge classes below the 99K cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeScale {
+    Units,
+    Kilo,
+}
+
+/// T-34: below 1000 a total shows the plain number; from 1000 on it shows a
+/// "K" value.
+///
+/// LAW: unread_badge_units_below_1000
+/// LAW: unread_badge_kilo_from_1000
+pub fn badge_units_scale(unread: u32) -> BadgeScale {
+    if unread < 1000 {
+        BadgeScale::Units
+    } else {
+        BadgeScale::Kilo
+    }
+}
+
+/// T-34: at 99000 and above a compact badge caps at "99K+".
+///
+/// LAW: unread_badge_caps_at_99k
+pub fn badge_cap(unread: u32) -> bool {
+    unread >= 99_000
+}
+
+/// Numeric rank of the cap boundary, so `unread_badge_monotonic` has a pure
+/// comparator to mirror.
+///
+/// LAW: unread_badge_monotonic
+pub fn badge_cap_rank(unread: u32) -> u8 {
+    u8::from(badge_cap(unread))
+}
+
+/// A per-row badge either shows the count or is capped at "999+".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowBadge {
+    Plain,
+    Overflow,
+}
+
+/// T-34: a row shows up to 999, then "999+".
+///
+/// LAW: unread_row_badge_plain
+/// LAW: unread_row_badge_capped
+pub fn row_badge_scale(unread: u32) -> RowBadge {
+    if unread > 999 {
+        RowBadge::Overflow
+    } else {
+        RowBadge::Plain
+    }
+}
+
+/// T-34: the exact text a per-room row draws.
+pub fn row_badge_label(unread: u32) -> String {
+    match row_badge_scale(unread) {
+        RowBadge::Plain => unread.to_string(),
+        RowBadge::Overflow => String::from("999+"),
+    }
+}
+
+/// T-34: the exact text a sidebar/platform total draws.
+pub fn compact_badge_label(unread: u32) -> String {
+    if badge_cap_rank(unread) == 1 {
+        return String::from("99K+");
+    }
+    match badge_units_scale(unread) {
+        BadgeScale::Units => unread.to_string(),
+        BadgeScale::Kilo => {
+            let tenths = unread / 100;
+            if tenths.is_multiple_of(10) {
+                format!("{}K", tenths / 10)
+            } else {
+                format!("{}.{}K", tenths / 10, tenths % 10)
+            }
+        }
+    }
+}
+
 /// The whole UI model. Owned exclusively by the UI thread; never wrapped in
 /// `Arc<Mutex<_>>` or `RefCell` (BLUEPRINT 7B).
 #[derive(Debug, Default)]
@@ -764,6 +914,16 @@ impl AppState {
             // L3/L5: opening a room clears only that platform's unread badge.
             AppAction::RoomOpened { platform, room_id } => {
                 self.mark_read(platform, &room_id);
+                false
+            }
+            AppAction::RoomMuted {
+                platform,
+                room_id,
+                muted,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.set_muted(muted);
+                }
                 false
             }
             // The only auth mutation path. Mirrors `next_auth` in spec/LAWS.bend.
@@ -851,13 +1011,24 @@ impl AppState {
                 platform,
                 room_id,
                 unread,
+                archived,
+                mute_until,
                 last_timestamp,
                 ..
             } => {
-                self.room_states
-                    .entry((platform, room_id))
-                    .or_default()
-                    .apply_snapshot(unread, last_timestamp.unwrap_or(0));
+                let room = self.room_states.entry((platform, room_id)).or_default();
+                room.apply_snapshot(unread, last_timestamp.unwrap_or(0));
+                room.set_dialog_flags(mute_until, archived);
+                false
+            }
+            ProviderEvent::DialogMuted {
+                platform,
+                room_id,
+                mute_until,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.set_mute_until(mute_until);
+                }
                 false
             }
             ProviderEvent::MessageReceived { message } => {
@@ -901,9 +1072,46 @@ impl AppState {
             .map_or(0, RoomState::unread_count)
     }
 
-    /// Tray/taskbar total: every room's unread counter summed.
-    pub fn total_unread(&self) -> u32 {
-        unread_total(self.room_states.values().map(RoomState::unread_count))
+    /// Tray/taskbar total at `now` (Unix ms): every visible room's counter.
+    pub fn total_unread(&self, now: i64) -> u32 {
+        unread_total_visible(
+            now,
+            self.room_states.values().map(|room| {
+                (
+                    room.mute_until,
+                    room.is_archived(),
+                    room.unread_count(),
+                )
+            }),
+        )
+    }
+
+    /// T-34: the earliest live mute end after `now`, used to wake `poll` when
+    /// the tray total must be recomputed. Expired mutes are ignored.
+    pub fn next_mute_expiry(&self, now: i64) -> Option<i64> {
+        self.room_states
+            .values()
+            .filter_map(|room| room.mute_until)
+            .filter(|until| *until > now)
+            .min()
+    }
+
+    /// T-34: one platform's sidebar total at `now`, excluding live mutes and
+    /// archived rooms.
+    pub fn platform_unread(&self, platform: Platform, now: i64) -> u32 {
+        unread_total_visible(
+            now,
+            self.room_states
+                .iter()
+                .filter(|((p, _), _)| *p == platform)
+                .map(|(_, room)| {
+                    (
+                        room.mute_until,
+                        room.is_archived(),
+                        room.unread_count(),
+                    )
+                }),
+        )
     }
 
     /// L3/L5: user opened the room; unread drops to zero, never below, and the

@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use app_ui::{Screen, headless_spec_for};
+use app_ui::{Screen, SnapScreen, headless_spec_for, headless_spec_for_snap};
 use chat_core::Settings;
 use rune::{App, Env};
 
@@ -67,17 +67,22 @@ fn settings_roundtrip() -> Result<(), String> {
     Ok(())
 }
 
-/// The child mode: `--snap-screen main|welcome|settings` plus Rune's own args
-/// (`--snap path`, `--size`, `--scale`, ...). Kept in this example so the gate's
-/// normal `cargo run` needs no separate binary.
-fn snapshot_screen() -> Option<Screen> {
+/// The child mode: `--snap-screen main|welcome|settings|ig-signin|ig-error|ig-2fa|msg-signin|large-unread`
+/// plus Rune's own args (`--snap path`, `--size`, `--scale`, ...). Kept in this
+/// example so the gate's normal `cargo run` needs no separate binary.
+fn snapshot_screen() -> Option<SnapScreen> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--snap-screen" {
             return match args.next().as_deref() {
-                Some("main") => Some(Screen::Main),
-                Some("welcome") => Some(Screen::Welcome),
-                Some("settings") => Some(Screen::Settings),
+                Some("main") => Some(SnapScreen::Main),
+                Some("welcome") => Some(SnapScreen::Welcome),
+                Some("settings") => Some(SnapScreen::Settings),
+                Some("ig-signin") => Some(SnapScreen::IgSignIn),
+                Some("ig-error") => Some(SnapScreen::IgError),
+                Some("ig-2fa") => Some(SnapScreen::IgTwoFactor),
+                Some("msg-signin") => Some(SnapScreen::MsgSignIn),
+                Some("large-unread") => Some(SnapScreen::LargeUnread),
                 _ => None,
             };
         }
@@ -85,7 +90,7 @@ fn snapshot_screen() -> Option<Screen> {
     None
 }
 
-fn snap(screen: Screen) -> ExitCode {
+fn snap(screen: SnapScreen) -> ExitCode {
     let args = std::env::args()
         .skip(1)
         .collect::<Vec<_>>()
@@ -97,7 +102,7 @@ fn snap(screen: Screen) -> ExitCode {
     }
     // A dark, 1x still keeps the PNG small and matches the windowed default.
     parsed.scale = Some(1.0);
-    rune::tooling::headless(App::new(headless_spec_for(screen)), parsed);
+    rune::tooling::headless(App::new(headless_spec_for_snap(screen)), parsed);
     ExitCode::SUCCESS
 }
 
