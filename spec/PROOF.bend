@@ -1715,3 +1715,27 @@ def Laws.avatar_fallback_initials():
 
 def Laws.motion_reduced_disables_nonessential(duration):
   {==}
+
+# T-38: Window geometry restore
+# ---------------------------------------------------------------------------
+
+def Laws.window_geometry_restore_clamped():
+  {==}
+
+def Laws.window_geometry_restore_dim_clamped():
+  {==}
+
+def Laws.window_geometry_restore_too_small_defaults():
+  {==}
+
+def Laws.window_geometry_restore_fitting_kept():
+  {==}
+
+def Laws.window_geometry_restore_origin_clamped():
+  {==}
+
+def Laws.window_geometry_restore_monitor_overlap():
+  {==}
+
+def Laws.window_geometry_restore_monitor_disjoint_primary():
+  {==}
