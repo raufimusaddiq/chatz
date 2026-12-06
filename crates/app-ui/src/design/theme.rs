@@ -78,10 +78,21 @@ impl Roles {
         let warn = status(80.0);
         let danger = status(25.0);
         let surface1 = c.layer_01;
-        // Callout washes: the status ink at 8% over surface 1, so a warning
-        // card reads as amber, not as a dark brown block (T-34's callouts).
-        let warn_bg = surface1.mix(warn, 0.08);
-        let danger_bg = surface1.mix(danger, 0.08);
+        // Callout washes: dark tints the status ink over surface 1; light
+        // tints from white toward a vivid hue (mixing toward the dark ink
+        // desaturates to grey), so a warning card reads as amber and an error
+        // as red (T-34's callouts).
+        let wash = |hue: f32| Color::WHITE.mix(oklch(0.95, 0.13, hue), 0.35);
+        let warn_bg = if kit.dark {
+            surface1.mix(warn, 0.08)
+        } else {
+            wash(80.0)
+        };
+        let danger_bg = if kit.dark {
+            surface1.mix(danger, 0.08)
+        } else {
+            wash(25.0)
+        };
         let fill = accent_fill(c.bg_accent);
         Roles {
             bg: c.page,
@@ -122,10 +133,11 @@ pub fn on_accent(accent: Color) -> Color {
 
 /// The deeper shade of `accent` that carries white ink: the chat-app accent
 /// fill (send, badge, own bubbles). Mixes toward black in linear light until
-/// white clears 4.5:1 — luminance scales linearly in `t`, so one division:
-/// white needs luminance <= 0.1833 there. Works for any OS accent.
+/// white clears 4.6:1 (not 4.5, so rounding and other OS accents keep a
+/// margin) — luminance scales linearly in `t`, so one division: white needs
+/// luminance <= 0.1783 there. Works for any OS accent.
 pub fn accent_fill(accent: Color) -> Color {
-    let t = (1.0 - 0.1833 / accent.luminance()).max(0.0);
+    let t = (1.0 - 0.1783 / accent.luminance()).max(0.0);
     accent.mix(Color::BLACK, t)
 }
 
