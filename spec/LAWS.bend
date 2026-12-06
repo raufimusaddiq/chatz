@@ -4323,3 +4323,119 @@ def motion_duration(reduced: Nat, essential: Nat, duration: Nat) -> Nat:
 law motion_reduced_disables_nonessential:
   for duration: Nat
   {motion_duration(1n, 0n, duration) == 0n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-38: Window geometry restore
+# ---------------------------------------------------------------------------
+# A persisted window rectangle is re-applied only when it fits the monitor's
+# work area: a fitting dimension is kept, a never-written (0) or too-small one
+# falls back to the default, an oversized one is clamped to the work area, and
+# an off-screen origin falls back to the default origin. Rust counterparts:
+# app_ui::design::window::{restore_dim, restore_pos}, called from
+# app_ui::design::window::restored_geometry.
+
+def saved_vs(saved: Nat, bound: Nat) -> Cmp:
+  Nat.cmp(saved, bound)
+
+# 0 keeps the saved value, 1 falls below the low bound, 2 rises above the
+# high bound.
+def clamp_choice(low: Cmp, high: Cmp) -> Nat:
+  match low:
+    case LT{}:
+      1n
+    case _:
+      match high:
+        case GT{}:
+          2n
+        case _:
+          0n
+
+def restore_dim_pick(choice: Nat, saved: Nat, default: Nat, work: Nat) -> Nat:
+  match choice:
+    case 0n:
+      saved
+    case 1n:
+      default
+    case _:
+      work
+
+def restore_dim(+saved: Nat, min: Nat, +work: Nat, default: Nat) -> Nat:
+  restore_dim_pick(clamp_choice(saved_vs(saved, min), saved_vs(saved, work)), saved, default, work)
+
+def restore_origin_pick(choice: Nat, saved: Nat, lo: Nat, +hi: Nat) -> Nat:
+  match choice:
+    case 0n:
+      saved
+    case 1n:
+      lo
+    case _:
+      hi
+
+# The origin moves so the rectangle's far edges land inside the work area:
+# `hi` is the work area's far end minus the (already clamped) size.
+def restore_origin(+saved: Nat, +lo: Nat, +hi: Nat) -> Nat:
+  restore_origin_pick(clamp_choice(saved_vs(saved, lo), saved_vs(saved, hi)), saved, lo, hi)
+
+def rect_inside_choice(xw: Cmp, yh: Cmp) -> Bool:
+  match xw:
+    case GT{}:
+      False{}
+    case _:
+      match yh:
+        case GT{}:
+          False{}
+        case _:
+          True{}
+
+def right_edge(x: Nat, w: Nat) -> Nat:
+  (x + w : Nat)
+
+def bottom_edge(y: Nat, h: Nat) -> Nat:
+  (y + h : Nat)
+
+# A rectangle is inside a work area when both of its far edges are within it.
+def rect_inside(x: Nat, y: Nat, w: Nat, h: Nat, work_w: Nat, work_h: Nat) -> Bool:
+  rect_inside_choice(saved_vs(right_edge(x, w), work_w), saved_vs(bottom_edge(y, h), work_h))
+
+law window_geometry_restore_clamped:
+  {rect_inside(440n, 0n, 1000n, 900n, 1440n, 900n) == True{} : Bool}
+
+law window_geometry_restore_dim_clamped:
+  {restore_dim(2000n, 600n, 1440n, 1280n) == 1440n : Nat}
+
+law window_geometry_restore_too_small_defaults:
+  {restore_dim(100n, 600n, 1440n, 1280n) == 1280n : Nat}
+
+law window_geometry_restore_fitting_kept:
+  {restore_dim(1024n, 600n, 1440n, 1280n) == 1024n : Nat}
+
+law window_geometry_restore_origin_clamped:
+  {restore_origin(500n, 0n, 440n) == 440n : Nat}
+
+def spans_overlap_cmp(xl: Cmp, xr: Cmp, yl: Cmp, yr: Cmp) -> Bool:
+  match xl:
+    case LT{}:
+      match xr:
+        case LT{}:
+          match yl:
+            case LT{}:
+              match yr:
+                case LT{}:
+                  True{}
+                case _:
+                  False{}
+            case _:
+              False{}
+        case _:
+          False{}
+    case _:
+      False{}
+
+def spans_overlap(+x: Nat, +y: Nat, w: Nat, h: Nat, +ax: Nat, +ay: Nat, aw: Nat, ah: Nat) -> Bool:
+  spans_overlap_cmp(saved_vs(x, right_edge(ax, aw)), saved_vs(ax, right_edge(x, w)), saved_vs(y, bottom_edge(ay, ah)), saved_vs(ay, bottom_edge(y, h)))
+
+law window_geometry_restore_monitor_overlap:
+  {spans_overlap(400n, 300n, 400n, 300n, 0n, 0n, 1920n, 1080n) == True{} : Bool}
+
+law window_geometry_restore_monitor_disjoint_primary:
+  {spans_overlap(2400n, 900n, 2400n, 1800n, 0n, 0n, 1920n, 1080n) == False{} : Bool}
