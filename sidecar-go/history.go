@@ -19,6 +19,9 @@ import (
 )
 
 const historyFetchTimeout = 15 * time.Second
+const historyFetchPerRoom = 5 * time.Second
+const historyFetchGlobalWindow = time.Minute
+const historyFetchGlobalCap = 20
 
 type historyFetch struct {
 	room     string
@@ -71,6 +74,33 @@ func (s *sidecarServer) startFetchWatchdog() {
 	})
 }
 
+// allowFetch enforces one request per room per 5 s and at most 20 per rolling
+// minute. It records the request when allowed.
+func (s *sidecarServer) allowFetch(room string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastFetch == nil {
+		s.lastFetch = make(map[string]time.Time)
+	}
+	if last, ok := s.lastFetch[room]; ok && now.Sub(last) < historyFetchPerRoom {
+		return false
+	}
+	cutoff := now.Add(-historyFetchGlobalWindow)
+	kept := make([]time.Time, 0, len(s.fetchTimes))
+	for _, at := range s.fetchTimes {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	s.fetchTimes = kept
+	if len(s.fetchTimes) >= historyFetchGlobalCap {
+		return false
+	}
+	s.lastFetch[room] = now
+	s.fetchTimes = append(s.fetchTimes, now)
+	return true
+}
+
 func (s *sidecarServer) settleExpiredFetches() {
 	now := time.Now()
 	s.mu.Lock()
@@ -107,6 +137,16 @@ func (s *sidecarServer) settleRoom(room string, rows uint32) {
 func (s *sidecarServer) requestOnDemand(cmd sidecarCommand) {
 	s.startFetchWatchdog()
 	room := cmd.RoomID
+	if !s.allowFetch(room, time.Now()) {
+		// Throttled: settle with zero rows so the UI never hangs.
+		emit(providerEvent{
+			Type:     "history_fetch_done",
+			Platform: platformWhatsApp,
+			RoomID:   room,
+			Rows:     0,
+		})
+		return
+	}
 	s.mu.Lock()
 	client := s.client
 	info, known := s.lastInfo[room]
@@ -184,6 +224,15 @@ func conversationJID(conv *waHistorySync.Conversation) (types.JID, error) {
 	return types.EmptyJID, errNoChatJID
 }
 
+func (s *sidecarServer) emitNotice(text string) {
+	emit(providerEvent{
+		Type:     "notice",
+		Platform: platformWhatsApp,
+		Text:     &text,
+		Detail:   &text,
+	})
+}
+
 // relinkWhatsApp logs the linked device out cleanly and deletes the local
 // session, so the supervisor's next run starts a fresh QR scan. The process
 // then exits; the Rust supervisor respawns it with an empty store.
@@ -198,9 +247,11 @@ func (s *sidecarServer) relinkWhatsApp() {
 	s.started = false
 	s.mu.Unlock()
 
+	logoutOK := true
 	if client != nil {
 		ctx, done := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := client.Logout(ctx); err != nil {
+			logoutOK = false
 			logger.Warnf("relink logout: %v", redactLog(err.Error()))
 		}
 		client.Disconnect()
@@ -212,10 +263,14 @@ func (s *sidecarServer) relinkWhatsApp() {
 	if cancel != nil {
 		cancel()
 	}
+	// The local session is cleared even when the network logout failed.
 	if dataDir != "" {
 		for _, name := range []string{"whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"} {
 			_ = os.Remove(filepath.Join(dataDir, name))
 		}
+	}
+	if !logoutOK {
+		s.emitNotice("Couldn't sign out this device from WhatsApp. On your phone open Linked devices and remove ChatMux.")
 	}
 	emitAuth("waiting_for_qr", nil)
 	emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)

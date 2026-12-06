@@ -22,10 +22,11 @@ use chat_core::{
     MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
     burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
-    fetch_history_settles, group_continues, history_fetch_allowed, inbox_cmp, is_live_message,
-    notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
-    platform_status, preferred_name, relink_next_auth, row_badge_label, seed_purge_needed,
-    toast_body, toast_preview, whatsapp_history_missing, window_capacity,
+    fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
+    inbox_cmp, is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
+    own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
+    relink_notifies_removal, row_badge_label, seed_purge_needed, toast_body, toast_preview,
+    whatsapp_history_missing, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -189,6 +190,10 @@ pub struct Ui {
     history_newer_in_flight: BTreeSet<(Platform, RoomId)>,
     /// Backstop deadline for an older provider fetch that never answers.
     history_fetch_deadline: BTreeMap<(Platform, RoomId), Instant>,
+    /// T-33: on-demand history throttle. Per-room last request and a rolling
+    /// minute of request timestamps.
+    history_fetch_requested: BTreeMap<(Platform, RoomId), i64>,
+    history_fetch_window: Vec<i64>,
     /// Rooms whose SQLite history is exhausted; provider fallback may run.
     history_exhausted: BTreeSet<(Platform, RoomId)>,
     /// Oldest id already requested from the provider, so an unchanged top does
@@ -562,6 +567,8 @@ fn headless_init() -> Ui {
         history_older_in_flight: BTreeSet::new(),
         history_newer_in_flight: BTreeSet::new(),
         history_fetch_deadline: BTreeMap::new(),
+        history_fetch_requested: BTreeMap::new(),
+        history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     }
@@ -675,6 +682,11 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             let watermark = s.live_since.get(&message.platform()).copied().unwrap_or(0);
             let live = is_live_message(message.timestamp(), watermark, false);
             incoming = Some((active, live, message.clone()));
+        }
+        // T-33: a sidecar notice (e.g. logout did not reach WhatsApp) is shown
+        // as a visible banner.
+        if let ProviderEvent::Notice { text, .. } = &event {
+            s.store_error = Some(text.clone());
         }
         // A status event for a row outside the RAM window still advances it in
         // SQLite through the same L1 transition.
@@ -1118,6 +1130,8 @@ fn init() -> Ui {
         history_older_in_flight: BTreeSet::new(),
         history_newer_in_flight: BTreeSet::new(),
         history_fetch_deadline: BTreeMap::new(),
+        history_fetch_requested: BTreeMap::new(),
+        history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     };
@@ -1348,11 +1362,27 @@ fn jump_to_latest(s: &mut Ui) {
 
 /// Sends one `fetch_history` over the provider's own bounded channel.
 fn request_provider_history(
-    s: &Ui,
+    s: &mut Ui,
     platform: Platform,
     room_id: &RoomId,
     before: Option<MessageId>,
 ) -> bool {
+    // T-33: on-demand history asks the user's phone, so throttle it: one
+    // request per room per 5 s and at most 20 per rolling minute. A throttled
+    // request sends nothing, so the caller never marks it in flight.
+    if platform == Platform::WhatsApp {
+        let now = now_ms();
+        let key = (platform, room_id.clone());
+        let last = s.history_fetch_requested.get(&key).copied().unwrap_or(0);
+        s.history_fetch_window
+            .retain(|requested| now.saturating_sub(*requested) < 60_000);
+        let recent = u32::try_from(s.history_fetch_window.len()).unwrap_or(u32::MAX);
+        if fetch_history_throttled(last, now, 5_000, recent, 20) {
+            return false;
+        }
+        s.history_fetch_requested.insert(key, now);
+        s.history_fetch_window.push(now);
+    }
     match platform {
         Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
             provider
@@ -2413,20 +2443,31 @@ fn retry_button(platform: Platform, t: Theme) -> El {
 /// session and shows a fresh QR. WhatsApp only sends history right after
 /// linking, so this is the only way to import it after a missed sync.
 fn relink_whatsapp(s: &mut Ui) {
+    let had_device = s.app.auth_state(Platform::WhatsApp) == AuthState::Connected;
     if let Some(provider) = s.whatsapp.as_ref() {
         let _ = provider.relink();
     } else {
         ensure_whatsapp(s);
     }
-    s.wa_history_missing = false;
-    s.wa_history_deadline = None;
-    s.wa_saw_history = false;
-    s.wa_qr = None;
-    s.active = Platform::WhatsApp;
-    s.selected = None;
+    // The local session is always cleared; a network logout failure arrives
+    // later as a Notice from the sidecar. `logout_ok` is unknown at request
+    // time, so the immediate plan assumes success.
+    if relink_clears_local(had_device, true) {
+        s.wa_history_missing = false;
+        s.wa_history_deadline = None;
+        s.wa_saw_history = false;
+        s.wa_qr = None;
+        s.active = Platform::WhatsApp;
+        s.selected = None;
+    }
+    if relink_notifies_removal(true) {
+        s.store_error = Some(String::from(
+            "Couldn't sign out this device from WhatsApp. On your phone open Linked devices and remove ChatMux.",
+        ));
+    }
     s.app.reduce(ProviderEvent::AuthChanged {
         platform: Platform::WhatsApp,
-        state: relink_next_auth(true),
+        state: relink_next_auth(had_device, true),
         detail: None,
         flow_id: None,
     });
@@ -2668,8 +2709,7 @@ fn all_chats_filter(s: &Ui, t: Theme) -> El {
 /// T-33: full name (absent on the Rust side; delivered as the room name) beats
 /// a push name, which beats the JID fallback. Mirrors `app_state_name`.
 fn room_title(s: &Ui, room: &Room) -> String {
-    let _ = s;
-    preferred_name(None, Some(room.name.as_str()), room.id.as_str())
+    s.app.room_title(room)
 }
 
 /// T-33: the missed-history state overrides the derived phase, so a linked

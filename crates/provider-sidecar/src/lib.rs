@@ -1443,10 +1443,10 @@ impl Supervisor {
         let mut command = Command::new(&self.config.binary);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         match self.config.stderr_file.as_ref() {
-            Some(path) => {
-                let file = logs::open_rotated(path, logs::LOG_MAX_BYTES)
-                    .map_err(|error| SidecarError::Io(error.to_string()))?;
-                command.stderr(Stdio::from(file));
+            // Piped, not a raw file: the reader thread redacts every line and
+            // enforces rotation while the sidecar runs (T-33).
+            Some(_) => {
+                command.stderr(Stdio::piped());
             }
             None => {
                 command.stderr(Stdio::inherit());
@@ -1475,18 +1475,30 @@ impl Supervisor {
             if let Err(error) = suspended.assign(&job) {
                 return Err(SidecarError::Io(error.to_string()));
             }
-            let child = suspended
+            let mut child = suspended
                 .resume()
                 .map_err(|error| SidecarError::Io(error.to_string()))?;
+            self.attach_stderr(&mut child);
             Ok((child, LifecycleGuard { _job: job }))
         }
 
         #[cfg(not(windows))]
         {
-            let child = command
+            let mut child = command
                 .spawn()
                 .map_err(|error| SidecarError::Io(error.to_string()))?;
+            self.attach_stderr(&mut child);
             Ok((child, LifecycleGuard))
+        }
+    }
+
+    /// T-33: redact the child's stderr into the rotating field log.
+    fn attach_stderr(&self, child: &mut Child) {
+        let Some(path) = self.config.stderr_file.clone() else {
+            return;
+        };
+        if let Some(stderr) = child.stderr.take() {
+            logs::spawn_redacting_stderr(stderr, path);
         }
     }
 

@@ -18,15 +18,20 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 )
 
-// afterConnect runs once per process and again for every Connected. The app
-// state fetch itself is guarded by appStateOne.
+// afterConnect runs on every Connected. The app-state fetch retries while a
+// patch version is still 0 (bounded backoff) and the whole pass is rate-limited
+// to one per 5 s, so a reconnect storm cannot hammer the server.
 func (s *sidecarServer) afterConnect() {
-	s.appStateOne.Do(func() {
-		s.fetchAppState()
-	})
 	s.mu.Lock()
+	recent := !s.appStateAt.IsZero() && time.Since(s.appStateAt) < 5*time.Second
+	if !recent {
+		s.appStateAt = time.Now()
+	}
 	seed := s.seedContacts
 	s.mu.Unlock()
+	if !recent {
+		s.fetchAppState()
+	}
 	if seed {
 		s.emitContactsAsRooms()
 	}
@@ -35,21 +40,34 @@ func (s *sidecarServer) afterConnect() {
 func (s *sidecarServer) fetchAppState() {
 	s.mu.Lock()
 	client := s.client
+	seed := s.seedContacts
 	s.mu.Unlock()
-	if client == nil {
+	if client == nil || client.Store == nil || client.Store.AppState == nil {
 		return
 	}
 	// A full sync normally suppresses events; when seeding the chat list we
 	// want Contact/Pin/Mute/Archive events too.
-	s.mu.Lock()
-	client.EmitAppStateEventsOnFullSync = s.seedContacts
-	s.mu.Unlock()
+	client.EmitAppStateEventsOnFullSync = seed
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	for _, name := range appstate.AllPatchNames {
-		if err := client.FetchAppState(ctx, name, true, false); err != nil {
-			logger.Warnf("app state %s: %v", name, redactLog(err.Error()))
+	for attempt := 0; attempt < 3; attempt++ {
+		pending := false
+		for _, name := range appstate.AllPatchNames {
+			if version, _, err := client.Store.AppState.GetAppStateVersion(ctx, string(name)); err == nil && version > 0 {
+				continue
+			}
+			if err := client.FetchAppState(ctx, name, true, false); err != nil {
+				logger.Warnf("app state %s: %v", name, redactLog(err.Error()))
+			}
+			if version, _, err := client.Store.AppState.GetAppStateVersion(ctx, string(name)); err == nil && version > 0 {
+				continue
+			}
+			pending = true
 		}
+		if !pending {
+			break
+		}
+		time.Sleep(time.Duration(1<<attempt) * time.Second)
 	}
 	logger.Infof("app state sync finished")
 }
@@ -72,18 +90,44 @@ func (s *sidecarServer) handleContact(evt *events.Contact) {
 	if evt == nil || evt.Action == nil || evt.JID.IsEmpty() {
 		return
 	}
-	full := evt.Action.GetFullName()
-	first := evt.Action.GetFirstName()
+	full := strings.TrimSpace(evt.Action.GetFullName())
+	first := strings.TrimSpace(evt.Action.GetFirstName())
 	name := preferredName(full, first, "")
 	if name == "" {
 		return
 	}
-	s.rememberName(evt.JID.String(), name)
+	if full != "" {
+		s.rememberFullName(evt.JID.String(), full)
+	}
+	if first != "" {
+		s.rememberName(evt.JID.String(), first)
+	}
 	if alt := evt.Action.GetLidJID(); alt != "" {
-		s.rememberName(alt, name)
+		if full != "" {
+			s.rememberFullName(alt, full)
+		}
+		if first != "" {
+			s.rememberName(alt, first)
+		}
 	}
 	s.persistContactName(evt.JID.String(), first, full)
+	s.emitContact(evt.JID.String(), full, first)
 	s.emitContactRoom(evt.JID)
+}
+
+// emitContact sends the two names separately; the UI resolves precedence.
+func (s *sidecarServer) emitContact(jid, full, push string) {
+	if strings.TrimSpace(jid) == "" {
+		return
+	}
+	event := providerEvent{Type: "contact_upserted", Platform: platformWhatsApp, RoomID: jid}
+	if full != "" {
+		event.FullName = &full
+	}
+	if push != "" {
+		event.PushName = &push
+	}
+	emit(event)
 }
 
 func (s *sidecarServer) handlePin(evt *events.Pin) {
@@ -150,11 +194,18 @@ func (s *sidecarServer) emitContactsAsRooms() {
 		if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
 			continue
 		}
-		name := preferredName(info.FullName, firstNonEmpty(info.FirstName, info.PushName), "")
-		if name == "" {
+		full := strings.TrimSpace(info.FullName)
+		push := firstNonEmpty(info.FirstName, info.PushName)
+		if full == "" && push == "" {
 			continue
 		}
-		s.rememberName(jid.String(), name)
+		if full != "" {
+			s.rememberFullName(jid.String(), full)
+		}
+		if push != "" {
+			s.rememberName(jid.String(), push)
+		}
+		s.emitContact(jid.String(), full, push)
 		s.emitContactRoom(jid)
 	}
 }

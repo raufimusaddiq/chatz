@@ -341,6 +341,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         !line.contains("abcdef0123456789abcdef"),
         "log redaction leaked a token",
     )?;
+    let jid_line = provider_sidecar::logs::redact_log_line(
+        "history conversation 5511999999999@s.whatsapp.net and 998877665544332@lid",
+    );
+    check(
+        !jid_line.contains("5511999999999")
+            && !jid_line.contains("998877665544332")
+            && jid_line.contains("***@s.whatsapp.net")
+            && jid_line.contains("***@lid"),
+        "log redaction leaked a JID user part",
+    )?;
+    let qr_line = provider_sidecar::logs::redact_log_line(
+        "Emitting QR code 2@AbCdEfGhIjKlMnOpQrStUvWxYz0123456789, pairing code ABCDEFGH",
+    );
+    check(
+        !qr_line.contains("AbCdEfGhIjKl") && !qr_line.contains("ABCDEFGH"),
+        "log redaction leaked a QR/pairing payload",
+    )?;
     // A linked device with almost no rows is missing history; rows or an
     // observed chunk clear it.
     check(

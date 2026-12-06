@@ -1601,6 +1601,36 @@ def Laws.relink_returns_to_qr():
 def Laws.relink_without_device_qr():
   {==}
 
+def Laws.relink_clears_local_always(had_device, logout_ok):
+  match had_device:
+    case True{}:
+      match logout_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      match logout_ok:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+def Laws.relink_notifies_on_logout_failure():
+  {==}
+
+def Laws.relink_no_notice_on_logout():
+  {==}
+
+def Laws.fetch_history_throttle_recent_blocked():
+  {==}
+
+def Laws.fetch_history_throttle_after_window_allowed():
+  {==}
+
+def Laws.fetch_history_throttle_cap_blocked():
+  {==}
+
 def Laws.fetch_history_always_settles(outcome):
   match outcome:
     case Laws.FetchDone{}:
@@ -1626,6 +1656,15 @@ def Laws.log_redaction_phone_hides_prefix():
   {==}
 
 def Laws.log_redaction_token_never_echoed(value):
+  {==}
+
+def Laws.log_redaction_jid_keeps_server():
+  {==}
+
+def Laws.log_redaction_jid_hides_user(user):
+  {==}
+
+def Laws.log_redaction_qr_never_echoed(payload):
   {==}
 
 def Laws.app_state_name_prefers_full():
