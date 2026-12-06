@@ -295,6 +295,100 @@ fn next_unread(current: u32, is_from_me: bool) -> u32 {
     }
 }
 
+/// T-25: whether a dialog snapshot's last-message watermark is at least the
+/// one already recorded for the room. An older snapshot is ignored so a
+/// re-run of dialog paging cannot lower unread with stale data, and a snapshot
+/// behind a counted live message is ignored too. Mirrors
+/// `snapshot_accepts` in `spec/LAWS.bend`.
+///
+/// LAW: unread_snapshot_older_than_live_ignored
+pub fn snapshot_watermark_accepts(incoming: i64, current: Option<i64>) -> bool {
+    current.is_none_or(|current| incoming >= current)
+}
+
+/// T-25: raise the room watermark to include a live message that was counted.
+/// The watermark never moves backwards, so the next snapshot must be at least
+/// as new as everything already counted. Mirrors `advance_watermark` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: unread_live_advances_watermark
+pub fn advance_snapshot_watermark(current: Option<i64>, counted_ts: i64) -> Option<i64> {
+    Some(match current {
+        Some(current) if current >= counted_ts => current,
+        _ => counted_ts,
+    })
+}
+
+/// T-25: a dialog snapshot replaces unread only when it is accepted. On the
+/// first snapshot (or a newer/equal watermark) the server value wins; an
+/// older snapshot leaves the room untouched. Mirrors `snapshot_unread` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: unread_server_replaces
+/// LAW: unread_server_idempotent
+/// LAW: unread_older_snapshot_ignored
+pub fn snapshot_unread(server: u32, current: u32, accepts: bool) -> u32 {
+    if accepts { server } else { current }
+}
+
+/// T-25: a live message at or behind the room's snapshot watermark is already
+/// included in the server unread count, so it must not add again. A message
+/// newer than the watermark is not covered and adds one. Mirrors
+/// `next_unread_live` in `spec/LAWS.bend`.
+///
+/// LAW: unread_live_covered_by_snapshot_no_add
+/// LAW: unread_live_after_snapshot_adds
+pub fn next_unread_live(
+    current: u32,
+    is_from_me: bool,
+    is_new_row: bool,
+    covered_by_snapshot: bool,
+) -> u32 {
+    if covered_by_snapshot {
+        current
+    } else {
+        next_unread_row(current, is_from_me, is_new_row)
+    }
+}
+
+/// T-25: clamp a sync's done counter to its known total, so progress never
+/// reports more dialogs than exist. Mirrors `sync_done` in `spec/LAWS.bend`.
+///
+/// LAW: sync_done_caps_at_total
+/// LAW: sync_done_without_total_keeps
+pub fn sync_done(done: u32, total: Option<u32>) -> u32 {
+    match total {
+        Some(total) => done.min(total),
+        None => done,
+    }
+}
+
+/// T-25: a sync is complete only when the total is known and done reached it.
+/// Mirrors `sync_complete` in `spec/LAWS.bend`.
+///
+/// LAW: sync_complete_at_total
+/// LAW: sync_partial_not_complete
+/// LAW: sync_no_total_not_complete
+pub fn sync_complete(done: u32, total: Option<u32>) -> bool {
+    match total {
+        Some(total) => done >= total,
+        None => false,
+    }
+}
+
+/// T-25: phase a sync takes once it is (in)complete. Mirrors `sync_phase_for`
+/// in `spec/LAWS.bend`.
+///
+/// LAW: sync_phase_complete_up_to_date
+/// LAW: sync_phase_partial_syncing
+pub fn sync_phase_for(complete: bool) -> SyncPhase {
+    if complete {
+        SyncPhase::UpToDate
+    } else {
+        SyncPhase::Syncing
+    }
+}
+
 /// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
 ///
 /// LAW: unread_reset_is_zero
@@ -331,6 +425,10 @@ pub struct RoomState {
     /// Highest key evicted by the RAM window. A replay at or below this key is
     /// history, not a fresh arrival, so it never bumps unread again.
     watermark: Option<(i64, MessageId)>,
+    /// T-25: last-message timestamp of the latest accepted dialog snapshot.
+    /// A live message at or behind it is already inside the server unread
+    /// count, so it does not add again.
+    snapshot_watermark: Option<i64>,
     /// AtLatest or Shifted into older history (T-13).
     window: WindowState,
     /// New incoming messages that arrived while shifted and are not in RAM.
@@ -374,7 +472,19 @@ impl RoomState {
         // SQLite decides newness: a redelivery of a row trimmed from the
         // newest end reports false, so it cannot bump unread or toast again.
         let is_new = is_new_row && self.is_newer_than_watermark(&key);
-        self.unread_count = next_unread_row(self.unread_count, is_from_me, is_new);
+        // T-25: a live message at/behind the last dialog snapshot is already
+        // counted by the server unread; only a message newer than it adds.
+        let covered = self
+            .snapshot_watermark
+            .is_some_and(|snapshot| key.0 <= snapshot);
+        let counted = is_new && !is_from_me && !covered;
+        self.unread_count = next_unread_live(self.unread_count, is_from_me, is_new, covered);
+        // T-25: everything we counted is now covered by the room watermark, so
+        // a later snapshot older than this live message cannot undo its +1.
+        if counted {
+            self.snapshot_watermark =
+                advance_snapshot_watermark(self.snapshot_watermark, key.0);
+        }
         if pill_increments(self.window, is_new, is_from_me) {
             self.pending_new = self.pending_new.saturating_add(1);
         }
@@ -481,6 +591,18 @@ impl RoomState {
     /// L3: reset is a floor at zero; `u32` cannot go negative.
     pub(crate) fn reset_unread(&mut self) {
         self.unread_count = reset_unread();
+    }
+
+    /// T-25: apply one dialog snapshot. A newer/equal watermark replaces the
+    /// count and advances the watermark; an older snapshot is ignored. Mirrors
+    /// `snapshot_unread` / `snapshot_watermark_accepts` in `spec/LAWS.bend`;
+    /// called from `AppState::reduce`.
+    pub(crate) fn apply_snapshot(&mut self, server: u32, snapshot_ts: i64) {
+        let accepts = snapshot_watermark_accepts(snapshot_ts, self.snapshot_watermark);
+        self.unread_count = snapshot_unread(server, self.unread_count, accepts);
+        if accepts {
+            self.snapshot_watermark = Some(snapshot_ts);
+        }
     }
 
     fn is_newer_than_watermark(&self, key: &(i64, MessageId)) -> bool {
@@ -634,6 +756,22 @@ impl AppState {
                 let key = (room.platform, room.id.clone());
                 self.rooms.insert(key.clone(), room);
                 self.room_states.entry(key).or_default();
+                false
+            }
+            // T-25: a dialog snapshot applies its server unread once and records
+            // the last-message watermark. A newer snapshot replaces the count;
+            // an older one is ignored, so a re-run of paging cannot lower it.
+            ProviderEvent::DialogUpserted {
+                platform,
+                room_id,
+                unread,
+                last_timestamp,
+                ..
+            } => {
+                self.room_states
+                    .entry((platform, room_id))
+                    .or_default()
+                    .apply_snapshot(unread, last_timestamp.unwrap_or(0));
                 false
             }
             ProviderEvent::MessageReceived { message } => {

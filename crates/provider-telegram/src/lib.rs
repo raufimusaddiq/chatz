@@ -15,14 +15,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chat_core::{
     AuthInput, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId, MessageStatus,
-    Platform, ProviderEvent, Room, RoomId, UnifiedMessage,
+    PeerKind, Platform, ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage, sync_complete,
+    sync_done, sync_phase_for,
 };
 use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStream};
 use grammers_client::message::Message;
-use grammers_client::peer::Peer;
+use grammers_client::peer::{Dialog, Peer};
 use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::update::Update;
@@ -445,6 +447,144 @@ impl ChatProvider for TelegramProvider {
     }
 }
 
+/// One dialog's list metadata. The grammers `Dialog` (a network type) is
+/// converted to this snapshot, so the mapping to events is pure and can run
+/// against a fake dialog source offline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogSnapshot {
+    pub room_id: String,
+    pub title: String,
+    pub peer_kind: PeerKind,
+    pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub preview: Option<String>,
+    pub last_timestamp: Option<i64>,
+}
+
+/// Join a person's first and last name. Empty parts are dropped; no part is
+/// ever a raw id.
+pub fn display_name(first: Option<&str>, last: Option<&str>) -> Option<String> {
+    let first = first.map(str::trim).filter(|value| !value.is_empty());
+    let last = last.map(str::trim).filter(|value| !value.is_empty());
+    match (first, last) {
+        (Some(first), Some(last)) => Some(format!("{first} {last}")),
+        (Some(first), None) => Some(first.to_owned()),
+        (None, Some(last)) => Some(last.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn peer_sender_name(peer: &Peer) -> Option<String> {
+    match peer {
+        Peer::User(user) => display_name(user.first_name(), user.last_name()),
+        Peer::Group(group) => group.title().map(str::to_owned),
+        Peer::Channel(channel) => Some(channel.title().to_owned()),
+        Peer::Community(community) => Some(community.title().to_owned()),
+    }
+}
+
+fn peer_title(peer: &Peer) -> String {
+    peer_sender_name(peer).unwrap_or_else(|| match peer {
+        Peer::User(_) => String::from("Telegram user"),
+        Peer::Group(_) | Peer::Community(_) => String::from("Telegram group"),
+        Peer::Channel(_) => String::from("Telegram channel"),
+    })
+}
+
+fn peer_kind(peer: &Peer) -> PeerKind {
+    match peer {
+        Peer::User(_) => PeerKind::User,
+        Peer::Group(_) | Peer::Community(_) => PeerKind::Group,
+        Peer::Channel(_) => PeerKind::Channel,
+    }
+}
+
+/// Last-message preview. Group/channel previews are prefixed with the
+/// sender's name (never a raw id) so a list row reads "Ada: hello".
+fn preview_of(message: &Message, kind: PeerKind) -> String {
+    let body = if message.text().is_empty() {
+        String::from("attachment")
+    } else {
+        message.text().to_owned()
+    };
+    if matches!(kind, PeerKind::Group | PeerKind::Channel)
+        && !message.outgoing()
+        && let Some(name) = message.sender().and_then(peer_sender_name)
+    {
+        return format!("{name}: {body}");
+    }
+    body
+}
+
+/// Convert a grammers dialog to the pure snapshot. Folder/community pseudo
+/// entries have no room; they are skipped.
+fn dialog_snapshot(dialog: &Dialog) -> Option<DialogSnapshot> {
+    let (unread, pinned, folder_id) = match &dialog.raw {
+        grammers_client::tl::enums::Dialog::Dialog(raw) => (raw.unread_count, raw.pinned, raw.folder_id),
+        _ => return None,
+    };
+    let kind = peer_kind(&dialog.peer);
+    let preview = dialog.last_message.as_ref().map(|message| preview_of(message, kind));
+    let last_timestamp = dialog
+        .last_message
+        .as_ref()
+        .map(|message| message.date().as_millisecond());
+    Some(DialogSnapshot {
+        room_id: dialog.peer.id().to_string(),
+        title: peer_title(&dialog.peer),
+        peer_kind: kind,
+        unread: u32::try_from(unread.max(0)).unwrap_or(u32::MAX),
+        pinned,
+        // Telegram's archive is folder 1.
+        archived: folder_id == Some(1),
+        preview,
+        last_timestamp,
+    })
+}
+
+/// The two events one dialog produces: the room row (title) and its list
+/// metadata (server unread, flags, kind, preview). Pure, so the offline smoke
+/// can drive it with a fake dialog source.
+pub fn dialog_events(snapshot: DialogSnapshot) -> [ProviderEvent; 2] {
+    let room_id = RoomId::new(snapshot.room_id.clone());
+    [
+        ProviderEvent::RoomUpserted {
+            room: Room {
+                id: room_id.clone(),
+                platform: Platform::Telegram,
+                name: snapshot.title,
+            },
+        },
+        ProviderEvent::DialogUpserted {
+            platform: Platform::Telegram,
+            room_id,
+            unread: snapshot.unread,
+            pinned: snapshot.pinned,
+            archived: snapshot.archived,
+            peer_kind: snapshot.peer_kind,
+            last_preview: snapshot.preview,
+            last_timestamp: snapshot.last_timestamp,
+        },
+    ]
+}
+
+/// Phase for a progress tick. The provider emits `Connecting` before the first
+/// page and `Error` on a non-retryable failure; every page in between is a
+/// `Syncing`/`UpToDate` computed here.
+pub fn sync_progress_phase(done: u32, total: Option<u32>) -> SyncPhase {
+    sync_phase_for(sync_complete(done, total))
+}
+
+/// Telegram's flood-wait for this error, if it is one. grammers auto-sleeps
+/// waits under its configured threshold and forwards longer ones.
+pub fn flood_wait_seconds(error: &InvocationError) -> Option<u32> {
+    match error {
+        InvocationError::Rpc(rpc) if rpc.name == "FLOOD_WAIT" => rpc.value,
+        _ => None,
+    }
+}
+
 /// In-flight login state kept by the worker (never shared).
 struct AuthSession {
     login: Option<LoginToken>,
@@ -610,23 +750,92 @@ async fn ensure_stream(
     }
 }
 
+/// At most this many flood-wait sleeps before the pager gives up with `Error`.
+const MAX_FLOOD_RETRIES: u32 = 5;
+
+async fn emit_sync(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    phase: SyncPhase,
+    done: u32,
+    total: Option<u32>,
+) -> bool {
+    emit(
+        events,
+        wake,
+        ProviderEvent::SyncProgress {
+            platform: Platform::Telegram,
+            phase,
+            done: sync_done(done, total),
+            total,
+        },
+    )
+    .await
+}
+
+/// Page through every dialog (no small cap) and emit one room row plus its list
+/// metadata for each. Progress is reported per page. A long flood-wait sleeps
+/// the worker, not the UI thread/channel, and is retried a bounded number of
+/// times.
+///
+/// ponytail: grammers 0.12 `iter_dialogs` pages the main folder only; an
+/// `archived` flag is read from `folder_id` when Telegram returns it. Upgrade
+/// by paging folder 1 with the raw `GetDialogs` request if archived chats must
+/// appear in the list. The `SyncProgress` shape has no detail field, so a
+/// flood-wait is surfaced as `Syncing` (the UI's generic label) rather than
+/// "Syncing (rate limited)".
 async fn load_dialogs(
     client: &Client,
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
     peers: &mut BTreeMap<RoomId, PeerRef>,
 ) {
+    let _ = emit_sync(events, wake, SyncPhase::Connecting, 0, None).await;
     let mut dialogs = client.iter_dialogs();
-    let mut seen = 0_usize;
-    while seen < 200 {
+    let total = dialogs
+        .total()
+        .await
+        .ok()
+        .and_then(|count| u32::try_from(count).ok());
+    let mut done = 0_u32;
+    let mut floods = 0_u32;
+    loop {
         match dialogs.next().await {
             Ok(Some(dialog)) => {
-                push_room(dialog.peer(), events, wake, peers).await;
+                floods = 0;
+                done = done.saturating_add(1);
+                if let Some(snapshot) = dialog_snapshot(&dialog) {
+                    if let Ok(Some(reference)) = dialog.peer.to_ref().await {
+                        peers.insert(RoomId::new(snapshot.room_id.clone()), reference);
+                    }
+                    for event in dialog_events(snapshot) {
+                        if !emit(events, wake, event).await {
+                            return;
+                        }
+                    }
+                }
+                let phase = sync_progress_phase(done, total);
+                let _ = emit_sync(events, wake, phase, done, total).await;
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(error) => {
+                if let Some(seconds) = flood_wait_seconds(&error) {
+                    floods = floods.saturating_add(1);
+                    if floods > MAX_FLOOD_RETRIES {
+                        let _ = emit_sync(events, wake, SyncPhase::Error, done, total).await;
+                        return;
+                    }
+                    // Keep Syncing; sleep cooperatively, then retry the page.
+                    let _ = emit_sync(events, wake, SyncPhase::Syncing, done, total).await;
+                    tokio::time::sleep(Duration::from_secs(u64::from(seconds.max(1)))).await;
+                    continue;
+                }
+                let _ = emit_sync(events, wake, SyncPhase::Error, done, total).await;
+                return;
+            }
         }
-        seen = seen.saturating_add(1);
     }
+    let _ = emit_sync(events, wake, SyncPhase::UpToDate, done, total).await;
 }
 
 async fn push_room(
@@ -636,9 +845,8 @@ async fn push_room(
     peers: &mut BTreeMap<RoomId, PeerRef>,
 ) {
     let room_id = RoomId::new(peer.id().to_string());
-    let name = peer
-        .name()
-        .map_or_else(|| room_id.to_string(), str::to_owned);
+    // Never fall back to the raw peer id as a display name.
+    let name = peer_title(peer);
     if let Ok(Some(reference)) = peer.to_ref().await {
         peers.insert(room_id.clone(), reference);
     }
@@ -753,6 +961,9 @@ fn message_event(message: &Message) -> Option<ProviderEvent> {
     if outgoing {
         // Telegram accepted the send; delivery/read arrive as receipt updates.
         unified.advance_status(MessageStatus::Sent);
+    } else if let Some(name) = message.sender().and_then(peer_sender_name) {
+        // Group/channel authors are shown by name, never by a raw id.
+        unified.set_sender_name(Some(name));
     }
     Some(ProviderEvent::MessageReceived { message: unified })
 }

@@ -30,7 +30,47 @@ fn message(
     )
 }
 
+/// T-25: a Telegram group sender name is persisted, so it survives a process
+/// restart and is loaded by both history pagers. Uses a real file on purpose.
+fn restart_sender_name() -> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("chatmux-t25-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("sender.sqlite");
+    let _ = std::fs::remove_file(&path);
+    let platform = Platform::Telegram;
+    let room = RoomId::new("tg-group");
+    let id = MessageId::new("tg-1");
+
+    {
+        let store = Store::open(&path)?;
+        let mut message = message(platform, &room, &id, 42, "standup at 10");
+        message.set_sender_name(Some(String::from("Grace Hopper")));
+        store.upsert_message(&message)?;
+    }
+
+    let store = Store::open(&path)?;
+    let before = store.page_before(platform, &room, None, 10)?;
+    let reloaded = before
+        .first()
+        .ok_or_else(|| String::from("restart reload returned no rows"))?;
+    if reloaded.sender_name() != Some("Grace Hopper") {
+        return Err(format!(
+            "T-25 failed: sender name after restart is {:?}",
+            reloaded.sender_name()
+        )
+        .into());
+    }
+    let after = store.page_after(platform, &room, (41, &id), 10)?;
+    if after.first().and_then(UnifiedMessage::sender_name) != Some("Grace Hopper") {
+        return Err(String::from("T-25 failed: page_after lost the sender name").into());
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    restart_sender_name()?;
     let store = Store::open_in_memory()?;
     let platform = Platform::Telegram;
     let room = RoomId::new("room-1");

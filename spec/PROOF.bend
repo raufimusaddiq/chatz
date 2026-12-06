@@ -1287,3 +1287,46 @@ def Laws.sync_history_missing_only_after_pairing(now, connected_at, wait):
 
 def Laws.restored_session_no_history_error():
   {==}
+
+# T-25: Telegram server unread and progress accounting.
+def Laws.unread_server_replaces(server, local):
+  {==}
+
+def Laws.unread_server_idempotent(server):
+  {==}
+
+def Laws.unread_older_snapshot_ignored(server, current):
+  {==}
+
+def Laws.unread_live_advances_watermark():
+  {==}
+
+def Laws.unread_snapshot_older_than_live_ignored():
+  {==}
+
+def Laws.unread_live_covered_by_snapshot_no_add(curr):
+  {==}
+
+def Laws.unread_live_after_snapshot_adds(curr):
+  {==}
+
+def Laws.sync_done_caps_at_total():
+  {==}
+
+def Laws.sync_done_without_total_keeps():
+  {==}
+
+def Laws.sync_complete_at_total():
+  {==}
+
+def Laws.sync_partial_not_complete():
+  {==}
+
+def Laws.sync_no_total_not_complete():
+  {==}
+
+def Laws.sync_phase_complete_up_to_date():
+  {==}
+
+def Laws.sync_phase_partial_syncing():
+  {==}

@@ -3019,3 +3019,154 @@ law sync_history_missing_only_after_pairing:
 
 law restored_session_no_history_error:
   {sync_history_missing(10n, 5n, 3n, False{}, False{}) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-25: dialog snapshots, the unread race, and progress accounting
+# ---------------------------------------------------------------------------
+# A dialog snapshot carries the server's unread count and the last-message
+# timestamp (watermark). It replaces the room's counter only when its watermark
+# is at least the stored one; an older snapshot is ignored so re-running paging
+# cannot lower unread with stale data. A live message at/behind the watermark
+# is already inside the server count and must not add; a newer live message
+# adds one. Rust counterparts: chat_core::state::{snapshot_unread,
+# snapshot_watermark_accepts, next_unread_live}, called from
+# RoomState::apply_snapshot and RoomState::apply_incoming (AppState::reduce).
+
+def snapshot_unread(server: Nat, current: Nat, accepts: Bool) -> Nat:
+  match accepts:
+    case True{}:
+      server
+    case False{}:
+      current
+
+law unread_server_replaces:
+  for server: Nat
+  for current: Nat
+  {snapshot_unread(server, current, True{}) == server : Nat}
+
+law unread_server_idempotent:
+  for server: Nat
+  {snapshot_unread(server, server, True{}) == server : Nat}
+
+law unread_older_snapshot_ignored:
+  for server: Nat
+  for current: Nat
+  {snapshot_unread(server, current, False{}) == current : Nat}
+
+# A counted live message raises the room watermark, so a snapshot that is
+# newer than the last snapshot but older than that live message is ignored.
+# Rust counterparts: chat_core::state::{advance_snapshot_watermark,
+# snapshot_watermark_accepts}, called from RoomState::apply_incoming and
+# RoomState::apply_snapshot.
+
+def snapshot_accepts_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def snapshot_accepts(incoming: Nat, has_current: Bool, current: Nat) -> Bool:
+  match has_current:
+    case False{}:
+      True{}
+    case True{}:
+      snapshot_accepts_cmp(Nat.cmp(incoming, current))
+
+def advance_watermark_cmp(r: Cmp, current: Nat, counted: Nat) -> Nat:
+  match r:
+    case LT{}:
+      counted
+    case _:
+      current
+
+def advance_watermark(+current: Nat, +counted: Nat) -> Nat:
+  advance_watermark_cmp(Nat.cmp(current, counted), current, counted)
+
+law unread_live_advances_watermark:
+  {advance_watermark(100n, 110n) == 110n : Nat}
+
+law unread_snapshot_older_than_live_ignored:
+  {snapshot_accepts(105n, True{}, 110n) == False{} : Bool}
+
+def next_unread_live(
+  curr: Nat, is_from_me: Bool, is_new_row: Bool, covered: Bool
+) -> Nat:
+  match covered:
+    case True{}:
+      curr
+    case False{}:
+      next_unread_row(curr, is_from_me, is_new_row)
+
+law unread_live_covered_by_snapshot_no_add:
+  for curr: Nat
+  {next_unread_live(curr, False{}, True{}, True{}) == curr : Nat}
+
+law unread_live_after_snapshot_adds:
+  for curr: Nat
+  {next_unread_live(curr, False{}, True{}, False{}) == Succ{curr} : Nat}
+
+# T-25: done never exceeds a known total, and a completed sync maps to
+# UpToDate. These are provider-side counters (Telegram dialogs done/total), a
+# different property from T-24's monotonic phase transition above. Rust
+# counterparts: chat_core::state::{sync_done, sync_complete, sync_phase_for},
+# called from provider-telegram's dialog pager.
+
+def sync_done_cmp(r: Cmp, done: Nat, total: Nat) -> Nat:
+  match r:
+    case GT{}:
+      total
+    case _:
+      done
+
+def sync_done_known(+done: Nat, +total: Nat) -> Nat:
+  sync_done_cmp(Nat.cmp(done, total), done, total)
+
+def sync_done(done: Nat, total_known: Bool, total: Nat) -> Nat:
+  match total_known:
+    case True{}:
+      sync_done_known(done, total)
+    case False{}:
+      done
+
+def sync_complete_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def sync_complete(done: Nat, total_known: Bool, total: Nat) -> Bool:
+  match total_known:
+    case False{}:
+      False{}
+    case True{}:
+      sync_complete_cmp(Nat.cmp(done, total))
+
+def sync_phase_for(complete: Bool) -> SyncPhase:
+  match complete:
+    case True{}:
+      SyncUpToDate{}
+    case False{}:
+      SyncSyncing{}
+
+law sync_done_caps_at_total:
+  {sync_done(999n, True{}, 10n) == 10n : Nat}
+
+law sync_done_without_total_keeps:
+  {sync_done(7n, False{}, 0n) == 7n : Nat}
+
+law sync_complete_at_total:
+  {sync_complete(10n, True{}, 10n) == True{} : Bool}
+
+law sync_partial_not_complete:
+  {sync_complete(9n, True{}, 10n) == False{} : Bool}
+
+law sync_no_total_not_complete:
+  {sync_complete(0n, False{}, 0n) == False{} : Bool}
+
+law sync_phase_complete_up_to_date:
+  {sync_phase_for(True{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_phase_partial_syncing:
+  {sync_phase_for(False{}) == SyncSyncing{} : SyncPhase}

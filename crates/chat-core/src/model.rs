@@ -108,6 +108,15 @@ impl Platform {
     }
 }
 
+/// Kind of a Telegram peer: a person, a group, or a broadcast channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerKind {
+    User,
+    Group,
+    Channel,
+}
+
 /// L1 status lattice. Mirrors `MsgStatus` in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -267,6 +276,14 @@ impl UnifiedMessage {
 
     pub fn status(&self) -> MessageStatus {
         self.status
+    }
+
+    /// Set the provider-resolved sender name on a freshly built message.
+    /// `None`/empty keeps the existing value (same rule as `refresh_content`).
+    pub fn set_sender_name(&mut self, sender_name: Option<String>) {
+        if sender_name.is_some() {
+            self.sender_name = sender_name;
+        }
     }
 
     /// L2: only payload fields follow a re-delivered event; status is never
