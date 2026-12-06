@@ -4116,6 +4116,22 @@ law log_redaction_qr_never_echoed:
   for payload: Nat
   {redacted_qr(payload) == 0n : Nat}
 
+# WhatsApp's raw pairing ref is `<device>@<b64>,<b64>,<b64>`: digits, then an
+# at-sign, then comma-separated base64. It is not a JID, so both the shape and
+# the emitted value collapse to zero. Rust counterpart:
+# provider_sidecar::redact_qr_ref, called from provider_sidecar::redact_log_line.
+
+def qr_ref_payload(device: Nat, payload: Nat) -> Nat:
+  payload
+
+def redacted_qr_ref(device: Nat, payload: Nat) -> Nat:
+  redacted_qr(qr_ref_payload(device, payload))
+
+law log_redaction_qr_ref_never_echoed:
+  for device: Nat
+  for payload: Nat
+  {redacted_qr_ref(device, payload) == 0n : Nat}
+
 # App-state names follow full_name > push_name > JID. A non-zero argument is a
 # present name. Rust counterpart: chat_core::state::preferred_name, called from
 # app_ui::room_title.

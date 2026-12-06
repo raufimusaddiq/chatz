@@ -42,7 +42,6 @@ pub use settings::{
     toast_body,
 };
 pub use state::{
-pub use state::{
     AppState, BadgeScale, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState,
     RowBadge, SyncState, WindowState, advance_snapshot_watermark, badge_cap, badge_cap_rank,
     badge_units_scale, compact_badge_label, date_separator, exhausted_after_fetch,

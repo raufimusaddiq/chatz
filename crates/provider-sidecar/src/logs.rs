@@ -11,11 +11,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use chat_core::{ProviderEvent, SyncPhase};
+use chat_core::{AuthState, ProviderEvent, SyncPhase};
 
 /// One log file may grow to 5 MB before it rotates.
 pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
-/// Rotated files kept beside the live one (`x.log.1`, `x.log.2`).
+/// Total files kept: the live file plus `x.log.1` and `x.log.2` (15 MB max).
 pub const LOG_KEEP: usize = 3;
 /// A single stderr line is truncated to this before redaction.
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -37,8 +37,6 @@ pub fn redact_phone(raw: &str) -> String {
 
 /// Tokens, cookies, keys and long payloads are never echoed, not even
 /// partially. Mirrors `redact_token` in `spec/LAWS.bend`.
-///
-/// LAW: log_redaction_token_never_echoed
 pub fn redact_token(_raw: &str) -> String {
     String::from("***")
 }
@@ -63,17 +61,50 @@ pub fn redact_qr(_raw: &str) -> String {
     String::from("[redacted qr/pairing event]")
 }
 
+/// WhatsApp's raw pairing ref is `<device-id>@<b64>,<b64>,<b64>`. It is not a
+/// JID and is never written. Mirrors `redacted_qr_ref` in `spec/LAWS.bend`.
+///
+/// LAW: log_redaction_qr_ref_never_echoed
+pub fn redact_qr_ref(_raw: &str) -> String {
+    redact_qr(_raw)
+}
+
+/// True when the line contains a `digits@base64,base64,...` pairing ref, in
+/// any position and without a surrounding keyword.
+fn contains_qr_ref(line: &str) -> bool {
+    for token in line.split(|c: char| c.is_whitespace() || c == '\u{22}' || c == '\'') {
+        let Some((head, tail)) = token.split_once('@') else {
+            continue;
+        };
+        let digit_head = !head.is_empty() && head.chars().all(|c| c.is_ascii_digit());
+        if digit_head && tail.contains(',') && tail.len() >= 12 {
+            return true;
+        }
+    }
+    false
+}
+
 /// One log line with QR/pairing payloads, JID user parts, phone-like runs and
 /// long secret-like tokens masked. Called before every file write, including a
 /// provider `detail`.
+///
+/// LAW: log_redaction_token_never_echoed
 pub fn redact_log_line(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     if lower.contains("qr code")
         || lower.contains("pairing code")
         || lower.contains("pair-code")
         || lower.contains("qr payload")
+        || lower.contains("waiting_for_qr")
     {
         return redact_qr(line);
+    }
+    if contains_qr_ref(line) {
+        return redact_qr_ref(line);
+    }
+    // Any line that names a token/secrets field is masked whole.
+    if lower.contains("token") {
+        return redact_token(line);
     }
     let mut out = String::with_capacity(line.len());
     let mut word = String::new();
@@ -116,7 +147,9 @@ fn rotated_path(base: &Path, index: usize) -> PathBuf {
 }
 
 fn rotate_files(path: &Path) {
-    for index in (1..LOG_KEEP).rev() {
+    // Keep exactly LOG_KEEP files total: base + .1 + .2 at 5 MB each.
+    let _ = fs::remove_file(rotated_path(path, LOG_KEEP - 1));
+    for index in (1..LOG_KEEP.saturating_sub(1)).rev() {
         let from = rotated_path(path, index);
         let to = rotated_path(path, index + 1);
         let _ = fs::remove_file(&to);
@@ -221,10 +254,24 @@ pub fn log_event(path: &Path, event: &ProviderEvent) {
             state,
             detail,
             ..
-        } => format!(
-            "auth {platform:?} {state:?} {}",
-            detail.as_deref().map(redact_log_line).unwrap_or_default()
-        ),
+        } => {
+            // Never persist a pairing/QR detail: the UI receives it in memory,
+            // the log only records the state name.
+            let detail = match state {
+                AuthState::WaitingForQr
+                | AuthState::WaitingForPhone
+                | AuthState::WaitingForUsername
+                | AuthState::WaitingForCode
+                | AuthState::WaitingForPassword
+                | AuthState::WaitingForCookies
+                | AuthState::Submitting => String::new(),
+                _ => detail
+                    .as_deref()
+                    .map(redact_log_line)
+                    .unwrap_or_default(),
+            };
+            format!("auth {platform:?} {state:?} {detail}")
+        }
         ProviderEvent::SyncProgress {
             platform,
             phase,

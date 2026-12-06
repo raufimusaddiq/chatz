@@ -331,14 +331,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     // T-33: log redaction never echoes a full phone or a token. The live log
     // line keeps the last two digits only.
     let line = provider_sidecar::logs::redact_log_line(
-        "token abcdef0123456789abcdef0123456789 phone +62 812-3456-7890 body: secret message",
+        "secret abcdef0123456789abcdef0123456789 phone +62 812-3456-7890 body: secret message",
     );
     check(
         !line.contains("81234567890") && line.contains("+***90"),
         "log redaction leaked a full phone number",
     )?;
+    let token_line =
+        provider_sidecar::logs::redact_log_line("token abcdef0123456789abcdef0123456789");
     check(
-        !line.contains("abcdef0123456789abcdef"),
+        !token_line.contains("abcdef0123456789abcdef"),
         "log redaction leaked a token",
     )?;
     let jid_line = provider_sidecar::logs::redact_log_line(
@@ -357,6 +359,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         !qr_line.contains("AbCdEfGhIjKl") && !qr_line.contains("ABCDEFGH"),
         "log redaction leaked a QR/pairing payload",
+    )?;
+    // A bare pairing ref with no keyword and no surrounding text.
+    let bare_ref = provider_sidecar::logs::redact_log_line(
+        "2@AbCdEfGhIjKlMnOpQrSt,0123456789,zyxwvutsrq",
+    );
+    check(
+        !bare_ref.contains("AbCdEfGh")
+            && !bare_ref.contains("0123456789")
+            && !bare_ref.contains("zyxwvutsrq"),
+        "log redaction leaked a bare QR ref",
+    )?;
+    // AuthChanged(waiting_for_qr) keeps the code in memory but never in a log.
+    let auth_log = temp.join("auth-redaction.log");
+    provider_sidecar::logs::log_event(
+        &auth_log,
+        &ProviderEvent::AuthChanged {
+            platform: Platform::WhatsApp,
+            state: AuthState::WaitingForQr,
+            detail: Some(String::from(
+                "2@AbCdEfGhIjKlMnOpQrSt,0123456789,zyxwvutsrq",
+            )),
+            flow_id: None,
+        },
+    );
+    let written = fs::read_to_string(&auth_log)?;
+    check(
+        !written.contains("AbCdEfGh")
+            && !written.contains("0123456789")
+            && !written.contains("zyxwvutsrq")
+            && written.contains("WaitingForQr"),
+        "auth log kept a pairing QR detail",
     )?;
     // A linked device with almost no rows is missing history; rows or an
     // observed chunk clear it.

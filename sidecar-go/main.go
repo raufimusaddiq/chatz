@@ -1095,9 +1095,9 @@ func (s *sidecarServer) rememberName(jid, name string) {
 		s.names = make(map[string]personName)
 	}
 	entry := s.names[jid]
-	if entry.push == "" {
-		entry.push = name
-	}
+	// A newer push name replaces the previous push name; the full name is a
+	// separate field and stays intact (full > push at read time).
+	entry.push = name
 	s.names[jid] = entry
 	s.mu.Unlock()
 }

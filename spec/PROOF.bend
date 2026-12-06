@@ -1667,6 +1667,9 @@ def Laws.log_redaction_jid_hides_user(user):
 def Laws.log_redaction_qr_never_echoed(payload):
   {==}
 
+def Laws.log_redaction_qr_ref_never_echoed(device, payload):
+  {==}
+
 def Laws.app_state_name_prefers_full():
   {==}
 
