@@ -56,6 +56,10 @@ type InboxRow is Data:
 type Msg is Data:
   MkMsg{key: Key, from_me: Bool}
 
+# A status-bearing row, for the retry replacement law.
+type RetryMsg is Data:
+  MkRetryMsg{key: Key, status: MsgStatus}
+
 # A room: messages + unread counter.
 type Room is Data:
   MkRoom{msgs: +List<Msg>, unread: Nat}
@@ -447,6 +451,78 @@ def key_eq_cmp(r: Cmp) -> Bool:
 
 def key_eq(a: Key, b: Key) -> Bool:
   key_eq_cmp(key_cmp(a, b))
+
+# ---------------------------------------------------------------------------
+# T-28 retry: replace a failed row with the provider's new sent row
+# ---------------------------------------------------------------------------
+
+# Drop the failed row only while its status is Failed; a non-failed or absent
+# key is unchanged. Mirrors `retry_remove_failed` in Rust.
+def retry_remove_choose(
+  +h: RetryMsg,
+  +tail: +List<RetryMsg>,
+  is_failed_key: Bool,
+  status: MsgStatus
+) -> +List<RetryMsg>:
+  match is_failed_key:
+    case True{}:
+      match status:
+        case Failed{}:
+          tail
+        case _:
+          Con{h, tail}
+    case False{}:
+      Con{h, tail}
+
+def retry_remove_failed(msgs: +List<RetryMsg>, +failed: Key) -> +List<RetryMsg>:
+  match msgs:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      match h:
+        case MkRetryMsg{k, status}:
+          retry_remove_choose(
+            h, retry_remove_failed(t, failed), key_eq(k, failed), status
+          )
+
+# Production applies the new Sending row first, then removes the failed id.
+def retry_after(msgs: +List<RetryMsg>, +failed: Key, new: RetryMsg) -> +List<RetryMsg>:
+  retry_remove_failed(Con{new, msgs}, failed)
+
+law retry_replaces_failed:
+  {retry_after(Con{MkRetryMsg{MkKey{1n, 0n}, Failed{}}, Nil{}},
+   MkKey{1n, 0n},
+   MkRetryMsg{MkKey{2n, 0n}, Sending{}}) ==
+   Con{MkRetryMsg{MkKey{2n, 0n}, Sending{}}, Nil{}} : +List<RetryMsg>}
+
+law retry_only_from_failed:
+  {retry_remove_failed(Con{MkRetryMsg{MkKey{1n, 0n}, Read{}}, Nil{}}, MkKey{1n, 0n}) ==
+   Con{MkRetryMsg{MkKey{1n, 0n}, Read{}}, Nil{}} : +List<RetryMsg>}
+
+# Store side: delete only the failed key, never another row.
+def retry_store_choose(
+  +h: Key, +tail: +List<Key>, is_failed_key: Bool
+) -> +List<Key>:
+  match is_failed_key:
+    case True{}:
+      tail
+    case False{}:
+      Con{h, tail}
+
+def retry_store_delete(rows: +List<Key>, +failed: Key) -> +List<Key>:
+  match rows:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      retry_store_choose(h, retry_store_delete(t, failed), key_eq(h, failed))
+
+law retry_store_deletes_failed:
+  {retry_store_delete(Con{MkKey{1n, 0n}, Con{MkKey{2n, 0n}, Nil{}}}, MkKey{1n, 0n}) ==
+   Con{MkKey{2n, 0n}, Nil{}} : +List<Key>}
+
+law retry_store_keeps_other:
+  {retry_store_delete(Con{MkKey{2n, 0n}, Nil{}}, MkKey{1n, 0n}) ==
+   Con{MkKey{2n, 0n}, Nil{}} : +List<Key>}
 
 def msg_key_eq(a: Msg, b: Msg) -> Bool:
   match a:

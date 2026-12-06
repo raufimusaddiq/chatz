@@ -313,6 +313,35 @@ impl Store {
         Ok(!existed)
     }
 
+    /// T-28: remove the row for a retried failed message. The `status =
+    /// 'failed'` guard keeps the delete a no-op if the row already advanced or
+    /// is a different message, matching the RAM reducer. The delete trigger
+    /// clears its FTS entry, so search cannot return it either. Mirrors
+    /// `retry_store_delete` in spec/LAWS.bend.
+    ///
+    /// LAW: retry_store_deletes_failed
+    /// LAW: retry_store_keeps_other
+    pub fn delete_failed_message(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        message_id: &MessageId,
+    ) -> Result<bool, CoreError> {
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM messages \
+                 WHERE platform = ?1 AND room_id = ?2 AND id = ?3 AND status = 'failed'",
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    message_id.as_str(),
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(removed > 0)
+    }
+
     /// Deletes every cached row for one platform in one transaction. The
     /// `messages_ad` trigger removes the matching FTS rows, so search cannot
     /// return a purged message either. Other platforms are untouched (L5).

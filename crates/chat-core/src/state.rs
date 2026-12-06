@@ -368,6 +368,31 @@ fn contains_key(index: &BTreeMap<MessageId, i64>, id: &MessageId) -> bool {
     index.contains_key(id)
 }
 
+/// L1/T-28: delete a failed row only while it is still `Failed`. A retry of a
+/// non-failed (or already removed) message is a no-op. Mirrors
+/// `retry_remove_failed` in spec/LAWS.bend.
+///
+/// LAW: retry_only_from_failed
+fn retry_remove_failed(
+    messages: &mut BTreeMap<MessageKey, UnifiedMessage>,
+    index: &mut BTreeMap<MessageId, i64>,
+    failed_id: &MessageId,
+) -> bool {
+    let Some(timestamp) = index.get(failed_id).copied() else {
+        return false;
+    };
+    let key = (timestamp, failed_id.clone());
+    if messages
+        .get(&key)
+        .is_none_or(|message| message.status() != MessageStatus::Failed)
+    {
+        return false;
+    }
+    messages.remove(&key);
+    index.remove(failed_id);
+    true
+}
+
 /// L3: an incoming message bumps unread, our own never does. Mirrors
 /// `next_unread` in spec/LAWS.bend.
 ///
@@ -610,6 +635,27 @@ impl RoomState {
         is_new
     }
 
+    /// T-28: a retry replaces the failed row with the provider's new sent row.
+    /// First apply the new `Sending` message, then remove the failed id only
+    /// while it is still `Failed`. Exactly one bubble remains per logical
+    /// message, and a repeated retry finds no failed row to remove. Mirrors
+    /// `retry_replaces_failed` in spec/LAWS.bend.
+    ///
+    /// LAW: retry_replaces_failed
+    pub(crate) fn apply_retry(
+        &mut self,
+        failed_id: &MessageId,
+        message: UnifiedMessage,
+        is_new_row: bool,
+    ) -> bool {
+        let new_id = message.id().clone();
+        let is_new = self.apply_incoming(message, is_new_row);
+        if &new_id != failed_id {
+            retry_remove_failed(&mut self.messages, &mut self.index, failed_id);
+        }
+        is_new
+    }
+
     /// L2 presence, used by the reducer to derive newness for events that did
     /// not come through the store (seeds). Mirrors `contains_msg`.
     pub(crate) fn contains(&self, id: &MessageId) -> bool {
@@ -782,6 +828,19 @@ impl AppState {
                     .or_default()
                     .apply_incoming(message, is_new_row)
             }
+            // T-28: retry removes the failed bubble and applies the provider's
+            // new Sending row in one reducer step.
+            AppAction::RetryMessage {
+                platform,
+                room_id,
+                failed_id,
+                message,
+                is_new_row,
+            } => self
+                .room_states
+                .entry((platform, room_id))
+                .or_default()
+                .apply_retry(&failed_id, message, is_new_row),
             AppAction::HistoryLoaded {
                 platform,
                 room_id,
