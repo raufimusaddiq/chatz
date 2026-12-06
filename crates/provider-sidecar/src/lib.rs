@@ -44,14 +44,14 @@ use std::io::BufReader;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AuthState, ChatProvider, ConnectedToken, CookieJar, CoreError, MessageId, Platform,
-    ProviderEvent, RoomId, SidecarCommand,
+    ProviderEvent, RoomId, SidecarCommand, SyncPhase,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -473,6 +473,217 @@ pub const HEALTHY_RUN: Duration = Duration::from_secs(60);
 /// LAW: short_run_keeps_backoff
 pub fn backoff_after_run(current: Backoff, healthy: bool) -> Backoff {
     if healthy { Backoff::initial() } else { current }
+}
+
+/// A history chunk at `last_chunk_ms` is complete once `quiet_ms` has passed
+/// with no newer chunk. `last_chunk_ms == 0` means no chunk yet, so it never
+/// completes. Mirrors `sync_quiet_completes` in `spec/LAWS.bend`.
+///
+/// LAW: sync_quiet_completes_after_threshold
+/// LAW: sync_quiet_not_before_threshold
+/// LAW: sync_quiet_needs_a_chunk
+pub fn sync_quiet_completes(now_ms: i64, last_chunk_ms: i64, quiet_ms: i64) -> bool {
+    last_chunk_ms > 0 && now_ms >= last_chunk_ms.saturating_add(quiet_ms)
+}
+
+/// A FRESH pairing that has not seen a single history chunk within `wait_ms`
+/// is an error, not an endless "Syncing". A restored session never had new
+/// history to receive, so it must never report this error. Mirrors
+/// `sync_history_missing` in `spec/LAWS.bend`.
+///
+/// LAW: sync_history_missing_errors
+/// LAW: sync_history_present_no_error
+/// LAW: sync_history_not_connected_no_error
+/// LAW: sync_history_missing_only_after_pairing
+/// LAW: restored_session_no_history_error
+pub fn sync_history_missing(
+    now_ms: i64,
+    connected_at_ms: i64,
+    wait_ms: i64,
+    saw_history: bool,
+    fresh_pairing: bool,
+) -> bool {
+    fresh_pairing
+        && !saw_history
+        && connected_at_ms > 0
+        && now_ms >= connected_at_ms.saturating_add(wait_ms)
+}
+
+/// Default quiet window before a non-100% history sync is treated as done.
+const SYNC_QUIET_MS: i64 = 20_000;
+/// Default wait for the first history chunk after a pairing/restore.
+const SYNC_HISTORY_WAIT_MS: i64 = 45_000;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn env_millis(env: &[(OsString, OsString)], name: &str, default: i64) -> i64 {
+    let configured = env
+        .iter()
+        .find(|(key, _)| key.to_str() == Some(name))
+        .and_then(|(_, value)| value.to_str())
+        .and_then(|value| value.parse::<u64>().ok());
+    configured
+        .or_else(|| std::env::var(name).ok().and_then(|value| value.parse::<u64>().ok()))
+        .map(|millis| i64::try_from(millis).unwrap_or(i64::MAX))
+        .unwrap_or(default)
+}
+
+/// Shared history-sync timing state for the watchdog thread. It lets the
+/// supervisor turn a stalled `Syncing` into `UpToDate` (quiet completion) or
+/// `Error` (no chunk after pairing) without changing the provider wire shape.
+#[derive(Debug)]
+struct SyncWatch {
+    quiet_ms: i64,
+    history_wait_ms: i64,
+    connected_at: AtomicI64,
+    fresh_pairing: AtomicBool,
+    last_chunk: AtomicI64,
+    done: AtomicI64,
+    total: AtomicI64,
+    finished: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl SyncWatch {
+    fn new(env: &[(OsString, OsString)]) -> Self {
+        Self {
+            quiet_ms: env_millis(env, "CHATMUX_SYNC_QUIET_MS", SYNC_QUIET_MS),
+            history_wait_ms: env_millis(
+                env,
+                "CHATMUX_SYNC_HISTORY_TIMEOUT_MS",
+                SYNC_HISTORY_WAIT_MS,
+            ),
+            connected_at: AtomicI64::new(0),
+            fresh_pairing: AtomicBool::new(false),
+            last_chunk: AtomicI64::new(0),
+            done: AtomicI64::new(0),
+            total: AtomicI64::new(-1),
+            finished: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn connected(&self, now: i64, fresh_pairing: bool) {
+        // Only pair_success expects a new history sync.
+        self.fresh_pairing
+            .store(fresh_pairing, Ordering::Relaxed);
+        self.connected_at
+            .store(if fresh_pairing { now } else { 0 }, Ordering::Relaxed);
+        self.last_chunk.store(0, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(-1, Ordering::Relaxed);
+        self.finished.store(false, Ordering::Relaxed);
+    }
+
+    fn disconnected(&self) {
+        self.connected_at.store(0, Ordering::Relaxed);
+        self.fresh_pairing.store(false, Ordering::Relaxed);
+        self.last_chunk.store(0, Ordering::Relaxed);
+        // Mark the session finished so the watchdog cannot emit a stale
+        // UpToDate/Error after the child is gone. The next Connected resets it.
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    fn observe(&self, phase: SyncPhase, done: u32, total: Option<u32>) {
+        match phase {
+            SyncPhase::Syncing => {
+                // A new chunk starts (or resumes) a session's quiet window.
+                self.finished.store(false, Ordering::Relaxed);
+                self.last_chunk.store(now_ms(), Ordering::Relaxed);
+                let done = i64::from(done);
+                if done > self.done.load(Ordering::Relaxed) {
+                    self.done.store(done, Ordering::Relaxed);
+                }
+                if let Some(total) = total {
+                    self.total.store(i64::from(total), Ordering::Relaxed);
+                }
+            }
+            SyncPhase::UpToDate | SyncPhase::Error => {
+                self.finished.store(true, Ordering::Relaxed);
+            }
+            SyncPhase::Connecting => {}
+        }
+    }
+
+    fn saw_history(&self) -> bool {
+        self.last_chunk.load(Ordering::Relaxed) != 0
+    }
+
+    fn last_total(&self) -> Option<u32> {
+        let total = self.total.load(Ordering::Relaxed);
+        if total < 0 {
+            Some(100)
+        } else {
+            Some(u32::try_from(total).unwrap_or(u32::MAX))
+        }
+    }
+
+    fn last_done(&self) -> u32 {
+        let done = self.done.load(Ordering::Relaxed).max(0);
+        u32::try_from(done).unwrap_or(u32::MAX)
+    }
+}
+
+/// Starts the WhatsApp history watchdog. It sends only `SyncProgress` events,
+/// so it cannot alter auth or message state.
+fn spawn_sync_watchdog(
+    watch: Arc<SyncWatch>,
+    events: mpsc::Sender<ProviderEvent>,
+    wake: Wake,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name(String::from("wa-sync-watchdog"))
+        .spawn(move || {
+            while !watch.stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(100));
+                if watch.finished.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let now = now_ms();
+                if sync_quiet_completes(
+                    now,
+                    watch.last_chunk.load(Ordering::Relaxed),
+                    watch.quiet_ms,
+                ) {
+                    let event = ProviderEvent::SyncProgress {
+                        platform: Platform::WhatsApp,
+                        phase: SyncPhase::UpToDate,
+                        done: watch.last_done(),
+                        total: watch.last_total(),
+                    };
+                    if events.try_send(event).is_ok() {
+                        watch.finished.store(true, Ordering::Relaxed);
+                        (wake)();
+                    }
+                    continue;
+                }
+                if sync_history_missing(
+                    now,
+                    watch.connected_at.load(Ordering::Relaxed),
+                    watch.history_wait_ms,
+                    watch.saw_history(),
+                    watch.fresh_pairing.load(Ordering::Relaxed),
+                ) {
+                    eprintln!("provider-sidecar: WhatsApp history sync not received");
+                    let event = ProviderEvent::SyncProgress {
+                        platform: Platform::WhatsApp,
+                        phase: SyncPhase::Error,
+                        done: 0,
+                        total: None,
+                    };
+                    if events.try_send(event).is_ok() {
+                        watch.finished.store(true, Ordering::Relaxed);
+                        (wake)();
+                    }
+                }
+            }
+        })
+        .ok()
 }
 
 /// Restart delays, mirroring `Backoff` in `spec/LAWS.bend`.
@@ -952,6 +1163,8 @@ pub fn spawn_for<M: PlatformMark>(
     // duplicate attach before the first child is running.
     let phase = Arc::new(AtomicU8::new(phase_to_u8(SidecarPhase::Backoff)));
 
+    let sync_watch = (config.platform == Platform::WhatsApp)
+        .then(|| Arc::new(SyncWatch::new(&config.env)));
     let supervisor = Supervisor {
         config,
         events,
@@ -964,6 +1177,7 @@ pub fn spawn_for<M: PlatformMark>(
         current_flow: current_flow.clone(),
         flow_active: flow_active.clone(),
         meta: MetaLoginState::Idle,
+        sync_watch,
     };
     thread::Builder::new()
         .name(format!("{}-sidecar-supervisor", M::PLATFORM.as_str()))
@@ -1008,6 +1222,8 @@ struct Supervisor {
     /// Provider-driven Meta login state (Instagram/Messenger). Mirrors
     /// `meta_login_transition` in spec/LAWS.bend.
     meta: MetaLoginState,
+    /// WhatsApp history-sync watchdog state; `None` for the Meta supervisors.
+    sync_watch: Option<Arc<SyncWatch>>,
 }
 
 impl Supervisor {
@@ -1015,6 +1231,10 @@ impl Supervisor {
         let mut backoff = Backoff::initial();
         let mut phase = SidecarPhase::Backoff;
         let mut auth = AuthState::Disconnected;
+
+        let watchdog = self.sync_watch.clone().and_then(|watch| {
+            spawn_sync_watchdog(watch, self.events.clone(), self.wake.clone())
+        });
 
         loop {
             let (mut child, _guard) = match self.spawn_child() {
@@ -1154,6 +1374,13 @@ impl Supervisor {
             backoff = backoff.bump();
             phase = phase_transition(phase, SidecarSignal::Restart);
             self.set_phase(phase);
+        }
+
+        if let Some(watch) = self.sync_watch.as_ref() {
+            watch.stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
         }
     }
 
@@ -1320,11 +1547,44 @@ impl Supervisor {
             }
             other => other,
         };
+        self.observe_sync(&event);
         if self.events.blocking_send(event).is_err() {
             return false;
         }
         (self.wake)();
         true
+    }
+
+    /// Feed the watchdog only events that are actually forwarded. Auth changes
+    /// bound a session; progress chunks start/reset the quiet window.
+    fn observe_sync(&self, event: &ProviderEvent) {
+        let Some(watch) = self.sync_watch.as_ref() else {
+            return;
+        };
+        match event {
+            ProviderEvent::AuthChanged {
+                platform: Platform::WhatsApp,
+                state,
+                detail,
+                ..
+            } => match state {
+                AuthState::Connected => {
+                    let fresh_pairing = detail.as_deref() == Some("pair_success");
+                    watch.connected(now_ms(), fresh_pairing);
+                }
+                AuthState::WaitingForQr
+                | AuthState::Disconnected
+                | AuthState::Error => watch.disconnected(),
+                _ => {}
+            },
+            ProviderEvent::SyncProgress {
+                platform: Platform::WhatsApp,
+                phase,
+                done,
+                total,
+            } => watch.observe(*phase, *done, *total),
+            _ => {}
+        }
     }
 
     fn clear_login_flow(&self) {
@@ -1369,6 +1629,12 @@ impl Supervisor {
     }
 
     fn emit_crash(&mut self, auth: &mut AuthState) {
+        // Stop the history watchdog before the crash event: a stale timer must
+        // never mark this dead session UpToDate or Error. Every spawn/pipe/
+        // process-failure path funnels through here.
+        if let Some(watch) = self.sync_watch.as_ref() {
+            watch.disconnected();
+        }
         // The auth transition mirrors `wa_crash_disconnects` /
         // `ig_crash_disconnects`; SidecarCrashed is the L5 fault signal the core
         // reducer handles.

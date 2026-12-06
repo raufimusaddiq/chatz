@@ -76,6 +76,7 @@ pub fn toast_preview(body: &str) -> String {
 /// a known history/backfill event. Replaying old messages must never toast.
 ///
 /// LAW: live_history_never
+/// LAW: sync_history_never_toasts
 /// LAW: live_before_watermark_never
 /// LAW: live_at_watermark_ok
 /// LAW: live_after_watermark_ok

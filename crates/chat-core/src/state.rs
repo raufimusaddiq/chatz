@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::auth::{can_send, next_auth};
-use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent};
+use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
 
@@ -38,8 +38,66 @@ pub fn window_trim_len(len: usize) -> usize {
 /// L3: a history page never touches unread. Mirrors `history_unread`.
 ///
 /// LAW: history_unread_unchanged
+/// LAW: sync_history_never_unread
 fn history_unread(current: u32) -> u32 {
     current
+}
+
+/// A sync report is meaningful only while the platform is authenticated. A
+/// late watchdog event from a disconnected/crashed session is ignored, so it
+/// can never mark a dead session "Up to date". Mirrors
+/// `sync_progress_allowed` in `spec/LAWS.bend`.
+///
+/// LAW: sync_progress_requires_connected
+pub fn sync_progress_allowed(auth: AuthState) -> bool {
+    matches!(auth, AuthState::Connected)
+}
+
+/// How one platform's history sync may move. A session advances Connecting ->
+/// Syncing -> UpToDate and never back; Error is reachable from any phase and is
+/// terminal for that session. Mirrors `next_sync_phase` in `spec/LAWS.bend`.
+///
+/// LAW: sync_connecting_to_syncing
+/// LAW: sync_syncing_to_up_to_date
+/// LAW: sync_never_regresses
+/// LAW: sync_up_to_date_terminal
+/// LAW: sync_error_from_any
+/// LAW: sync_error_terminal
+pub fn next_sync_phase(current: SyncPhase, incoming: SyncPhase) -> SyncPhase {
+    match (current, incoming) {
+        // An error is reachable from every phase and is terminal.
+        (SyncPhase::Error, _) | (_, SyncPhase::Error) => SyncPhase::Error,
+        // UpToDate never moves backwards.
+        (SyncPhase::UpToDate, _) => SyncPhase::UpToDate,
+        (SyncPhase::Connecting, SyncPhase::Connecting) => SyncPhase::Connecting,
+        (SyncPhase::Connecting, SyncPhase::Syncing) => SyncPhase::Syncing,
+        (SyncPhase::Connecting, SyncPhase::UpToDate) => SyncPhase::UpToDate,
+        (SyncPhase::Syncing, SyncPhase::Connecting) => SyncPhase::Syncing,
+        (SyncPhase::Syncing, SyncPhase::Syncing) => SyncPhase::Syncing,
+        (SyncPhase::Syncing, SyncPhase::UpToDate) => SyncPhase::UpToDate,
+    }
+}
+
+/// Latest accepted history-sync status for one platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncState {
+    phase: SyncPhase,
+    done: u32,
+    total: Option<u32>,
+}
+
+impl SyncState {
+    pub fn phase(&self) -> SyncPhase {
+        self.phase
+    }
+
+    pub fn done(&self) -> u32 {
+        self.done
+    }
+
+    pub fn total(&self) -> Option<u32> {
+        self.total
+    }
 }
 
 /// Whether the top of SQLite may ask the provider for one more page. Mirrors
@@ -336,7 +394,11 @@ impl RoomState {
             .and_then(|previous_ts| self.messages.remove(&(previous_ts, id.clone())));
         let stored = match previous {
             Some(mut old) => {
-                old.refresh_content(message.content().clone(), key.0);
+                old.refresh_content(
+                    message.content().clone(),
+                    key.0,
+                    message.sender_name().map(str::to_owned),
+                );
                 // L1: the incoming status is only offered to the monotonic
                 // transition, never assigned, so terminal states hold.
                 old.advance_status(message.status());
@@ -479,6 +541,7 @@ pub struct AppState {
     rooms: BTreeMap<(Platform, RoomId), Room>,
     room_states: BTreeMap<(Platform, RoomId), RoomState>,
     slots: BTreeMap<Platform, PlatformSlot>,
+    sync: BTreeMap<Platform, SyncState>,
 }
 
 impl AppState {
@@ -541,12 +604,30 @@ impl AppState {
                 detail: _,
                 flow_id: _,
             } => {
+                // A non-connected transition ends the sync session, so the
+                // next connection starts again from Connecting.
+                if state != AuthState::Connected {
+                    self.sync.remove(&platform);
+                }
                 self.slot_mut(platform).auth = state;
                 false
             }
             // L5: only the crashed platform's slot is touched.
             ProviderEvent::SidecarCrashed { platform } => {
                 self.crash_platform(platform);
+                false
+            }
+            ProviderEvent::SyncProgress {
+                platform,
+                phase,
+                done,
+                total,
+            } => {
+                // A stale watchdog report for a crashed/disconnected session
+                // must not resurrect its sync state.
+                if sync_progress_allowed(self.auth_state(platform)) {
+                    self.apply_sync_progress(platform, phase, done, total);
+                }
                 false
             }
             ProviderEvent::RoomUpserted { room } => {
@@ -624,6 +705,29 @@ impl AppState {
     /// LAW: messenger_crash_leaves_whatsapp
     fn crash_platform(&mut self, platform: Platform) {
         self.slot_mut(platform).auth = AuthState::Disconnected;
+        self.sync.remove(&platform);
+    }
+
+    /// Accept one provider/UI sync report. The phase is clamped by
+    /// `next_sync_phase`; counters only advance while the phase does. Mirrors
+    /// `next_sync_phase` in `spec/LAWS.bend`.
+    fn apply_sync_progress(
+        &mut self,
+        platform: Platform,
+        phase: SyncPhase,
+        done: u32,
+        total: Option<u32>,
+    ) {
+        let entry = self.sync.entry(platform).or_default();
+        let next = next_sync_phase(entry.phase, phase);
+        let accepted = next == phase;
+        entry.phase = next;
+        if accepted {
+            entry.done = entry.done.max(done);
+            if total.is_some() {
+                entry.total = total;
+            }
+        }
     }
 
     /// L5: Remove data clears only that platform's rooms, messages and unread,
@@ -634,6 +738,7 @@ impl AppState {
     fn purge_platform(&mut self, platform: Platform) {
         self.rooms.retain(|(p, _), _| *p != platform);
         self.room_states.retain(|(p, _), _| *p != platform);
+        self.sync.remove(&platform);
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }
 
@@ -641,6 +746,11 @@ impl AppState {
         self.slots
             .get(&platform)
             .map_or(AuthState::Disconnected, |slot| slot.auth)
+    }
+
+    /// Latest accepted history-sync status, or `None` before any report.
+    pub fn sync_state(&self, platform: Platform) -> Option<SyncState> {
+        self.sync.get(&platform).copied()
     }
 
     pub fn platform_slot(&self, platform: Platform) -> Option<&PlatformSlot> {

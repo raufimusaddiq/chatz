@@ -2837,3 +2837,185 @@ law slack_release_unbaked_missing:
   for env: Bool
   for file: Bool
   {slack_cred_source(ReleaseBuild{}, env, file, False{}) == SCMissing{} : SlackCredSource}
+
+# ---------------------------------------------------------------------------
+# T-24: WhatsApp history sync progress and backfill safety
+# ---------------------------------------------------------------------------
+# History sync reports one phase per platform. A session may only move forward
+# Connecting -> Syncing -> UpToDate; a later Syncing cannot drag an UpToDate
+# session backwards, and Error is reachable from any phase and is terminal for
+# that session (a new session starts from Connecting). Rust counterpart:
+# chat_core::state::next_sync_phase, called from AppState::apply_sync_progress.
+
+type SyncPhase is Data:
+  SyncConnecting{}
+  SyncSyncing{}
+  SyncUpToDate{}
+  SyncFailed{}
+
+def next_sync_phase(curr: SyncPhase, incoming: SyncPhase) -> SyncPhase:
+  match curr:
+    case SyncFailed{}:
+      SyncFailed{}
+    case SyncUpToDate{}:
+      match incoming:
+        case SyncFailed{}:
+          SyncFailed{}
+        case _:
+          SyncUpToDate{}
+    case SyncConnecting{}:
+      match incoming:
+        case SyncConnecting{}:
+          SyncConnecting{}
+        case SyncSyncing{}:
+          SyncSyncing{}
+        case SyncUpToDate{}:
+          SyncUpToDate{}
+        case SyncFailed{}:
+          SyncFailed{}
+    case SyncSyncing{}:
+      match incoming:
+        case SyncConnecting{}:
+          SyncSyncing{}
+        case SyncSyncing{}:
+          SyncSyncing{}
+        case SyncUpToDate{}:
+          SyncUpToDate{}
+        case SyncFailed{}:
+          SyncFailed{}
+
+law sync_connecting_to_syncing:
+  {next_sync_phase(SyncConnecting{}, SyncSyncing{}) == SyncSyncing{} : SyncPhase}
+
+law sync_syncing_to_up_to_date:
+  {next_sync_phase(SyncSyncing{}, SyncUpToDate{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_never_regresses:
+  {next_sync_phase(SyncSyncing{}, SyncConnecting{}) == SyncSyncing{} : SyncPhase}
+
+law sync_up_to_date_terminal:
+  {next_sync_phase(SyncUpToDate{}, SyncSyncing{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_error_from_any:
+  for curr: SyncPhase
+  {next_sync_phase(curr, SyncFailed{}) == SyncFailed{} : SyncPhase}
+
+law sync_error_terminal:
+  {next_sync_phase(SyncFailed{}, SyncSyncing{}) == SyncFailed{} : SyncPhase}
+
+# A sync report is accepted only while the platform is authenticated. A stale
+# watchdog event from a crashed/disconnected session is ignored, so it can
+# never mark a dead session UpToDate. Rust counterpart:
+# chat_core::state::sync_progress_allowed, called from
+# AppState::reduce_event for ProviderEvent::SyncProgress.
+
+def sync_progress_allowed(auth: AuthState) -> Bool:
+  match auth:
+    case Connected{}:
+      True{}
+    case _:
+      False{}
+
+law sync_progress_requires_connected:
+  for auth: AuthState
+  {sync_progress_allowed(auth) == auth_is_connected(auth) : Bool}
+
+# Backfill safety: a history-sync message is stored for paging but never bumps
+# unread and never raises a toast. Rust counterparts: chat_core::state::
+# history_unread, called from RoomState::apply_history, and
+# chat_core::notify::is_live_message, called from app_ui::poll.
+
+def sync_history_unread(curr: Nat) -> Nat:
+  curr
+
+law sync_history_never_unread:
+  for curr: Nat
+  {sync_history_unread(curr) == curr : Nat}
+
+law sync_history_never_toasts:
+  for ts: Nat
+  for watermark: Nat
+  {is_live_message(ts, watermark, True{}) == False{} : Bool}
+
+# A WhatsApp history sync can stop before it reports 100% (the phone often
+# never sends a final progress update). Once a chunk has arrived, a quiet
+# period with no newer chunk means the sync is finished. last == 0 means no
+# chunk yet, so quiet completion never fires before the first chunk.
+# Rust counterpart: provider_sidecar::sync_quiet_completes, called from
+# spawn_sync_watchdog in provider-sidecar/src/lib.rs.
+
+def sync_ge(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def sync_due(now: Nat, start: Nat, wait: Nat) -> Bool:
+  sync_ge(Nat.cmp(now, (start + wait : Nat)))
+
+def sync_quiet_completes(now: Nat, last: Nat, quiet: Nat) -> Bool:
+  match last:
+    case 0n:
+      False{}
+    case 1n+p:
+      sync_due(now, 1n+p, quiet)
+
+law sync_quiet_completes_after_threshold:
+  {sync_quiet_completes(10n, 9n, 1n) == True{} : Bool}
+
+law sync_quiet_not_before_threshold:
+  {sync_quiet_completes(10n, 9n, 2n) == False{} : Bool}
+
+law sync_quiet_needs_a_chunk:
+  {sync_quiet_completes(10n, 0n, 1n) == False{} : Bool}
+
+# Only a FRESH pairing expects a history sync. A restored session (every app
+# restart with an existing link) gets no new HistorySync, so a missing chunk
+# there is normal and must never become an Error. If no chunk arrives within
+# the wait window after pair_success, report an Error instead of sitting in
+# "Syncing". A new Connected event resets the window, so the user can retry.
+# Rust counterpart: provider_sidecar::sync_history_missing, called from
+# spawn_sync_watchdog.
+
+def sync_history_missing(
+  now: Nat, connected_at: Nat, wait: Nat, saw_history: Bool, fresh_pairing: Bool
+) -> Bool:
+  match connected_at:
+    case 0n:
+      False{}
+    case 1n+p:
+      match saw_history:
+        case True{}:
+          False{}
+        case False{}:
+          match fresh_pairing:
+            case True{}:
+              sync_due(now, 1n+p, wait)
+            case False{}:
+              False{}
+
+law sync_history_missing_errors:
+  {sync_history_missing(10n, 5n, 3n, False{}, True{}) == True{} : Bool}
+
+law sync_history_present_no_error:
+  for now: Nat
+  for connected_at: Nat
+  for wait: Nat
+  for fresh_pairing: Bool
+  {sync_history_missing(now, connected_at, wait, True{}, fresh_pairing) == False{} : Bool}
+
+law sync_history_not_connected_no_error:
+  for now: Nat
+  for wait: Nat
+  for fresh_pairing: Bool
+  {sync_history_missing(now, 0n, wait, False{}, fresh_pairing) == False{} : Bool}
+
+law sync_history_missing_only_after_pairing:
+  for now: Nat
+  for connected_at: Nat
+  for wait: Nat
+  {sync_history_missing(now, connected_at, wait, False{}, False{}) == False{} : Bool}
+
+law restored_session_no_history_error:
+  {sync_history_missing(10n, 5n, 3n, False{}, False{}) == False{} : Bool}

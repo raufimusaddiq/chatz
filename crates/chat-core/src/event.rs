@@ -44,6 +44,19 @@ pub enum AuthInput {
     Password(String),
 }
 
+/// How far a platform's initial history sync has progressed. Shared by every
+/// provider so the UI can render one status line. Mirrors `SyncPhase` in
+/// `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncPhase {
+    #[default]
+    Connecting,
+    Syncing,
+    UpToDate,
+    Error,
+}
+
 /// Events emitted by any provider and applied by the single-owner reducer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -98,6 +111,17 @@ pub enum ProviderEvent {
     SidecarCrashed {
         platform: Platform,
     },
+    /// History sync progress for one platform. `done`/`total` are the
+    /// provider's own counters (WhatsApp reports a percentage, so total is
+    /// 100). The reducer clamps the phase monotonically per session.
+    SyncProgress {
+        platform: Platform,
+        phase: SyncPhase,
+        #[serde(default)]
+        done: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
+    },
 }
 
 impl ProviderEvent {
@@ -110,7 +134,8 @@ impl ProviderEvent {
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
             | Self::SessionCookies { platform, .. }
-            | Self::SidecarCrashed { platform } => *platform,
+            | Self::SidecarCrashed { platform }
+            | Self::SyncProgress { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
         }

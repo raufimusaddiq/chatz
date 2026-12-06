@@ -1,0 +1,53 @@
+{
+  "syncType": "INITIAL_BOOTSTRAP",
+  "chunkOrder": 0,
+  "progress": 100,
+  "conversations": [
+    {
+      "ID": "120363000000000001@g.us",
+      "name": "Team Lunch",
+      "participant": [
+        {"userJID": "15550001111@s.whatsapp.net"}
+      ],
+      "messages": [
+        {
+          "message": {
+            "key": {
+              "remoteJID": "120363000000000001@g.us",
+              "fromMe": false,
+              "ID": "hist-group-1",
+              "participant": "15550001111@s.whatsapp.net"
+            },
+            "messageTimestamp": "1700000000",
+            "pushName": "Alice",
+            "message": {"conversation": "Hello from group history"}
+          }
+        }
+      ]
+    },
+    {
+      "ID": "15550002222@s.whatsapp.net",
+      "messages": [
+        {
+          "message": {
+            "key": {
+              "remoteJID": "15550002222@s.whatsapp.net",
+              "fromMe": false,
+              "ID": "hist-dm-1"
+            },
+            "messageTimestamp": "1700000100",
+            "pushName": "Bob",
+            "message": {"conversation": "Hello from DM history"}
+          }
+        }
+      ]
+    }
+  ],
+  "pushnames": [
+    {"ID": "15550002222@s.whatsapp.net", "pushname": "Bobby"}
+  ],
+  "inlineContacts": [
+    {"pnJID": "15550001111@s.whatsapp.net", "fullName": "Alice Adams", "firstName": "Alice"},
+    {"pnJID": "15550002222@s.whatsapp.net", "fullName": "Bob Brown", "firstName": "Bob"}
+  ]
+}
