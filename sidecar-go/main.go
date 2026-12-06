@@ -257,6 +257,9 @@ type sidecarServer struct {
 	// Human-readable names learned from history sync, push names and group
 	// metadata, keyed by JID. The UI always renders these, never a raw JID.
 	names map[string]string
+	// History sync types already processed in this session. INITIAL_BOOTSTRAP
+	// plus RECENT is the recent window; no later 100% progress is required.
+	historyTypes map[waHistorySync.HistorySync_HistorySyncType]bool
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -295,6 +298,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		return
 	}
 	s.platform = platformWhatsApp
+	s.historyTypes = nil
 	dataDir := cmd.DataDir
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "chatmux-wa")
@@ -340,6 +344,9 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.mu.Unlock()
 		emitAuth("waiting_for_qr", nil)
 		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
+		if os.Getenv("CHATMUX_TEST_FAKE_CONNECTED") == "1" {
+			emitAuth("connected", stringPtr(restoredSignal))
+		}
 		s.runHistoryFixture()
 		return
 	}
@@ -931,9 +938,31 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 	for _, conv := range data.GetConversations() {
 		s.handleHistoryConversation(conv)
 	}
-	if done >= total {
+	s.markHistoryType(data.GetSyncType())
+	if done >= total || s.historyComplete() {
 		emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 	}
+}
+
+// markHistoryType records one completed chunk type. PUSH_NAME and older FULL
+// chunks do not complete the recent window.
+func (s *sidecarServer) markHistoryType(kind waHistorySync.HistorySync_HistorySyncType) {
+	s.mu.Lock()
+	if s.historyTypes == nil {
+		s.historyTypes = make(map[waHistorySync.HistorySync_HistorySyncType]bool)
+	}
+	s.historyTypes[kind] = true
+	s.mu.Unlock()
+}
+
+// historyComplete is true once the phone has delivered both the initial
+// bootstrap and the recent window; WhatsApp often never reports 100%, so this
+// is the deterministic completion signal.
+func (s *sidecarServer) historyComplete() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.historyTypes[waHistorySync.HistorySync_INITIAL_BOOTSTRAP] &&
+		s.historyTypes[waHistorySync.HistorySync_RECENT]
 }
 
 func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversation) {

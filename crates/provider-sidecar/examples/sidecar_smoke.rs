@@ -182,6 +182,60 @@ fn check_history_sync(
     Ok(())
 }
 
+/// Spawns one test sidecar, records its WhatsApp SyncProgress phases, and
+/// waits until `want` appears. Used for the quiet-completion and no-history
+/// watchdog checks.
+fn collect_sync_phases(
+    binary: &Path,
+    data_dir: &Path,
+    env: &[(&str, &str)],
+    want: SyncPhase,
+    timeout: Duration,
+) -> Result<Vec<SyncPhase>, Box<dyn Error>> {
+    fs::create_dir_all(data_dir)?;
+    let (event_tx, mut event_rx) = mpsc::channel::<ProviderEvent>(256);
+    let mut config = SidecarConfig::new(binary.to_path_buf(), data_dir.to_path_buf());
+    config.env.push((
+        OsString::from("CHATMUX_TEST_NO_NETWORK"),
+        OsString::from("1"),
+    ));
+    for (key, value) in env {
+        config.env.push((OsString::from(*key), OsString::from(*value)));
+    }
+    let provider = spawn(config, event_tx, Arc::new(|| {}))?;
+    provider.start(data_dir)?;
+
+    let deadline = Instant::now() + timeout;
+    let mut phases = Vec::new();
+    let mut seen = false;
+    while Instant::now() < deadline {
+        while let Ok(event) = event_rx.try_recv() {
+            if let ProviderEvent::SyncProgress {
+                platform: Platform::WhatsApp,
+                phase,
+                ..
+            } = event
+            {
+                phases.push(phase);
+                if phase == want {
+                    seen = true;
+                }
+            }
+        }
+        if seen {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    provider.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && provider.phase() != SidecarPhase::Stopped {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(seen, &format!("sync watchdog never reached {want:?}"))?;
+    Ok(phases)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -455,6 +509,47 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         reader.next_event()?.is_none(),
         "reader must stop at EOF after the valid line",
+    )?;
+
+    // T-24 fix: a chunk that never reports 100% still settles UpToDate after
+    // the quiet window (the watchdog owns the fallback).
+    let partial_fixture = root
+        .join("sidecar-go")
+        .join("testdata")
+        .join("history_sync_partial.json");
+    let partial_fixture_text = partial_fixture
+        .to_str()
+        .ok_or("partial history fixture path is not UTF-8")?;
+    let partial_phases = collect_sync_phases(
+        &binary,
+        &temp.join("partial-data"),
+        &[
+            ("CHATMUX_SYNC_QUIET_MS", "300"),
+            ("CHATMUX_TEST_HISTORY_FIXTURE", partial_fixture_text),
+        ],
+        SyncPhase::UpToDate,
+        Duration::from_secs(10),
+    )?;
+    check(
+        partial_phases.contains(&SyncPhase::Syncing),
+        "partial history sync never emitted Syncing",
+    )?;
+
+    // T-24 fix: a paired session that receives no history chunk reports Error
+    // instead of pretending it is still syncing forever.
+    let error_phases = collect_sync_phases(
+        &binary,
+        &temp.join("error-data"),
+        &[
+            ("CHATMUX_TEST_FAKE_CONNECTED", "1"),
+            ("CHATMUX_SYNC_HISTORY_TIMEOUT_MS", "300"),
+        ],
+        SyncPhase::Error,
+        Duration::from_secs(10),
+    )?;
+    check(
+        error_phases.contains(&SyncPhase::Connecting),
+        "no-history watchdog did not emit Connecting first",
     )?;
 
     let _ = WhatsAppMark;

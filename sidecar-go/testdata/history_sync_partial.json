@@ -1,0 +1,27 @@
+{
+  "syncType": "FULL",
+  "chunkOrder": 0,
+  "progress": 40,
+  "conversations": [
+    {
+      "ID": "15550003333@s.whatsapp.net",
+      "messages": [
+        {
+          "message": {
+            "key": {
+              "remoteJID": "15550003333@s.whatsapp.net",
+              "fromMe": false,
+              "ID": "hist-partial-1"
+            },
+            "messageTimestamp": "1700000200",
+            "pushName": "Carol",
+            "message": {"conversation": "partial history"}
+          }
+        }
+      ]
+    }
+  ],
+  "inlineContacts": [
+    {"pnJID": "15550003333@s.whatsapp.net", "fullName": "Carol C", "firstName": "Carol"}
+  ]
+}

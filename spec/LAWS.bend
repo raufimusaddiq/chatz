@@ -2919,3 +2919,67 @@ law sync_history_never_toasts:
   for ts: Nat
   for watermark: Nat
   {is_live_message(ts, watermark, True{}) == False{} : Bool}
+
+# A WhatsApp history sync can stop before it reports 100% (the phone often
+# never sends a final progress update). Once a chunk has arrived, a quiet
+# period with no newer chunk means the sync is finished. last == 0 means no
+# chunk yet, so quiet completion never fires before the first chunk.
+# Rust counterpart: provider_sidecar::sync_quiet_completes, called from
+# spawn_sync_watchdog in provider-sidecar/src/lib.rs.
+
+def sync_ge(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def sync_due(now: Nat, start: Nat, wait: Nat) -> Bool:
+  sync_ge(Nat.cmp(now, (start + wait : Nat)))
+
+def sync_quiet_completes(now: Nat, last: Nat, quiet: Nat) -> Bool:
+  match last:
+    case 0n:
+      False{}
+    case 1n+p:
+      sync_due(now, 1n+p, quiet)
+
+law sync_quiet_completes_after_threshold:
+  {sync_quiet_completes(10n, 9n, 1n) == True{} : Bool}
+
+law sync_quiet_not_before_threshold:
+  {sync_quiet_completes(10n, 9n, 2n) == False{} : Bool}
+
+law sync_quiet_needs_a_chunk:
+  {sync_quiet_completes(10n, 0n, 1n) == False{} : Bool}
+
+# A paired/restored WhatsApp session expects a history sync. If no chunk at
+# all arrives within the wait window, report an Error instead of sitting in
+# "Syncing" or pretending history arrived. A new Connected event resets the
+# window, so the user can retry. Rust counterpart:
+# provider_sidecar::sync_history_missing, called from spawn_sync_watchdog.
+
+def sync_history_missing(now: Nat, connected_at: Nat, wait: Nat, saw_history: Bool) -> Bool:
+  match connected_at:
+    case 0n:
+      False{}
+    case 1n+p:
+      match saw_history:
+        case True{}:
+          False{}
+        case False{}:
+          sync_due(now, 1n+p, wait)
+
+law sync_history_missing_errors:
+  {sync_history_missing(10n, 5n, 3n, False{}) == True{} : Bool}
+
+law sync_history_present_no_error:
+  for now: Nat
+  for connected_at: Nat
+  for wait: Nat
+  {sync_history_missing(now, connected_at, wait, True{}) == False{} : Bool}
+
+law sync_history_not_connected_no_error:
+  for now: Nat
+  for wait: Nat
+  {sync_history_missing(now, 0n, wait, False{}) == False{} : Bool}

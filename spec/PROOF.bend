@@ -1232,3 +1232,25 @@ def Laws.sync_history_never_unread(curr):
 
 def Laws.sync_history_never_toasts(ts, watermark):
   {==}
+
+def Laws.sync_quiet_completes_after_threshold():
+  {==}
+
+def Laws.sync_quiet_not_before_threshold():
+  {==}
+
+def Laws.sync_quiet_needs_a_chunk():
+  {==}
+
+def Laws.sync_history_missing_errors():
+  {==}
+
+def Laws.sync_history_present_no_error(now, connected_at, wait):
+  match connected_at:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def Laws.sync_history_not_connected_no_error(now, wait):
+  {==}
