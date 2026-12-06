@@ -47,9 +47,10 @@ type AuthState is Data:
 type Key is Data:
   MkKey{ts: Nat, id: Nat}
 
-# One row of the unified inbox: pinned flag + last-activity key.
+# One row of the unified inbox: pinned flag, last-activity timestamp, and the
+# (platform, room id) tiebreak that makes the order total.
 type InboxRow is Data:
-  MkInboxRow{pinned: Bool, key: Key}
+  MkInboxRow{pinned: Bool, ts: Nat, platform: Nat, room: Nat}
 
 # A message as stored for L2/L3.
 type Msg is Data:
@@ -289,7 +290,8 @@ law order_arrival_tiebreak:
    ordered_insert(MkKey{2n, 1n}, ordered_insert(MkKey{2n, 7n}, Nil{})) : +List<Key>}
 
 # ---------------------------------------------------------------------------
-# Unified inbox: pinned first, then newest (timestamp, id) first
+# Unified inbox: pinned first, then newest, then (platform, room id) so the
+# order is total: no two distinct rooms compare EQ.
 # ---------------------------------------------------------------------------
 
 def cmp_rev(r: Cmp) -> Cmp:
@@ -301,37 +303,132 @@ def cmp_rev(r: Cmp) -> Cmp:
     case EQ{}:
       EQ{}
 
+def pin_cmp(pa: Bool, pb: Bool) -> Cmp:
+  match pa:
+    case True{}:
+      match pb:
+        case True{}:
+          EQ{}
+        case False{}:
+          LT{}
+    case False{}:
+      match pb:
+        case True{}:
+          GT{}
+        case False{}:
+          EQ{}
+
+# Final tiebreak: platform first, then room id, both ascending.
+def inbox_cmp_platform(r: Cmp, ra: Nat, rb: Nat) -> Cmp:
+  match r:
+    case LT{}:
+      LT{}
+    case GT{}:
+      GT{}
+    case EQ{}:
+      Nat.cmp(ra, rb)
+
+def inbox_cmp_ts(r: Cmp, pla: Nat, plb: Nat, ra: Nat, rb: Nat) -> Cmp:
+  match r:
+    case LT{}:
+      LT{}
+    case GT{}:
+      GT{}
+    case EQ{}:
+      inbox_cmp_platform(Nat.cmp(pla, plb), ra, rb)
+
+def inbox_cmp_pin(
+  r: Cmp, ta: Nat, tb: Nat, pla: Nat, plb: Nat, ra: Nat, rb: Nat
+) -> Cmp:
+  match r:
+    case LT{}:
+      LT{}
+    case GT{}:
+      GT{}
+    case EQ{}:
+      inbox_cmp_ts(cmp_rev(Nat.cmp(ta, tb)), pla, plb, ra, rb)
+
 def inbox_cmp(a: InboxRow, b: InboxRow) -> Cmp:
   match a:
-    case MkInboxRow{pa, ka}:
-      match pa:
-        case True{}:
-          match b:
-            case MkInboxRow{pb, kb}:
-              match pb:
-                case True{}:
-                  cmp_rev(key_cmp(ka, kb))
-                case False{}:
-                  LT{}
-        case False{}:
-          match b:
-            case MkInboxRow{pb, kb}:
-              match pb:
-                case True{}:
-                  GT{}
-                case False{}:
-                  cmp_rev(key_cmp(ka, kb))
+    case MkInboxRow{pa, ta, pla, ra}:
+      match b:
+        case MkInboxRow{pb, tb, plb, rb}:
+          inbox_cmp_pin(pin_cmp(pa, pb), ta, tb, pla, plb, ra, rb)
 
 law inbox_pinned_first:
-  for ka: Key
-  for kb: Key
-  {inbox_cmp(MkInboxRow{True{}, ka}, MkInboxRow{False{}, kb}) == LT{} : Cmp}
+  for ta: Nat
+  for tb: Nat
+  for pla: Nat
+  for plb: Nat
+  for ra: Nat
+  for rb: Nat
+  {inbox_cmp(MkInboxRow{True{}, ta, pla, ra}, MkInboxRow{False{}, tb, plb, rb}) == LT{} : Cmp}
 
 law inbox_newest_first:
-  {inbox_cmp(MkInboxRow{False{}, MkKey{2n, 0n}}, MkInboxRow{False{}, MkKey{1n, 9n}}) == LT{} : Cmp}
+  {inbox_cmp(MkInboxRow{False{}, 2n, 9n, 9n}, MkInboxRow{False{}, 1n, 0n, 0n}) == LT{} : Cmp}
+
+law inbox_platform_tiebreak:
+  {inbox_cmp(MkInboxRow{False{}, 5n, 1n, 9n}, MkInboxRow{False{}, 5n, 2n, 0n}) == LT{} : Cmp}
 
 law inbox_id_tiebreak:
-  {inbox_cmp(MkInboxRow{False{}, MkKey{5n, 9n}}, MkInboxRow{False{}, MkKey{5n, 2n}}) == LT{} : Cmp}
+  {inbox_cmp(MkInboxRow{False{}, 5n, 3n, 2n}, MkInboxRow{False{}, 5n, 3n, 9n}) == LT{} : Cmp}
+
+# ---------------------------------------------------------------------------
+# Conversation view: bubble grouping and date separators (T-28)
+# ---------------------------------------------------------------------------
+
+def group_gap_within(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      False{}
+    case _:
+      True{}
+
+# A new bubble group starts on a sender change or a gap over five minutes.
+def group_continues(same_sender: Bool, gap: Nat) -> Bool:
+  match same_sender:
+    case False{}:
+      False{}
+    case True{}:
+      group_gap_within(Nat.cmp(gap, 300000n))
+
+law group_same_within_five:
+  {group_continues(True{}, 240000n) == True{} : Bool}
+
+law group_exactly_five_continues:
+  {group_continues(True{}, 300000n) == True{} : Bool}
+
+law group_over_five_breaks:
+  {group_continues(True{}, 300001n) == False{} : Bool}
+
+law group_sender_change_breaks:
+  {group_continues(False{}, 1000n) == False{} : Bool}
+
+def date_separator_same(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      False{}
+    case _:
+      True{}
+
+# A date separator appears before the first row and whenever the local day
+# changes. `has_prev` is false for the first message of the conversation.
+def date_separator(has_prev: Bool, prev_day: Nat, day: Nat) -> Bool:
+  match has_prev:
+    case False{}:
+      True{}
+    case True{}:
+      date_separator_same(Nat.cmp(prev_day, day))
+
+law date_separator_first:
+  for day: Nat
+  {date_separator(False{}, 0n, day) == True{} : Bool}
+
+law date_separator_same_day:
+  {date_separator(True{}, 5n, 5n) == False{} : Bool}
+
+law date_separator_new_day:
+  {date_separator(True{}, 5n, 6n) == True{} : Bool}
 
 # ---------------------------------------------------------------------------
 # L2: Idempotent upsert

@@ -156,8 +156,24 @@ impl MessageStatus {
 #[serde(rename_all = "snake_case")]
 pub enum MessageContent {
     Text(String),
-    Image { url: String },
-    File { name: String },
+    Image {
+        url: String,
+    },
+    File {
+        name: String,
+        /// Bytes when the provider reports it; 0 means unknown.
+        #[serde(default)]
+        size: u64,
+    },
+    Sticker {
+        url: String,
+    },
+    Voice {
+        name: String,
+        /// Bytes when the provider reports it; 0 means unknown.
+        #[serde(default)]
+        size: u64,
+    },
     Unsupported,
 }
 
@@ -166,7 +182,11 @@ impl MessageContent {
     pub(crate) fn search_text(&self) -> &str {
         match self {
             Self::Text(body) => body,
-            Self::Image { .. } | Self::File { .. } | Self::Unsupported => "",
+            Self::Image { .. }
+            | Self::File { .. }
+            | Self::Sticker { .. }
+            | Self::Voice { .. }
+            | Self::Unsupported => "",
         }
     }
 }

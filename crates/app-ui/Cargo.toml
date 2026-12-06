@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 chat-core = { path = "../chat-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 provider-telegram = { path = "../provider-telegram" }
 provider-sidecar = { path = "../provider-sidecar" }
