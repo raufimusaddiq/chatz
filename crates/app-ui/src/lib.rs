@@ -2604,20 +2604,27 @@ fn search_box(s: &Ui, t: Theme) -> El {
         .px(space::S2)
         .pb(space::S2)
         .child(
-            el().key("search-shell")
+            row().key("search-shell")
                 .w_full()
                 .h(34.0)
                 .px(space::S2)
+                .gap(6.0)
                 .center_y()
                 .radius(radius::MD)
                 .fill(t.bg)
                 .border(1.0, t.card_border)
                 .child(
+                    text("🔍")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(t.text_secondary),
+                )
+                .child(
                     text_input(&s.search, type_::BODY)
                         .key("search-input")
-                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .single_line()
-                        .label("Search chats")
+                        .placeholder("Search chats", t.text_secondary)
                         .color(t.text)
                         .on_edit(|s: &mut Ui| {
                             // Debounced: `poll` runs the query once typing pauses.
@@ -2625,7 +2632,26 @@ fn search_box(s: &Ui, t: Theme) -> El {
                             &mut s.search
                         })
                         .on_submit(|s: &mut Ui, _tx| run_search(s)),
-                ),
+                )
+                .child(if s.search.text.is_empty() {
+                    el()
+                } else {
+                    row().key("search-clear")
+                        .role("button")
+                        .label("Clear search")
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(9.0)
+                        .hover(t.hover)
+                        .on_press(|s: &mut Ui| {
+                            clear_search(s);
+                        })
+                        .child(
+                            text("✕")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(t.text_secondary),
+                        )
+                }),
         )
 }
 
@@ -2764,7 +2790,7 @@ fn room_row(s: &Ui, entry: &InboxEntry, t: Theme, now: i64) -> El {
                                 .truncate()
                                 .grow(1.0),
                         )
-                        .child(platform_badge(platform, t)),
+                        .child(platform_badge(platform)),
                 )
                 .child(
                     row()
@@ -2873,36 +2899,36 @@ fn platform_short(platform: Platform) -> &'static str {
         Platform::WhatsApp => "WA",
         Platform::Slack => "SL",
         Platform::Instagram => "IG",
-        Platform::Messenger => "MS",
+        // Messenger's parent brand is Facebook; "MS" read as Microsoft.
+        Platform::Messenger => "FB",
     }
 }
 
+/// Brand-ish badge colours, dark enough for white text (contrast >= 4.5:1).
 fn platform_accent(platform: Platform) -> rune::Color {
-    let index = match platform {
-        Platform::Telegram => 0,
-        Platform::WhatsApp => 4,
-        Platform::Slack => 1,
-        Platform::Instagram => 2,
-        Platform::Messenger => 3,
-    };
-    tok::accent(index, true)
+    match platform {
+        Platform::Telegram => rune::oklch(0.55, 0.13, 245.0),
+        Platform::WhatsApp => rune::oklch(0.52, 0.14, 150.0),
+        Platform::Slack => rune::oklch(0.50, 0.13, 320.0),
+        Platform::Instagram => rune::oklch(0.55, 0.19, 5.0),
+        Platform::Messenger => rune::oklch(0.53, 0.17, 275.0),
+    }
 }
 
-/// A small outlined platform tag next to the room name.
-fn platform_badge(platform: Platform, t: Theme) -> El {
+/// A small filled platform tag next to the room name.
+fn platform_badge(platform: Platform) -> El {
     let color = platform_accent(platform);
     row()
         .h(15.0)
         .px(4.0)
         .center()
         .radius(7.5)
-        .border(1.0, color)
+        .fill(color)
         .child(
             text(platform_short(platform))
                 .font(TextStyle::new(8.5, 600.0))
-                .color(color),
+                .color(rune::Color::WHITE),
         )
-        .fill(t.card.alpha(0.0))
 }
 
 fn room_preview(message: &UnifiedMessage) -> String {

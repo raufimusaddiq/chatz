@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use chat_core::{
-    AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, SyncPhase, UnifiedMessage,
+    AppState, AuthState, MessageContent, MessageId, MessageStatus, PeerKind, Platform,
+    ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage,
 };
 
 /// Fixed clock anchor passed by the caller; the newest demo message lands an
@@ -580,6 +580,29 @@ pub(crate) fn seed_state(now: i64) -> AppState {
                 });
             }
         }
+        // The demo read position is just after my last own message, so unread is
+        // exactly the incoming messages after it. A room ending in my message is
+        // therefore always read: own sends never add unread (L3).
+        let unread = room
+            .msgs
+            .iter()
+            .rev()
+            .take_while(|msg| !msg.from_me)
+            .count() as u32;
+        let last_timestamp = room.msgs.len().checked_sub(1).map(|last| {
+            let offset = (room_index as i64) * 6 * HOUR_MS + (last as i64) * 7 * 60_000;
+            base.saturating_add(offset)
+        });
+        app.reduce(ProviderEvent::DialogUpserted {
+            platform: room.platform,
+            room_id: RoomId::new(room.id),
+            unread,
+            pinned: false,
+            archived: false,
+            peer_kind: PeerKind::Group,
+            last_preview: None,
+            last_timestamp,
+        });
     }
     for (platform, state) in [
         (Platform::Telegram, AuthState::Connected),
