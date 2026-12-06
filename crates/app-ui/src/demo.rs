@@ -2,8 +2,8 @@
 //!
 //! `mod demo` is compiled only under `cfg(debug_assertions)`, so a release
 //! build has no seed at all: a platform that is not signed in shows the
-//! sign-in state, never demo chats. The room ids here must stay inside
-//! `chat_core::DEMO_ROOM_IDS`, which is what a release build deletes from an
+//! sign-in state, never demo chats. The (platform, room id) pairs here must stay
+//! inside `chat_core::DEMO_ROOMS`, which is what a release build deletes from an
 //! older install once at startup.
 
 use std::collections::BTreeSet;
@@ -92,9 +92,15 @@ static ROOMS: &[DemoRoom] = &[
             them("Mara", "Morning all - standup in 10? I'll start the call."),
             them("Jules", "On my way, coffee first ☕"),
             me_read("I'll walk through the native sync prototype."),
-            them("Mara", "Reminder: the release checklist is in the pinned message. Two things left, the Windows installer and the macOS signing."),
+            them(
+                "Mara",
+                "Reminder: the release checklist is in the pinned message. Two things left, the Windows installer and the macOS signing.",
+            ),
             them_file("Mara", "release-checklist.md"),
-            them("Ravi", "Windows installer is green on my machine, I'll upload the artifact after this call."),
+            them(
+                "Ravi",
+                "Windows installer is green on my machine, I'll upload the artifact after this call.",
+            ),
             me("Perfect. macOS signing is next on my list."),
             them("Mara", "Great, see you in a minute."),
         ],
@@ -104,10 +110,19 @@ static ROOMS: &[DemoRoom] = &[
         id: "tg-rust",
         name: "Rustacean Lounge",
         msgs: &[
-            them("Sven", "Borrow checker finally happy with the window state machine."),
+            them(
+                "Sven",
+                "Borrow checker finally happy with the window state machine.",
+            ),
             me_read("No Arc<Mutex> in sight."),
-            them("Ada", "Next step is the reducer, everything through one entry point."),
-            them("Ada", "Took me a while but the typestate token is worth it."),
+            them(
+                "Ada",
+                "Next step is the reducer, everything through one entry point.",
+            ),
+            them(
+                "Ada",
+                "Took me a while but the typestate token is worth it.",
+            ),
             me("Now the paging edge cases. History never counts as unread."),
         ],
     },
@@ -118,7 +133,10 @@ static ROOMS: &[DemoRoom] = &[
         msgs: &[
             them("Mom", "Did you eat something proper today? 🍲"),
             me_read("Yes, made pasta with the sauce you gave me."),
-            them("Mom", "Good. Call me when you have a minute, nothing urgent."),
+            them(
+                "Mom",
+                "Good. Call me when you have a minute, nothing urgent.",
+            ),
         ],
     },
     DemoRoom {
@@ -126,12 +144,21 @@ static ROOMS: &[DemoRoom] = &[
         id: "tg-trip",
         name: "Iceland Trip 🏔",
         msgs: &[
-            them("Nina", "Flights booked! 14-21 March, Reykjavik in, Akureyri out."),
+            them(
+                "Nina",
+                "Flights booked! 14-21 March, Reykjavik in, Akureyri out.",
+            ),
             them("Tomas", "Who is driving? I can rent the 4x4 under my name."),
             me_read("I'll split the rental with you."),
-            them("Nina", "Sending the route as a PDF, it has the huts and the fuel stops."),
+            them(
+                "Nina",
+                "Sending the route as a PDF, it has the huts and the fuel stops.",
+            ),
             them_file("Nina", "iceland-route.pdf"),
-            them("Tomas", "That second hut has no signal, download the maps offline 🌋"),
+            them(
+                "Tomas",
+                "That second hut has no signal, download the maps offline 🌋",
+            ),
         ],
     },
     DemoRoom {
@@ -139,7 +166,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "tg-design",
         name: "Design Crew",
         msgs: &[
-            them("Iris", "New sidebar mock is up, the status labels replace the dots."),
+            them(
+                "Iris",
+                "New sidebar mock is up, the status labels replace the dots.",
+            ),
             them_image("Iris", "https://cdn.example.com/sidebar-status.png"),
             me("Love it. One label per platform, no guessing."),
             them("Iris", "Exactly. If it's syncing, it says the percentage."),
@@ -150,7 +180,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "tg-alerts",
         name: "Deploy Alerts",
         msgs: &[
-            them("Deploy Bot", "release-2026.12.05 deployed to production at 21:14 UTC."),
+            them(
+                "Deploy Bot",
+                "release-2026.12.05 deployed to production at 21:14 UTC.",
+            ),
             them("Deploy Bot", "gate-linux passed in 8m 12s."),
             them("Deploy Bot", "gate-windows passed in 11m 03s."),
         ],
@@ -206,7 +239,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "wa-neighbours",
         name: "Maple Street",
         msgs: &[
-            them("Mrs. Patel", "Does anyone know why the bins were not collected?"),
+            them(
+                "Mrs. Patel",
+                "Does anyone know why the bins were not collected?",
+            ),
             them("Tom", "Council says tomorrow, there was a driver shortage."),
             me("Thanks for checking Tom."),
         ],
@@ -217,9 +253,15 @@ static ROOMS: &[DemoRoom] = &[
         name: "Work Friends",
         msgs: &[
             them("Elena", "Lunch at the place across the road? The new one."),
-            them("Sam", "Yes please, I need out of this building for an hour."),
+            them(
+                "Sam",
+                "Yes please, I need out of this building for an hour.",
+            ),
             me("Meet in the lobby at 12:30."),
-            them("Elena", "Bringing the intern too, she has not seen the good sandwich place yet."),
+            them(
+                "Elena",
+                "Bringing the intern too, she has not seen the good sandwich place yet.",
+            ),
         ],
     },
     // ----------------------------------------------------------------- Instagram
@@ -230,7 +272,10 @@ static ROOMS: &[DemoRoom] = &[
         msgs: &[
             them("Ana", "That UI screenshot looks clean."),
             me_read("Thanks! Native GPU, no WebView."),
-            them("Ana", "Sending you the photo from the shoot, pick whichever you like."),
+            them(
+                "Ana",
+                "Sending you the photo from the shoot, pick whichever you like.",
+            ),
             them_image("Ana", "https://cdn.example.com/ana-shoot-04.jpg"),
         ],
     },
@@ -239,7 +284,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "ig-leo",
         name: "Leo",
         msgs: &[
-            them("Leo", "Are you coming on Saturday? It's at the place by the river."),
+            them(
+                "Leo",
+                "Are you coming on Saturday? It's at the place by the river.",
+            ),
             me("Wouldn't miss it. What time?"),
             them("Leo", "8ish, bring something to share 🎉"),
         ],
@@ -260,7 +308,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "ig-climbing",
         name: "Climbing Crew",
         msgs: &[
-            them("Kit", "Indoor session tonight, the new bouldering wall is open."),
+            them(
+                "Kit",
+                "Indoor session tonight, the new bouldering wall is open.",
+            ),
             me_read("I'm in, need to shake off the week."),
             them("Kit", "Meet at 6:30 by the lockers."),
         ],
@@ -270,7 +321,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "ig-coffee",
         name: "Coffee Club",
         msgs: &[
-            them("Rosa", "Tried the new Ethiopian bean, it is all citrus and honey."),
+            them(
+                "Rosa",
+                "Tried the new Ethiopian bean, it is all citrus and honey.",
+            ),
             them("Dev", "Save me a cup, I'll swing by after work."),
             me("Putting the kettle on now ☕"),
         ],
@@ -280,7 +334,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "ig-tattoo",
         name: "Tattoo Ideas",
         msgs: &[
-            them("Mila", "Found the artist I told you about, she has a waitlist."),
+            them(
+                "Mila",
+                "Found the artist I told you about, she has a waitlist.",
+            ),
             them_image("Mila", "https://cdn.example.com/tattoo-flash-set.jpg"),
             me("The fine line one in the corner is perfect."),
             them("Mila", "Booked you a consult for next month."),
@@ -292,7 +349,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "msg-jordan",
         name: "Jordan",
         msgs: &[
-            them("Jordan", "Did the native build finish? The old one keeps freezing on launch."),
+            them(
+                "Jordan",
+                "Did the native build finish? The old one keeps freezing on launch.",
+            ),
             me_read("Green gate, no WebView."),
             them("Jordan", "Send it over, I'll test on the old laptop."),
         ],
@@ -302,7 +362,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "msg-dnd",
         name: "D&D Night",
         msgs: &[
-            them("Alex", "Session moved to Thursday, the babysitter cancelled."),
+            them(
+                "Alex",
+                "Session moved to Thursday, the babysitter cancelled.",
+            ),
             them("Bea", "Works for me. I'll bring snacks."),
             me("Thursday is good. Someone remind the bard about the cursed lute."),
             them("Alex", "He remembers. That is the problem 🎲"),
@@ -315,7 +378,10 @@ static ROOMS: &[DemoRoom] = &[
         msgs: &[
             them("Mr. Hale", "The plumber is coming Monday between 9 and 11."),
             me("I'll be home, thanks for arranging it."),
-            them("Mr. Hale", "Please leave the key with the neighbour if you get called in."),
+            them(
+                "Mr. Hale",
+                "Please leave the key with the neighbour if you get called in.",
+            ),
         ],
     },
     DemoRoom {
@@ -333,7 +399,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "msg-music",
         name: "Music Swap",
         msgs: &[
-            them("Theo", "This album is exactly your thing, the bass lines are huge."),
+            them(
+                "Theo",
+                "This album is exactly your thing, the bass lines are huge.",
+            ),
             them_file("Theo", "late-night-drive.txt"),
             me("Halfway through, you were right."),
         ],
@@ -343,7 +412,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "msg-hostel",
         name: "Hostel Friends",
         msgs: &[
-            them("Ines", "Anyone still in town next week? I have a spare bed."),
+            them(
+                "Ines",
+                "Anyone still in town next week? I have a spare bed.",
+            ),
             me("I leave on Sunday, but thanks!"),
             them("Ines", "Next time then. Safe travels ✈️"),
         ],
@@ -366,7 +438,10 @@ static ROOMS: &[DemoRoom] = &[
         name: "#incidents",
         msgs: &[
             them("Oncall", "Nothing on fire. Yet."),
-            them("Oncall", "Resolved: relay timeouts on the EU region, 14 minutes of errors."),
+            them(
+                "Oncall",
+                "Resolved: relay timeouts on the EU region, 14 minutes of errors.",
+            ),
         ],
     },
     DemoRoom {
@@ -374,7 +449,10 @@ static ROOMS: &[DemoRoom] = &[
         id: "sl-design",
         name: "#design",
         msgs: &[
-            them("Iris", "Status label spec is in the doc, one line per platform."),
+            them(
+                "Iris",
+                "Status label spec is in the doc, one line per platform.",
+            ),
             them_image("Iris", "https://cdn.example.com/status-labels.png"),
             me("Approved, let's keep it to five states."),
         ],
@@ -384,9 +462,18 @@ static ROOMS: &[DemoRoom] = &[
         id: "sl-backend",
         name: "#backend",
         msgs: &[
-            them("Ravi", "Sync progress now reports a total, so the UI can show a real percentage."),
-            them("Elena", "Does it regress if the provider resends an older phase?"),
-            them("Ravi", "No, the reducer clamps it, that is one of the proven laws."),
+            them(
+                "Ravi",
+                "Sync progress now reports a total, so the UI can show a real percentage.",
+            ),
+            them(
+                "Elena",
+                "Does it regress if the provider resends an older phase?",
+            ),
+            them(
+                "Ravi",
+                "No, the reducer clamps it, that is one of the proven laws.",
+            ),
             me("Tests cover the clamp, ship it."),
         ],
     },
@@ -406,7 +493,10 @@ static ROOMS: &[DemoRoom] = &[
         name: "#release",
         msgs: &[
             them("Release Bot", "Tag v0.9.0 created, artifacts queued."),
-            them("Release Bot", "Windows installer signed, macOS notarisation in progress."),
+            them(
+                "Release Bot",
+                "Windows installer signed, macOS notarisation in progress.",
+            ),
             them("Release Bot", "All artifacts published."),
         ],
     },

@@ -355,6 +355,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         other => return Err(format!("unexpected command: {other:?}").into()),
     }
 
+    // T-26 Retry safety: dropping the UI's handle closes the command channel,
+    // so `run` sees `commands.recv()` return None and its loop ends. A retry
+    // that replaced the provider could otherwise leave two workers alive.
+    drop(provider);
+    check(
+        command_rx.try_recv().is_err(),
+        "dropping the provider must close the worker's command channel",
+    )?;
+
     // Error retries from the phone screen; codes stay inert.
     let mut retry = AppState::default();
     retry.reduce(ProviderEvent::AuthChanged {

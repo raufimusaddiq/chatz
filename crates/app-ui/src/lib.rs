@@ -21,7 +21,8 @@ use chat_core::{
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
     burst_summary, exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed,
     is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
-    own_message_while_shifted, platform_status, toast_body, toast_preview, window_capacity,
+    own_message_while_shifted, platform_status, seed_purge_needed, toast_body, toast_preview,
+    window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -695,10 +696,10 @@ fn init() -> Ui {
     let data_dir = app_data_dir();
     let sidecar_dir = sidecar_data_dir();
     let settings_path = data_dir.join("settings.json");
-    let settings = Settings::load(&settings_path);
+    let mut settings = Settings::load(&settings_path);
     let (store, store_error) = match open_store(&data_dir) {
         Ok(store) => {
-            purge_demo_rows(&store);
+            purge_demo_rows(&store, &mut settings, &settings_path);
             (Some(store), None)
         }
         Err(error) => {
@@ -1285,16 +1286,25 @@ fn sign_out_slack(s: &mut Ui) {
     s.slack_auth_detail = Some(String::from("Signed out."));
 }
 
-/// T-26: a release build deletes the demo seed's cached rows once at startup,
-/// so an install that ever ran a demo build cannot show fake chats. Debug
+/// T-26: a release build deletes the demo seed's cached rows once, so an
+/// install that ever ran a demo build cannot show fake chats. The
+/// `demo_purged` flag records success, so later starts skip the work; debug
 /// builds keep their data so the smoke screenshots stay reproducible.
-fn purge_demo_rows(store: &Store) {
-    if cfg!(debug_assertions) {
+fn purge_demo_rows(store: &Store, settings: &mut Settings, settings_path: &Path) {
+    if !seed_purge_needed(settings.demo_purged, cfg!(debug_assertions)) {
         return;
     }
     match store.purge_demo_rows() {
-        Ok(0) => {}
-        Ok(removed) => eprintln!("chatmux: removed {removed} demo rows"),
+        Ok(removed) => {
+            settings.demo_purged = true;
+            if let Err(error) = settings.save(settings_path) {
+                // Not fatal: the purge is idempotent, so the next start retries.
+                eprintln!("chatmux: could not record demo cleanup: {error}");
+            }
+            if removed > 0 {
+                eprintln!("chatmux: removed {removed} demo rows");
+            }
+        }
         Err(error) => eprintln!("chatmux: demo row cleanup failed: {error}"),
     }
 }
@@ -1976,7 +1986,10 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
     s.slack_auth_detail = None;
     match platform {
         Platform::Telegram => {
-            // A fresh worker reconnects from the saved session file.
+            // Dropping the handle closes the command channel: `run` sees
+            // `commands.recv()` return None, breaks its loop and disconnects,
+            // so a repeated Retry can never leave a second worker behind.
+            s.telegram = None;
             let (telegram, error) = spawn_telegram(s.events_tx.clone());
             s.telegram = telegram;
             s.auth_error = error;

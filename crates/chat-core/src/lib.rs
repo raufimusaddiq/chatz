@@ -28,7 +28,8 @@ pub use notify::{
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
 pub use settings::{
-    Settings, SettingsLoad, notifications_allowed, settings_load_action, toast_body,
+    Settings, SettingsLoad, notifications_allowed, seed_purge_needed, settings_load_action,
+    toast_body,
 };
 pub use state::{
     AppState, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState, SyncState,
@@ -40,5 +41,5 @@ pub use state::{
     window_trim_len,
 };
 pub use store::{
-    DEMO_ROOM_IDS, SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size,
+    DEMO_ROOMS, SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size,
 };

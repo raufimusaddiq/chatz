@@ -7,10 +7,11 @@
 use std::error::Error;
 
 use chat_core::{
-    AppAction, AppState, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus, Platform,
-    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET, TOAST_PREVIEW_CHARS,
-    UnifiedMessage, burst_individual, burst_summary, is_live_message, notify_decision,
-    search_next_offset, search_page_size, should_notify, toast_preview, unread_total,
+    AppAction, AppState, DEMO_ROOMS, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus,
+    Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET,
+    TOAST_PREVIEW_CHARS, UnifiedMessage, burst_individual, burst_summary, is_live_message,
+    notify_decision, search_next_offset, search_page_size, seed_purge_needed, should_notify,
+    toast_preview, unread_total,
 };
 
 fn message(
@@ -381,6 +382,66 @@ fn main() -> Result<(), Box<dyn Error>> {
         .is_empty()
     {
         return Err(String::from("purge removed another platform's FTS row").into());
+    }
+
+    // T-26: the release demo cleanup deletes exact (platform, room id) pairs
+    // only, and the settings flag makes it run once.
+    let demo_store = Store::open_in_memory()?;
+    let Some((demo_platform, demo_room)) = DEMO_ROOMS.first().copied() else {
+        return Err(String::from("DEMO_ROOMS is empty").into());
+    };
+    let demo_room = RoomId::new(demo_room);
+    demo_store.upsert_message(&message(
+        demo_platform,
+        &demo_room,
+        &MessageId::new("demo-1"),
+        50,
+        "demo needle",
+    ))?;
+    // The same id on another network is a different room (L5): it must survive.
+    let other_platform = Platform::WhatsApp;
+    demo_store.upsert_message(&message(
+        other_platform,
+        &demo_room,
+        &MessageId::new("demo-1"),
+        51,
+        "other platform needle",
+    ))?;
+    let real_room = RoomId::new("real-room-42");
+    demo_store.upsert_message(&message(
+        Platform::Telegram,
+        &real_room,
+        &MessageId::new("real-1"),
+        52,
+        "real needle",
+    ))?;
+    if demo_store.purge_demo_rows()? != 1 {
+        return Err(String::from("demo cleanup did not remove exactly the demo pair").into());
+    }
+    if demo_store.message_count(demo_platform, &demo_room)? != 0 {
+        return Err(String::from("demo cleanup left the demo room behind").into());
+    }
+    if demo_store.message_count(other_platform, &demo_room)? != 1 {
+        return Err(String::from("demo cleanup removed the same id on another platform").into());
+    }
+    if demo_store.message_count(Platform::Telegram, &real_room)? != 1 {
+        return Err(String::from("demo cleanup removed a real room").into());
+    }
+    if demo_store.purge_demo_rows()? != 0 {
+        return Err(String::from("demo cleanup ran twice").into());
+    }
+    if !demo_store
+        .search_page("demo needle", 0, 10)?
+        .hits()
+        .is_empty()
+    {
+        return Err(String::from("demo cleanup left an FTS row behind").into());
+    }
+    if !seed_purge_needed(false, false)
+        || seed_purge_needed(true, false)
+        || seed_purge_needed(false, true)
+    {
+        return Err(String::from("seed_purge_needed must run once, release only").into());
     }
 
     let mut purge_state = AppState::default();

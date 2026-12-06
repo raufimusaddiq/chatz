@@ -1381,10 +1381,28 @@ def Laws.status_connected_sync_error():
 # T-26: one-time release cleanup of demo seed rows.
 def Laws.seed_cleanup_clears_demo(r):
   match r:
-    case Laws.MkSeedRows{demo, real}:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
       {==}
 
 def Laws.seed_cleanup_keeps_real(r):
   match r:
-    case Laws.MkSeedRows{demo, real}:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
+      {==}
+
+def Laws.seed_cleanup_keeps_same_id_other_platform(r):
+  match r:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
+      {==}
+
+def Laws.seed_purge_runs_first_release():
+  {==}
+
+def Laws.seed_purge_skipped_when_done():
+  {==}
+
+def Laws.seed_purge_skipped_in_debug(demo_purged):
+  match demo_purged:
+    case True{}:
+      {==}
+    case False{}:
       {==}

@@ -3244,28 +3244,35 @@ law status_connected_sync_error:
 # ---------------------------------------------------------------------------
 # T-26: one-time release cleanup of demo seed rows
 # ---------------------------------------------------------------------------
-# Demo chats exist only in debug builds. The first release start deletes the
-# cached rows whose room ids are exactly the demo ids (Rust: DEMO_ROOM_IDS),
-# and never touches a real cached row. Rust counterpart:
-# chat_core::store::Store::purge_demo_rows, called from app_ui::init.
+# Cached rows are keyed by (platform, room id), so the same id can legitimately
+# exist on two networks (L5). A release start deletes only the exact
+# (platform, room id) PAIRS in DEMO_ROOMS, once: the `demo_purged` flag in
+# settings.json records success, and a debug build never purges its own
+# dataset. Rust counterparts: chat_core::store::Store::purge_demo_rows and
+# chat_core::settings::seed_purge_needed, both called from app_ui::init.
 
 type SeedRows is Data:
-  MkSeedRows{demo: Nat, real: Nat}
+  MkSeedRows{demo: Nat, real: Nat, same_id_other: Nat}
 
 def seed_cleanup(r: SeedRows) -> SeedRows:
   match r:
-    case MkSeedRows{_, real}:
-      MkSeedRows{0n, real}
+    case MkSeedRows{_, real, same_id_other}:
+      MkSeedRows{0n, real, same_id_other}
 
 def seed_demo_rows(r: SeedRows) -> Nat:
   match r:
-    case MkSeedRows{demo, _}:
+    case MkSeedRows{demo, _, _}:
       demo
 
 def seed_real_rows(r: SeedRows) -> Nat:
   match r:
-    case MkSeedRows{_, real}:
+    case MkSeedRows{_, real, _}:
       real
+
+def seed_same_id_other(r: SeedRows) -> Nat:
+  match r:
+    case MkSeedRows{_, _, same_id_other}:
+      same_id_other
 
 law seed_cleanup_clears_demo:
   for r: SeedRows
@@ -3274,3 +3281,30 @@ law seed_cleanup_clears_demo:
 law seed_cleanup_keeps_real:
   for r: SeedRows
   {seed_real_rows(seed_cleanup(r)) == seed_real_rows(r) : Nat}
+
+law seed_cleanup_keeps_same_id_other_platform:
+  for r: SeedRows
+  {seed_same_id_other(seed_cleanup(r)) == seed_same_id_other(r) : Nat}
+
+# The purge runs exactly once per install: the flag skips later starts, and a
+# debug build never purges the dataset it is demonstrating.
+def seed_purge_needed(demo_purged: Bool, debug_build: Bool) -> Bool:
+  match demo_purged:
+    case True{}:
+      False{}
+    case False{}:
+      match debug_build:
+        case True{}:
+          False{}
+        case False{}:
+          True{}
+
+law seed_purge_runs_first_release:
+  {seed_purge_needed(False{}, False{}) == True{} : Bool}
+
+law seed_purge_skipped_when_done:
+  {seed_purge_needed(True{}, False{}) == False{} : Bool}
+
+law seed_purge_skipped_in_debug:
+  for demo_purged: Bool
+  {seed_purge_needed(demo_purged, True{}) == False{} : Bool}

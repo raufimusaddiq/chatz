@@ -45,6 +45,7 @@ fn settings_roundtrip() -> Result<(), String> {
         previews: false,
         start_minimized: true,
         welcome_done: true,
+        demo_purged: true,
     };
     saved.save(&path)?;
     let loaded = Settings::load(&path);
