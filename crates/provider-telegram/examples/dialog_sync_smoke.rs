@@ -3,10 +3,22 @@
 //! network, no session.
 
 use chat_core::{
-    AppState, AuthState, PeerKind, Platform, ProviderEvent, RoomId, SyncPhase, next_unread_row,
-    server_unread, sync_complete, sync_done, sync_phase_for,
+    AppAction, AppState, AuthState, MessageContent, MessageId, PeerKind, Platform, ProviderEvent,
+    RoomId, SyncPhase, UnifiedMessage, next_unread_row, snapshot_unread,
+    snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for,
 };
 use provider_telegram::{DialogSnapshot, dialog_events, display_name};
+
+fn live(room: &RoomId, id: &str, ts: i64) -> UnifiedMessage {
+    UnifiedMessage::new(
+        Platform::Telegram,
+        room.clone(),
+        MessageId::new(id),
+        ts,
+        false,
+        MessageContent::Text(format!("live {ts}")),
+    )
+}
 
 fn main() {
     // Names come from first/last (or title), never a numeric id.
@@ -77,9 +89,15 @@ fn main() {
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 2);
     assert_eq!(app.unread_count(Platform::Telegram, &group), 5);
 
-    // The server count replaces local state and is idempotent on replay. A
-    // history row (not a new SQLite row) never bumps it.
-    assert_eq!(server_unread(2, 99), 2);
+    // T-25 unread race: a snapshot stores the dialog's last-message watermark.
+    // A live message at/behind it is already in the server count; a newer one
+    // adds on top; an older snapshot never lowers the count.
+    assert_eq!(snapshot_unread(2, 99, true), 2);
+    assert_eq!(snapshot_unread(99, 3, false), 3);
+    assert!(snapshot_watermark_accepts(100, Some(90)));
+    assert!(!snapshot_watermark_accepts(80, Some(90)));
+
+    // Snapshot N=2 with last-message ts=100.
     app.reduce(ProviderEvent::DialogUpserted {
         platform: Platform::Telegram,
         room_id: ada.clone(),
@@ -88,11 +106,40 @@ fn main() {
         archived: false,
         peer_kind: PeerKind::User,
         last_preview: None,
-        last_timestamp: None,
+        last_timestamp: Some(100),
     });
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 2);
-    assert_eq!(next_unread_row(2, false, false), 2);
-    assert_eq!(next_unread_row(2, false, true), 3);
+
+    // A live message at ts=90 is behind the watermark: already counted.
+    app.reduce(AppAction::MessageArrived {
+        message: live(&ada, "live-90", 90),
+        is_new_row: true,
+    });
+    assert_eq!(app.unread_count(Platform::Telegram, &ada), 2);
+
+    // A live message at ts=110 is newer than the watermark: adds one.
+    app.reduce(AppAction::MessageArrived {
+        message: live(&ada, "live-110", 110),
+        is_new_row: true,
+    });
+    assert_eq!(app.unread_count(Platform::Telegram, &ada), 3);
+
+    // An older replayed snapshot must not lower the count.
+    app.reduce(ProviderEvent::DialogUpserted {
+        platform: Platform::Telegram,
+        room_id: ada.clone(),
+        unread: 99,
+        pinned: true,
+        archived: false,
+        peer_kind: PeerKind::User,
+        last_preview: None,
+        last_timestamp: Some(80),
+    });
+    assert_eq!(app.unread_count(Platform::Telegram, &ada), 3);
+
+    // A history row (not a new SQLite row) never bumps it either.
+    assert_eq!(next_unread_row(3, false, false), 3);
+    assert_eq!(next_unread_row(3, false, true), 4);
 
     // Sync progress clamps done to the total; completion maps to UpToDate.
     assert_eq!(sync_done(999, Some(10)), 10);

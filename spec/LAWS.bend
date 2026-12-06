@@ -3021,25 +3021,54 @@ law restored_session_no_history_error:
   {sync_history_missing(10n, 5n, 3n, False{}, False{}) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
-# T-25: Telegram server unread and progress accounting
+# T-25: dialog snapshots, the unread race, and progress accounting
 # ---------------------------------------------------------------------------
-# The provider that lists dialogs receives the authoritative unread count from
-# the server. On initial sync it REPLACES the local counter for that room; a
-# replay of the same dialog or a backfilled history message cannot double
-# count it. Rust counterpart: chat_core::state::server_unread, called from
-# RoomState::apply_server_unread (AppState::reduce -> DialogUpserted).
+# A dialog snapshot carries the server's unread count and the last-message
+# timestamp (watermark). It replaces the room's counter only when its watermark
+# is at least the stored one; an older snapshot is ignored so re-running paging
+# cannot lower unread with stale data. A live message at/behind the watermark
+# is already inside the server count and must not add; a newer live message
+# adds one. Rust counterparts: chat_core::state::{snapshot_unread,
+# snapshot_watermark_accepts, next_unread_live}, called from
+# RoomState::apply_snapshot and RoomState::apply_incoming (AppState::reduce).
 
-def server_unread(server: Nat, local: Nat) -> Nat:
-  server
+def snapshot_unread(server: Nat, current: Nat, accepts: Bool) -> Nat:
+  match accepts:
+    case True{}:
+      server
+    case False{}:
+      current
 
 law unread_server_replaces:
   for server: Nat
-  for local: Nat
-  {server_unread(server, local) == server : Nat}
+  for current: Nat
+  {snapshot_unread(server, current, True{}) == server : Nat}
 
 law unread_server_idempotent:
   for server: Nat
-  {server_unread(server, server) == server : Nat}
+  {snapshot_unread(server, server, True{}) == server : Nat}
+
+law unread_older_snapshot_ignored:
+  for server: Nat
+  for current: Nat
+  {snapshot_unread(server, current, False{}) == current : Nat}
+
+def next_unread_live(
+  curr: Nat, is_from_me: Bool, is_new_row: Bool, covered: Bool
+) -> Nat:
+  match covered:
+    case True{}:
+      curr
+    case False{}:
+      next_unread_row(curr, is_from_me, is_new_row)
+
+law unread_live_covered_by_snapshot_no_add:
+  for curr: Nat
+  {next_unread_live(curr, False{}, True{}, True{}) == curr : Nat}
+
+law unread_live_after_snapshot_adds:
+  for curr: Nat
+  {next_unread_live(curr, False{}, True{}, False{}) == Succ{curr} : Nat}
 
 # T-25: done never exceeds a known total, and a completed sync maps to
 # UpToDate. These are provider-side counters (Telegram dialogs done/total), a

@@ -79,10 +79,11 @@ pub enum ProviderEvent {
         room: Room,
     },
     /// T-25: one dialog's list metadata, including the provider's server-side
-    /// unread count. The room itself still arrives as `RoomUpserted`. The
-    /// reducer applies `unread` through `server_unread` (law
-    /// `unread_server_replaces`), so the server value replaces the local one
-    /// once and never double counts a replayed history message.
+    /// unread count. The room itself still arrives as `RoomUpserted`.
+    /// `last_timestamp` is the snapshot watermark: the snapshot replaces the
+    /// count only when it is at least the stored one, and a live message at or
+    /// behind it does not add again (laws `unread_server_replaces`,
+    /// `unread_older_snapshot_ignored`, `unread_live_covered_by_snapshot_no_add`).
     DialogUpserted {
         platform: Platform,
         room_id: RoomId,

@@ -1295,6 +1295,15 @@ def Laws.unread_server_replaces(server, local):
 def Laws.unread_server_idempotent(server):
   {==}
 
+def Laws.unread_older_snapshot_ignored(server, current):
+  {==}
+
+def Laws.unread_live_covered_by_snapshot_no_add(curr):
+  {==}
+
+def Laws.unread_live_after_snapshot_adds(curr):
+  {==}
+
 def Laws.sync_done_caps_at_total():
   {==}
 
