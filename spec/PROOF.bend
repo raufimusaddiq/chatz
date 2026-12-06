@@ -551,10 +551,16 @@ def Laws.tray_total_zero_counts():
 def Laws.unread_total_excludes_muted():
   {==}
 
+def Laws.unread_total_mute_expiry():
+  {==}
+
 def Laws.unread_total_excludes_archived():
   {==}
 
 def Laws.unread_total_keeps_unmuted():
+  {==}
+
+def Laws.auth_secret_cleared_on_switch():
   {==}
 
 def Laws.unread_badge_units_below_1000():

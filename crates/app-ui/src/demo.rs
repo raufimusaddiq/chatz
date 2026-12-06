@@ -617,7 +617,9 @@ pub(crate) fn seed_state(now: i64) -> AppState {
             unread,
             pinned: false,
             archived: false,
-            muted: muted_rooms.contains(&(room.platform, RoomId::new(room.id))),
+            mute_until: muted_rooms
+                .contains(&(room.platform, RoomId::new(room.id)))
+                .then_some(i64::MAX),
             peer_kind: PeerKind::Group,
             last_preview: None,
             last_timestamp,

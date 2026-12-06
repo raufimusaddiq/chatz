@@ -515,9 +515,9 @@ pub struct RoomState {
     /// A live message at or behind it is already inside the server unread
     /// count, so it does not add again.
     snapshot_watermark: Option<i64>,
-    /// T-34: the dialog's notification setting. A muted room keeps its own row
-    /// count but never adds to platform/All-chats totals.
-    muted: bool,
+    /// T-34: Unix-ms end of the dialog's mute, or `None` when unmuted. A room
+    /// keeps its own row count but adds nothing while `mute_until > now`.
+    mute_until: Option<i64>,
     /// T-34: an archived room is excluded from totals.
     archived: bool,
     /// AtLatest or Shifted into older history (T-13).
@@ -536,8 +536,8 @@ impl RoomState {
         self.unread_count
     }
 
-    pub fn is_muted(&self) -> bool {
-        self.muted
+    pub fn is_muted(&self, now: i64) -> bool {
+        muted_at(now, self.mute_until)
     }
 
     pub fn is_archived(&self) -> bool {
@@ -546,16 +546,20 @@ impl RoomState {
 
     /// T-34: the count this room contributes to a platform/All-chats total.
     /// The row still draws `unread_count` itself.
-    pub fn visible_unread_count(&self) -> u32 {
-        visible_unread_count(self.muted, self.archived, self.unread_count)
+    pub fn visible_unread_count(&self, now: i64) -> u32 {
+        visible_unread_count(now, self.mute_until, self.archived, self.unread_count)
     }
 
     pub(crate) fn set_muted(&mut self, muted: bool) {
-        self.muted = muted;
+        self.mute_until = if muted { Some(i64::MAX) } else { None };
     }
 
-    pub(crate) fn set_dialog_flags(&mut self, muted: bool, archived: bool) {
-        self.muted = muted;
+    pub(crate) fn set_mute_until(&mut self, until: Option<i64>) {
+        self.mute_until = until;
+    }
+
+    pub(crate) fn set_dialog_flags(&mut self, mute_until: Option<i64>, archived: bool) {
+        self.mute_until = mute_until;
         self.archived = archived;
     }
 
@@ -769,22 +773,42 @@ pub fn unread_total(counts: impl IntoIterator<Item = u32>) -> u32 {
     counts.into_iter().fold(0_u32, u32::saturating_add)
 }
 
-/// T-34: one room's contribution to a platform or All-chats total. Muted and
-/// archived rooms still draw their own row count but add nothing here.
-pub fn visible_unread_count(muted: bool, archived: bool, count: u32) -> u32 {
-    if muted || archived { 0 } else { count }
+/// T-34: a mute is active only while its Unix-ms end is in the future.
+pub fn muted_at(now: i64, mute_until: Option<i64>) -> bool {
+    mute_until.is_some_and(|until| until > now)
 }
 
-/// T-34: sum only the rooms that add to a total.
+/// T-34: one room's contribution to a platform or All-chats total. A live mute
+/// or archive makes it zero; an expired mute counts its messages again.
+pub fn visible_unread_count(
+    now: i64,
+    mute_until: Option<i64>,
+    archived: bool,
+    count: u32,
+) -> u32 {
+    if muted_at(now, mute_until) || archived {
+        0
+    } else {
+        count
+    }
+}
+
+/// T-34: sum only the rooms that add to a total at `now`.
 ///
 /// LAW: unread_total_excludes_muted
+/// LAW: unread_total_mute_expiry
 /// LAW: unread_total_excludes_archived
 /// LAW: unread_total_keeps_unmuted
-pub fn unread_total_visible(counts: impl IntoIterator<Item = (bool, bool, u32)>) -> u32 {
+pub fn unread_total_visible(
+    now: i64,
+    counts: impl IntoIterator<Item = (Option<i64>, bool, u32)>,
+) -> u32 {
     unread_total(
         counts
             .into_iter()
-            .map(|(muted, archived, count)| visible_unread_count(muted, archived, count)),
+            .map(|(mute_until, archived, count)| {
+                visible_unread_count(now, mute_until, archived, count)
+            }),
     )
 }
 
@@ -988,13 +1012,23 @@ impl AppState {
                 room_id,
                 unread,
                 archived,
-                muted,
+                mute_until,
                 last_timestamp,
                 ..
             } => {
                 let room = self.room_states.entry((platform, room_id)).or_default();
                 room.apply_snapshot(unread, last_timestamp.unwrap_or(0));
-                room.set_dialog_flags(muted, archived);
+                room.set_dialog_flags(mute_until, archived);
+                false
+            }
+            ProviderEvent::DialogMuted {
+                platform,
+                room_id,
+                mute_until,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.set_mute_until(mute_until);
+                }
                 false
             }
             ProviderEvent::MessageReceived { message } => {
@@ -1038,22 +1072,35 @@ impl AppState {
             .map_or(0, RoomState::unread_count)
     }
 
-    /// Tray/taskbar total: every visible room's unread counter summed.
-    pub fn total_unread(&self) -> u32 {
+    /// Tray/taskbar total at `now` (Unix ms): every visible room's counter.
+    pub fn total_unread(&self, now: i64) -> u32 {
         unread_total_visible(
-            self.room_states
-                .values()
-                .map(|room| (room.is_muted(), room.is_archived(), room.unread_count())),
+            now,
+            self.room_states.values().map(|room| {
+                (
+                    room.mute_until,
+                    room.is_archived(),
+                    room.unread_count(),
+                )
+            }),
         )
     }
 
-    /// T-34: one platform's sidebar total, excluding muted and archived rooms.
-    pub fn platform_unread(&self, platform: Platform) -> u32 {
+    /// T-34: one platform's sidebar total at `now`, excluding live mutes and
+    /// archived rooms.
+    pub fn platform_unread(&self, platform: Platform, now: i64) -> u32 {
         unread_total_visible(
+            now,
             self.room_states
                 .iter()
                 .filter(|((p, _), _)| *p == platform)
-                .map(|(_, room)| (room.is_muted(), room.is_archived(), room.unread_count())),
+                .map(|(_, room)| {
+                    (
+                        room.mute_until,
+                        room.is_archived(),
+                        room.unread_count(),
+                    )
+                }),
         )
     }
 

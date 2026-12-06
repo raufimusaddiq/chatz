@@ -108,6 +108,9 @@ pub struct Ui {
     auth_field_error: Option<(AuthField, &'static str)>,
     /// T-34: the (platform, state) whose first field already got focus.
     auth_focus_state: Option<(Platform, AuthState)>,
+    /// T-34: fingerprint of the sign-in surface. Any change zeroizes the
+    /// shared secret fields and re-masks them.
+    auth_context: Option<(Platform, Option<Platform>, Screen, AuthState)>,
     /// Latest Meta challenge/failure detail (`challenge:totp`,
     /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
     auth_detail: Option<String>,
@@ -187,7 +190,7 @@ impl std::fmt::Debug for Ui {
             .field("active", &self.active)
             .field("selected", &self.selected)
             .field("muted", &self.muted)
-            .field("unread", &self.app.total_unread())
+            .field("unread", &self.app.total_unread(now_ms()))
             .finish_non_exhaustive()
     }
 }
@@ -232,7 +235,7 @@ pub fn run() {
                 // still runs, with close-to-tray behaving as hide.
                 match make_tray(tray_handle.clone()) {
                     Ok(tray) => {
-                        let total = s.app.total_unread();
+                        let total = s.app.total_unread(now_ms());
                         s.last_unread = total;
                         tray.set_tooltip(unread_tooltip(total));
                         publish_badge(s.window.as_ref(), total);
@@ -414,7 +417,7 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
                     unread: 121_891,
                     pinned: false,
                     archived: false,
-                    muted: false,
+                    mute_until: None,
                     peer_kind: chat_core::PeerKind::Channel,
                     last_preview: Some(String::from("Today's headlines")),
                     last_timestamp: Some(now_ms()),
@@ -504,6 +507,7 @@ fn headless_init() -> Ui {
         auth_reveal_password: false,
         auth_field_error: None,
         auth_focus_state: None,
+        auth_context: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events,
@@ -555,6 +559,7 @@ fn setup(_s: &mut Ui, waker: Waker) {
 /// Drains provider events and applies them through the single reducer. Runs
 /// between frames, never inside `view`.
 fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
+    sync_auth_context(s);
     let mut changed = false;
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
     // Backstop: a provider that never answers settles as a timeout.
@@ -707,13 +712,8 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             && matches!(platform, Platform::Instagram | Platform::Messenger)
         {
             s.auth_detail = detail.clone();
-            // The password and code never stay in UI state after an outcome.
-            s.auth_input.text.clear();
-            s.auth_input.set_caret(0);
-            s.auth_user.text.clear();
-            s.auth_user.set_caret(0);
-            s.auth_field_error = None;
-            s.auth_reveal_password = false;
+            // The password, code and cookie text never stay in UI state.
+            clear_auth_secrets(s);
             if *state == AuthState::Connected {
                 s.auth_cookie_mode = false;
             }
@@ -774,7 +774,7 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                         s.muted
                             || s.app
                                 .room(message.platform(), message.room_id())
-                                .is_some_and(|room| room.is_muted()),
+                                .is_some_and(|room| room.is_muted(now_ms())),
                         live,
                         is_new,
                     ),
@@ -799,6 +799,38 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     focus_auth_input(s, tx);
     publish_unread(s);
     changed
+}
+
+/// T-34: pure mirror of the `auth_secret_cleared_on_switch` law. Any change of
+/// platform, filter, screen or auth step clears the shared secret fields.
+///
+/// LAW: auth_secret_cleared_on_switch
+fn auth_secret_cleared(context_changed: bool) -> bool {
+    context_changed
+}
+
+/// Zeroize both text models and drop the reveal state. Called on every sign-in
+/// context change and after every submit.
+fn clear_auth_secrets(s: &mut Ui) {
+    s.auth_input.text.zeroize();
+    s.auth_input.set_caret(0);
+    s.auth_user.text.zeroize();
+    s.auth_user.set_caret(0);
+    s.auth_reveal_password = false;
+    s.auth_field_error = None;
+}
+
+fn sync_auth_context(s: &mut Ui) {
+    let current = (
+        s.active,
+        s.filter,
+        s.screen,
+        s.app.auth_state(s.active),
+    );
+    if auth_secret_cleared(s.auth_context != Some(current)) {
+        clear_auth_secrets(s);
+    }
+    s.auth_context = Some(current);
 }
 
 /// T-34: put focus on the first field of a sign-in form once per state, so the
@@ -854,7 +886,7 @@ fn show_notifications(app: &AppState, settings: Settings, messages: &[UnifiedMes
 /// Pushes the summed unread count to the tray tooltip and the taskbar badge.
 /// Runs on the UI thread, only when the number changed.
 fn publish_unread(s: &mut Ui) {
-    let total = s.app.total_unread();
+    let total = s.app.total_unread(now_ms());
     if total == s.last_unread {
         return;
     }
@@ -969,6 +1001,7 @@ fn init() -> Ui {
         auth_reveal_password: false,
         auth_field_error: None,
         auth_focus_state: None,
+        auth_context: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events: event_rx,
@@ -2483,7 +2516,7 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
 /// The unified inbox row. `None` filter means every platform, newest first.
 fn all_chats_filter(s: &Ui, t: Theme) -> El {
     let active = s.filter.is_none();
-    let unread = s.app.total_unread();
+    let unread = s.app.total_unread(now_ms());
     row()
         .key("filter-all")
         .role("button")
@@ -2512,7 +2545,7 @@ fn platform_filter(s: &Ui, t: Theme, platform: Platform) -> El {
     let sync = s.app.sync_state(platform);
     let status = platform_status(s.app.auth_state(platform), sync.map(|sync| sync.phase()));
     let tooltip = status_tooltip(platform, status, sync);
-    let unread = platform_unread(&s.app, platform);
+    let unread = platform_unread(&s.app, platform, now_ms());
     col()
         .key(format!("platform-{}", platform.as_str()))
         .w_full()
@@ -2574,8 +2607,8 @@ fn select_filter(s: &mut Ui, filter: Option<Platform>) {
     }
 }
 
-fn platform_unread(app: &AppState, platform: Platform) -> u32 {
-    app.platform_unread(platform)
+fn platform_unread(app: &AppState, platform: Platform, now: i64) -> u32 {
+    app.platform_unread(platform, now)
 }
 
 /// One inbox row, already resolved to everything the row draws.
@@ -2611,7 +2644,7 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
                 muted: s
                     .app
                     .room(room.platform, &room.id)
-                    .is_some_and(chat_core::RoomState::is_muted),
+                    .is_some_and(|state| state.is_muted(now_ms())),
             }
         })
         .collect();
@@ -3247,7 +3280,7 @@ fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
     let muted = s
         .app
         .room(key.0, &key.1)
-        .is_some_and(chat_core::RoomState::is_muted);
+        .is_some_and(|state| state.is_muted(now_ms()));
     s.app.reduce(AppAction::RoomMuted {
         platform: key.0,
         room_id: key.1,
@@ -3920,10 +3953,7 @@ fn meta_toggle_button(label: &'static str, t: Theme) -> El {
         .on_press(|s: &mut Ui| {
             s.auth_cookie_mode = !s.auth_cookie_mode;
             s.auth_detail = None;
-            s.auth_field_error = None;
-            s.auth_reveal_password = false;
-            s.auth_input.text.clear();
-            s.auth_input.set_caret(0);
+            clear_auth_secrets(s);
         })
         .child(text(label).font(type_::LABEL).color(t.text_secondary))
 }
@@ -4516,7 +4546,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
             let muted = s
                 .app
                 .room(room.platform, &room.id)
-                .is_some_and(chat_core::RoomState::is_muted);
+                .is_some_and(|state| state.is_muted(now_ms()));
             let mute = row()
                 .key("mute-room")
                 .role("button")
@@ -5129,11 +5159,8 @@ fn submit_auth(s: &mut Ui) {
             send_auth_error(s, platform, &error.to_string());
         }
         body.zeroize();
-        s.auth_field_error = None;
-        s.auth_input.text.clear();
-        s.auth_input.set_caret(0);
-        s.auth_user.text.clear();
-        s.auth_user.set_caret(0);
+        // T-34: a submitted secret never stays in UI state.
+        clear_auth_secrets(s);
         s.auth_detail = None;
         return;
     }
@@ -5162,8 +5189,7 @@ fn submit_auth(s: &mut Ui) {
     if let Some(telegram) = s.telegram.as_ref() {
         let _ = telegram.send_auth_input(input);
     }
-    s.auth_input.text.clear();
-    s.auth_input.set_caret(0);
+    clear_auth_secrets(s);
 }
 
 // ---------------------------------------------------------------------------

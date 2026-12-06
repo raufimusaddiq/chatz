@@ -1465,43 +1465,76 @@ law tray_total_zero_counts:
 # ---------------------------------------------------------------------------
 # T-34: unread totals exclude muted and archived rooms
 # ---------------------------------------------------------------------------
-# A room's stored server unread still shows on its own row, but a muted room
-# never adds to the platform or All-chats total, and an archived room is
-# excluded from totals too. Rust counterpart: chat_core::unread_total_visible
-# (via RoomState::visible_unread_count), called from AppState::total_unread and
-# AppState::platform_unread.
+# A room's stored server unread still shows on its own row, but a live mute
+# and an archived room never add to the platform or All-chats total. A mute
+# whose end is at or before `now` has expired and counts again. Rust
+# counterpart: chat_core::unread_total_visible (via RoomState::visible_unread),
+# called from AppState::total_unread and AppState::platform_unread.
 
 type RoomUnread is Data:
-  MkRoomUnread{muted: Bool, archived: Bool, count: Nat}
+  MkRoomUnread{mute_until: Nat, archived: Bool, count: Nat}
 
-def visible_unread(room: RoomUnread) -> Nat:
+def mute_active_cmp(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      True{}
+    case _:
+      False{}
+
+def mute_active(now: Nat, mute_until: Nat) -> Bool:
+  mute_active_cmp(Nat.cmp(mute_until, now))
+
+def visible_unread_archived(archived: Bool, count: Nat) -> Nat:
+  match archived:
+    case True{}:
+      0n
+    case False{}:
+      count
+
+def visible_unread_mute(active: Bool, archived: Bool, count: Nat) -> Nat:
+  match active:
+    case True{}:
+      0n
+    case False{}:
+      visible_unread_archived(archived, count)
+
+def visible_unread(now: Nat, room: RoomUnread) -> Nat:
   match room:
-    case MkRoomUnread{muted, archived, count}:
-      match muted:
-        case True{}:
-          0n
-        case False{}:
-          match archived:
-            case True{}:
-              0n
-            case False{}:
-              count
+    case MkRoomUnread{mute_until, archived, count}:
+      visible_unread_mute(mute_active(now, mute_until), archived, count)
 
-def unread_visible_total(rooms: +List<RoomUnread>) -> Nat:
+def unread_visible_total(rooms: +List<Nat>) -> Nat:
   match rooms:
     case Nil{}:
       0n
     case Con{+head, +tail}:
-      (visible_unread(head) + unread_visible_total(tail) : Nat)
+      (head + unread_visible_total(tail) : Nat)
 
 law unread_total_excludes_muted:
-  {unread_visible_total(Con{MkRoomUnread{True{}, False{}, 5n}, Nil{}}) == 0n : Nat}
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{200n, False{}, 5n}), Nil{}}) == 0n : Nat}
+
+law unread_total_mute_expiry:
+  {unread_visible_total(Con{visible_unread(300n, MkRoomUnread{200n, False{}, 5n}), Nil{}}) == 5n : Nat}
 
 law unread_total_excludes_archived:
-  {unread_visible_total(Con{MkRoomUnread{False{}, True{}, 5n}, Nil{}}) == 0n : Nat}
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{0n, True{}, 5n}), Nil{}}) == 0n : Nat}
 
 law unread_total_keeps_unmuted:
-  {unread_visible_total(Con{MkRoomUnread{False{}, False{}, 5n}, Nil{}}) == 5n : Nat}
+  {unread_visible_total(Con{visible_unread(100n, MkRoomUnread{0n, False{}, 5n}), Nil{}}) == 5n : Nat}
+
+# A shared sign-in field must be zeroized and re-masked whenever the platform,
+# filter, screen or auth step changes, so one platform's secret can never be
+# read from another. Rust counterpart: app_ui::auth_secret_cleared, called from
+# sync_auth_context in poll.
+def auth_secret_cleared(context_changed: Bool) -> Bool:
+  match context_changed:
+    case True{}:
+      True{}
+    case False{}:
+      False{}
+
+law auth_secret_cleared_on_switch:
+  {auth_secret_cleared(True{}) == True{} : Bool}
 
 # Badge formatting is pure and total. A row badge shows at most 999 then
 # "999+"; the sidebar/All-chats badge is compact and caps at "99K+" so a

@@ -6,7 +6,7 @@ use chat_core::{
     AppAction, AppState, AuthState, MessageContent, MessageId, PeerKind, Platform, ProviderEvent,
     RoomId, SyncPhase, UnifiedMessage, advance_snapshot_watermark, compact_badge_label,
     next_unread_row, row_badge_label, snapshot_unread, snapshot_watermark_accepts, sync_complete,
-    sync_done, sync_phase_for,
+    sync_done, sync_phase_for, unread_total_visible,
 };
 use provider_telegram::{DialogSnapshot, dialog_events, display_name};
 
@@ -39,7 +39,7 @@ fn main() {
             unread: 2,
             pinned: true,
             archived: false,
-            muted: false,
+            mute_until: None,
             preview: Some(String::from("hello")),
             last_timestamp: Some(10),
         },
@@ -50,7 +50,7 @@ fn main() {
             unread: 5,
             pinned: false,
             archived: true,
-            muted: false,
+            mute_until: None,
             preview: Some(String::from("Grace: PR is up")),
             last_timestamp: Some(20),
         },
@@ -92,8 +92,11 @@ fn main() {
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 2);
     assert_eq!(app.unread_count(Platform::Telegram, &group), 5);
     // T-34: the archived room keeps its row count but adds nothing to totals.
-    assert_eq!(app.total_unread(), 2);
-    assert_eq!(app.platform_unread(Platform::Telegram), 2);
+    assert_eq!(app.total_unread(0), 2);
+    assert_eq!(app.platform_unread(Platform::Telegram, 0), 2);
+    // T-34: a mute counts until its end, then the room counts again.
+    assert_eq!(unread_total_visible(100, [(Some(200), false, 5)]), 0);
+    assert_eq!(unread_total_visible(300, [(Some(200), false, 5)]), 5);
     // Badge text: rows cap at 999+, sidebar counts stay compact and capped.
     assert_eq!(row_badge_label(999), "999");
     assert_eq!(row_badge_label(1000), "999+");
@@ -121,7 +124,7 @@ fn main() {
         unread: 2,
         pinned: true,
         archived: false,
-        muted: false,
+        mute_until: None,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(100),
@@ -151,7 +154,7 @@ fn main() {
         unread: 2,
         pinned: true,
         archived: false,
-        muted: false,
+        mute_until: None,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(105),
@@ -165,7 +168,7 @@ fn main() {
         unread: 99,
         pinned: true,
         archived: false,
-        muted: false,
+        mute_until: None,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(80),
@@ -179,7 +182,7 @@ fn main() {
         unread: 4,
         pinned: true,
         archived: false,
-        muted: false,
+        mute_until: None,
         peer_kind: PeerKind::User,
         last_preview: None,
         last_timestamp: Some(120),

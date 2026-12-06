@@ -88,15 +88,23 @@ pub enum ProviderEvent {
         unread: u32,
         pinned: bool,
         archived: bool,
-        /// T-34: the dialog is muted. Muted chats keep a grey per-row count but
-        /// never add to platform/All-chats totals.
-        #[serde(default)]
-        muted: bool,
+        /// T-34: Unix-ms end of the dialog mute, or `None` when unmuted. A
+        /// room with `mute_until > now` keeps a grey row count but adds
+        /// nothing to platform/All-chats totals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mute_until: Option<i64>,
         peer_kind: PeerKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_preview: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_timestamp: Option<i64>,
+    },
+    /// T-34: a live notification-setting change for one dialog. Only the mute
+    /// end changes; unread and archived flags are untouched.
+    DialogMuted {
+        platform: Platform,
+        room_id: RoomId,
+        mute_until: Option<i64>,
     },
     MessageReceived {
         message: UnifiedMessage,
@@ -156,6 +164,7 @@ impl ProviderEvent {
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
             | Self::DialogUpserted { platform, .. }
+            | Self::DialogMuted { platform, .. }
             | Self::SessionCookies { platform, .. }
             | Self::SidecarCrashed { platform }
             | Self::SyncProgress { platform, .. } => *platform,
