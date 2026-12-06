@@ -55,10 +55,15 @@ fn check() -> ExitCode {
 fn audit() -> Result<(), String> {
     for dark in [true, false] {
         let appearance = if dark { "dark" } else { "light" };
-        // The OS accent, and a second one: the fill maths must hold for any.
+        // The OS accent, a second one, and bright OS accents: the fill maths
+        // must hold for any.
+        let vivid = |hex: &str| rune::color::hex(hex).unwrap_or(rune::Color::WHITE);
         for (label, accent) in [
             ("os", rune::SystemAccent::DEFAULT.accent(dark)),
             ("alt", rune::tok::accent(1, dark)),
+            ("yellow", vivid("#ffcc00")),
+            ("green", vivid("#34c759")),
+            ("orange", vivid("#ff9500")),
         ] {
             let kit = theme::kit(dark, accent);
             let roles = theme::Roles::of(&kit);

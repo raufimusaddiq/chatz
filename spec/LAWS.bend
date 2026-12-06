@@ -4204,3 +4204,30 @@ law theme_preference_dark_precedence:
 law theme_preference_system_follows_os:
   for sys: Bool
   {theme_dark(PrefSystem{}, sys) == sys : Bool}
+
+# T-37 review: the settings file stores the theme as a name; a name outside
+# the known ones defaults to System instead of failing the parse and
+# quarantining the other settings. Rust counterpart:
+# chat_core::settings::theme_from_preference, called from the Settings
+# deserialiser (stored_theme).
+
+def theme_from_raw(raw: Nat) -> ThemePref:
+  match raw:
+    case 0n:
+      PrefSystem{}
+    case 1n:
+      PrefLight{}
+    case 2n:
+      PrefDark{}
+    case 3n+p:
+      PrefSystem{}
+
+law settings_theme_known_light:
+  {theme_from_raw(1n) == PrefLight{} : ThemePref}
+
+law settings_theme_known_dark:
+  {theme_from_raw(2n) == PrefDark{} : ThemePref}
+
+law settings_unknown_theme_defaults:
+  for raw: Nat
+  {theme_from_raw(3n+raw) == PrefSystem{} : ThemePref}

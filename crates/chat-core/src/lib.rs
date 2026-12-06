@@ -39,7 +39,7 @@ pub use notify::{
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
 pub use settings::{
     Settings, SettingsLoad, ThemePreference, notifications_allowed, seed_purge_needed,
-    settings_load_action, toast_body,
+    settings_load_action, theme_from_preference, toast_body,
 };
 pub use state::{
     AppState, BadgeScale, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState,

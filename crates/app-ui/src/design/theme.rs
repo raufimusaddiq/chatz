@@ -57,6 +57,7 @@ pub struct Roles {
     pub accent: Color,
     pub accent_text: Color,
     pub accent_fill: Color,
+    pub accent_link: Color,
     pub success: Color,
     pub warn: Color,
     pub warn_bg: Color,
@@ -94,6 +95,13 @@ impl Roles {
             wash(25.0)
         };
         let fill = accent_fill(c.bg_accent);
+        // The bright accent as link and ring only where it clears 3:1 on bg;
+        // the fill carries it otherwise (a yellow OS accent fails on light).
+        let accent_link = if contrast(c.bg_accent, c.page) >= 3.0 {
+            c.bg_accent
+        } else {
+            fill
+        };
         Roles {
             bg: c.page,
             surface1,
@@ -108,6 +116,7 @@ impl Roles {
             accent: c.bg_accent,
             accent_text: Color::WHITE,
             accent_fill: fill,
+            accent_link,
             success: status(150.0),
             warn,
             warn_bg,
@@ -116,7 +125,7 @@ impl Roles {
             bubble_in: c.layer_02,
             bubble_out: fill,
             badge: fill,
-            focus_ring: c.border_focus,
+            focus_ring: accent_link,
         }
     }
 }
@@ -131,14 +140,29 @@ pub fn on_accent(accent: Color) -> Color {
     }
 }
 
+/// The colour as drawn: the hex round-trip is 8-bit, so the pixel is this
+/// colour, not the float one.
+fn quantized(c: Color) -> Color {
+    rune::color::hex(&c.hex()).unwrap_or(c)
+}
+
 /// The deeper shade of `accent` that carries white ink: the chat-app accent
 /// fill (send, badge, own bubbles). Mixes toward black in linear light until
-/// white clears 4.6:1 (not 4.5, so rounding and other OS accents keep a
-/// margin) — luminance scales linearly in `t`, so one division: white needs
-/// luminance <= 0.1783 there. Works for any OS accent.
+/// the quantized colour clears 4.6:1 white (a margin over the floor, so
+/// rounding and other OS accents keep it) — luminance scales linearly in `t`,
+/// so the first guess is one division; 8-bit quantisation can round back over
+/// the cap, hence the small step-down loop. Works for any OS accent.
 pub fn accent_fill(accent: Color) -> Color {
-    let t = (1.0 - 0.1783 / accent.luminance()).max(0.0);
-    accent.mix(Color::BLACK, t)
+    let mut t = (1.0 - 0.1783 / accent.luminance()).max(0.0);
+    let mut fill = quantized(accent.mix(Color::BLACK, t));
+    for _ in 0..16 {
+        if contrast(Color::WHITE, fill) >= 4.6 {
+            return fill;
+        }
+        t = (t + 0.005).min(1.0);
+        fill = quantized(accent.mix(Color::BLACK, t));
+    }
+    fill
 }
 
 /// WCAG 2.1 contrast ratio — the same formula as rune-kit's private
@@ -149,7 +173,7 @@ pub fn contrast(a: Color, b: Color) -> f32 {
 }
 
 /// The text/background pairs the gallery shows. Every ratio must clear 4.5:1.
-pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 16] {
+pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 17] {
     [
         ("primary/bg", r.text_primary, r.bg),
         ("primary/surface1", r.text_primary, r.surface1),
@@ -159,6 +183,7 @@ pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 16] {
         ("secondary/surface1", r.text_secondary, r.surface1),
         ("muted/bg", r.text_muted, r.bg),
         ("muted/surface1", r.text_muted, r.surface1),
+        ("muted/surface3", r.text_muted, r.surface3),
         ("badge ink/accent fill", r.accent_text, r.accent_fill),
         ("bubble-in ink", r.text_primary, r.bubble_in),
         ("bubble-out ink", r.accent_text, r.bubble_out),
@@ -181,8 +206,8 @@ pub fn ring_and_brand_pairs(r: &Roles) -> [(&'static str, Color, Color); 8] {
     let (fb, fb_ink) = chip(Platform::Messenger);
     [
         ("focus ring/bg", r.focus_ring, r.bg),
-        ("accent link/bg", r.accent, r.bg),
-        ("accent link/surface2", r.accent, r.surface2),
+        ("accent link/bg", r.accent_link, r.bg),
+        ("accent link/surface2", r.accent_link, r.surface2),
         ("telegram ink/chip", tg_ink, tg),
         ("whatsapp ink/chip", wa_ink, wa),
         ("slack ink/chip", sl_ink, sl),

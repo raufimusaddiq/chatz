@@ -54,6 +54,21 @@ fn settings_roundtrip() -> Result<(), String> {
         return Err(format!("settings roundtrip: {loaded:?} != {saved:?}"));
     }
 
+    // An unknown theme name defaults to System; the other settings survive and
+    // the file is not quarantined (T-37 review).
+    std::fs::write(
+        &path,
+        br#"{"notifications":false,"previews":true,"start_minimized":false,"welcome_done":true,"demo_purged":true,"theme":"HighContrast"}"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let lenient = Settings::load(&path);
+    if lenient.theme != ThemePreference::System || !lenient.previews {
+        return Err(format!("unknown theme must default to System: {lenient:?}"));
+    }
+    if !path.exists() {
+        return Err(String::from("unknown theme quarantined the settings file"));
+    }
+
     // A corrupt file is preserved as .bad, never silently overwritten.
     std::fs::write(&path, b"not json").map_err(|error| error.to_string())?;
     let recovered = Settings::load(&path);

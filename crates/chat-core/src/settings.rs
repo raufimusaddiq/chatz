@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Which appearance the app draws (T-37). Persisted with the other settings;
 /// `System` follows the OS theme, which Rune keeps live.
@@ -32,8 +32,35 @@ pub struct Settings {
     /// The release-only demo-row cleanup already ran. Set after a successful
     /// purge so later starts skip it (T-26).
     pub demo_purged: bool,
-    /// The appearance the user chose (T-37); `System` follows the OS.
+    /// The appearance the user chose (T-37); `System` follows the OS. An
+    /// unknown stored name defaults to System instead of failing the whole
+    /// parse, so the other settings survive.
+    #[serde(default, deserialize_with = "stored_theme")]
     pub theme: ThemePreference,
+}
+
+/// Deserialises the stored theme leniently: [`theme_from_preference`] maps
+/// anything unknown to System, so only malformed JSON quarantines the file.
+fn stored_theme<'de, D>(deserializer: D) -> Result<ThemePreference, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(theme_from_preference(&raw))
+}
+
+/// Maps a stored theme name to a preference; unknown names default to
+/// System. Mirrors `theme_from_raw` in `spec/LAWS.bend`.
+///
+/// LAW: settings_theme_known_light
+/// LAW: settings_theme_known_dark
+/// LAW: settings_unknown_theme_defaults
+pub fn theme_from_preference(raw: &str) -> ThemePreference {
+    match raw {
+        "Light" => ThemePreference::Light,
+        "Dark" => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
 }
 
 impl Default for Settings {

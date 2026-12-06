@@ -163,7 +163,7 @@ fn appearance_card(s: &Gallery, kit: &Kit) -> El {
 /// Every role the app draws, as a chip plus its name and hex.
 fn swatch_column(kit: &Kit) -> El {
     let r = Roles::of(kit);
-    let entries: [(&str, Color); 20] = [
+    let entries: [(&str, Color); 21] = [
         ("bg", r.bg),
         ("surface 1", r.surface1),
         ("surface 2", r.surface2),
@@ -175,6 +175,7 @@ fn swatch_column(kit: &Kit) -> El {
         ("accent", r.accent),
         ("accent text", r.accent_text),
         ("accent fill", r.accent_fill),
+        ("accent link", r.accent_link),
         ("success", r.success),
         ("warn", r.warn),
         ("warn bg", r.warn_bg),
