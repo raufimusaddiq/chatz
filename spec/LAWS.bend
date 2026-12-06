@@ -4170,3 +4170,64 @@ law app_state_name_uses_push:
 
 law app_state_name_falls_back_to_jid:
   {app_state_name(0n, 0n, 3n) == 3n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-37: theme preference precedence
+# ---------------------------------------------------------------------------
+# The settings file stores an explicit user choice (Light/Dark) or System. An
+# explicit choice ignores the OS theme; System equals the OS theme, which Rune
+# keeps live (winit ThemeChanged -> Runtime::set_system_dark). Rust counterpart:
+# app_ui::design::theme::theme_dark, called from app_ui::design::gallery.
+
+type ThemePref is Data:
+  PrefSystem{}
+  PrefLight{}
+  PrefDark{}
+
+def theme_dark(p: ThemePref, sys: Bool) -> Bool:
+  match p:
+    case PrefSystem{}:
+      sys
+    case PrefLight{}:
+      False{}
+    case PrefDark{}:
+      True{}
+
+law theme_preference_precedence:
+  for sys: Bool
+  {theme_dark(PrefLight{}, sys) == False{} : Bool}
+
+law theme_preference_dark_precedence:
+  for sys: Bool
+  {theme_dark(PrefDark{}, sys) == True{} : Bool}
+
+law theme_preference_system_follows_os:
+  for sys: Bool
+  {theme_dark(PrefSystem{}, sys) == sys : Bool}
+
+# T-37 review: the settings file stores the theme as a name; a name outside
+# the known ones defaults to System instead of failing the parse and
+# quarantining the other settings. Rust counterpart:
+# chat_core::settings::theme_from_preference, called from the Settings
+# deserialiser (stored_theme).
+
+def theme_from_raw(raw: Nat) -> ThemePref:
+  match raw:
+    case 0n:
+      PrefSystem{}
+    case 1n:
+      PrefLight{}
+    case 2n:
+      PrefDark{}
+    case 3n+p:
+      PrefSystem{}
+
+law settings_theme_known_light:
+  {theme_from_raw(1n) == PrefLight{} : ThemePref}
+
+law settings_theme_known_dark:
+  {theme_from_raw(2n) == PrefDark{} : ThemePref}
+
+law settings_unknown_theme_defaults:
+  for raw: Nat
+  {theme_from_raw(3n+raw) == PrefSystem{} : ThemePref}

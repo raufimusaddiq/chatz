@@ -1681,3 +1681,21 @@ def Laws.app_state_name_uses_push():
 
 def Laws.app_state_name_falls_back_to_jid():
   {==}
+
+def Laws.theme_preference_precedence(sys):
+  {==}
+
+def Laws.theme_preference_dark_precedence(sys):
+  {==}
+
+def Laws.theme_preference_system_follows_os(sys):
+  {==}
+
+def Laws.settings_theme_known_light():
+  {==}
+
+def Laws.settings_theme_known_dark():
+  {==}
+
+def Laws.settings_unknown_theme_defaults(raw):
+  {==}

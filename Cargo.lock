@@ -190,6 +190,7 @@ dependencies = [
  "provider-telegram",
  "qrcodegen",
  "rune",
+ "rune-kit",
  "tokio",
  "zeroize",
 ]
@@ -4238,6 +4239,17 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8b877aa2bb055a26a9f53d7021f3afb414b2c6a0#8b877aa2bb055a26a9f53d7021f3afb414b2c6a0"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
 ]
 
 [[package]]
