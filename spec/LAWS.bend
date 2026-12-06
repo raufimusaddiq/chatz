@@ -4745,3 +4745,69 @@ def rows_after_discard(rows: Nat) -> Nat:
 
 law send_discard_drops_row:
   {rows_after_discard(1n) == 0n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-41: Feedback - bounded toast queue
+# ---------------------------------------------------------------------------
+# The toast stack shows at most MAX_VISIBLE toasts. Trimming a queue over the
+# cap dismisses from the oldest end first, so the newest toasts are the ones
+# that stay. An error toast carries no timer: it persists until dismissed
+# (close, action or the cap), while the others count down.
+# Rust counterparts: app_ui::design::feedback::bounded_trim (the trim, called
+# from ToastDeck::show) and app_ui::design::feedback::auto_closes (errors
+# persist, called from ToastDeck::show).
+
+type TQ is Data:
+  MkTQ{id: Nat}
+
+def tq_len(+qs: +List<TQ>) -> Nat:
+  match qs:
+    case Nil{}:
+      0n
+    case Con{+h, +t}:
+      (1n + tq_len(t) : Nat)
+
+# Drop the first `n` toasts — the oldest end — shrinking the tail each step.
+def tq_drop_n(+qs: +List<TQ>, n: Nat) -> +List<TQ>:
+  match qs:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      match n:
+        case 0n:
+          qs
+        case 1n+p:
+          tq_drop_n(t, p)
+
+# How many heads must go: len - cap, never below zero.
+def tq_sub_choose(r: Cmp, +a: Nat, +b: Nat) -> Nat:
+  match r:
+    case LT{}:
+      0n
+    case _:
+      (a - b : Nat)
+
+def tq_excess(+len: Nat, +cap: Nat) -> Nat:
+  tq_sub_choose(Nat.cmp(len, cap), len, cap)
+
+def tq_trim(+qs: +List<TQ>, cap: Nat) -> +List<TQ>:
+  tq_drop_n(qs, tq_excess(tq_len(qs), cap))
+
+def auto_closes(err: Bool) -> Bool:
+  match err:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def tq_four() -> +List<TQ>:
+  Con{MkTQ{1n}, Con{MkTQ{2n}, Con{MkTQ{3n}, Con{MkTQ{4n}, Nil{}}}}}
+
+def tq_three() -> +List<TQ>:
+  Con{MkTQ{2n}, Con{MkTQ{3n}, Con{MkTQ{4n}, Nil{}}}}
+
+law toast_queue_bounded:
+  {tq_trim(tq_four(), 3n) == tq_three() : +List<TQ>}
+
+law toast_errors_persist:
+  {auto_closes(True{}) == False{} : Bool}

@@ -1840,3 +1840,11 @@ def Laws.send_echo_matches_otid_missing():
 
 def Laws.send_discard_drops_row():
   {==}
+
+# T-41: Feedback - bounded toast queue.
+
+def Laws.toast_queue_bounded():
+  {==}
+
+def Laws.toast_errors_persist():
+  {==}
