@@ -85,7 +85,14 @@ fn app_data_dir() -> PathBuf {
 
 pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
     let dark = theme::theme_dark(s.settings.theme, cx.system_dark());
-    let kit = theme::kit(dark, cx.accent());
+    // System follows the OS accent (rune platform/accent.rs, live on macOS);
+    // an explicit theme pins the default one.
+    let accent = if s.settings.theme == ThemePreference::System {
+        cx.accent()
+    } else {
+        rune::SystemAccent::DEFAULT.accent(dark)
+    };
+    let kit = theme::kit(dark, accent);
     let main = col()
         .key("gallery-main")
         .w_full()
@@ -156,7 +163,7 @@ fn appearance_card(s: &Gallery, kit: &Kit) -> El {
 /// Every role the app draws, as a chip plus its name and hex.
 fn swatch_column(kit: &Kit) -> El {
     let r = Roles::of(kit);
-    let entries: [(&str, Color); 17] = [
+    let entries: [(&str, Color); 20] = [
         ("bg", r.bg),
         ("surface 1", r.surface1),
         ("surface 2", r.surface2),
@@ -167,9 +174,12 @@ fn swatch_column(kit: &Kit) -> El {
         ("text muted", r.text_muted),
         ("accent", r.accent),
         ("accent text", r.accent_text),
+        ("accent fill", r.accent_fill),
         ("success", r.success),
         ("warn", r.warn),
+        ("warn bg", r.warn_bg),
         ("danger", r.danger),
+        ("danger bg", r.danger_bg),
         ("bubble in", r.bubble_in),
         ("bubble out", r.bubble_out),
         ("badge", r.badge),
@@ -241,22 +251,25 @@ fn type_column(kit: &Kit) -> El {
 /// unread badge — every surface the roles cover.
 fn chat_card(kit: &Kit) -> El {
     let r = Roles::of(kit);
+    // Own bubbles carry white ink on the accent fill, like the chat apps.
     let bubble = |body: &str, sender: &str, time: &str, fill: Color, out: bool| {
+        let ink = if out { r.accent_text } else { kit.c.text_base };
+        let meta = if out { r.accent_text.alpha(0.8) } else { kit.c.text_muted };
         col()
             .gap(2.0)
             .padding(spacing::S2)
             .radius(theme::BUBBLE_RADIUS)
             .fill(fill)
-            .border(1.0, r.border)
-            .child(text(sender).font(kit.ty.text_xsmall_medium).color(kit.c.text_muted))
-            .child(text(body).font(kit.ty.body).color(kit.c.text_base))
+            .border(1.0, if out { r.accent_fill } else { r.border })
+            .child(text(sender).font(kit.ty.text_xsmall_medium).color(meta))
+            .child(text(body).font(kit.ty.body).color(ink))
             .child(
                 row()
                     .items_end()
                     .gap(spacing::S1)
-                    .child(text(time).font(kit.ty.text_xsmall).color(kit.c.text_muted))
+                    .child(text(time).font(kit.ty.text_xsmall).color(meta))
                     .child(if out {
-                        text("✓✓").font(kit.ty.text_xsmall).color(r.success)
+                        text("✓✓").font(kit.ty.text_xsmall).color(meta)
                     } else {
                         text("")
                     }),
@@ -287,6 +300,8 @@ fn chat_card(kit: &Kit) -> El {
                             .fill(kit.c.border_weak),
                     ),
             )
+            .child(callout(kit, r.warn, r.warn_bg, "Warning", "The sidecar restarted; missed history is being recovered."))
+            .child(callout(kit, r.danger, r.danger_bg, "Error", "WhatsApp sign-in expired; relink to reconnect."))
             .child(col().items_start().child(bubble("The list stutters when a long session scrolls.", "Mira", "10:41", r.bubble_in, false)))
             .child(col().items_end().child(bubble("Virtualising keeps layout to the viewport.", "You", "10:42", r.bubble_out, true)))
             .child(
@@ -306,6 +321,22 @@ fn chat_card(kit: &Kit) -> El {
                     .child(text("unread badge").font(kit.ty.text_xsmall).color(kit.c.text_muted)),
             ),
     )
+}
+
+/// A status callout: the status ink on its wash, so a warning reads as amber
+/// instead of a dark brown block.
+fn callout(kit: &Kit, ink: Color, wash: Color, title: &str, body: &str) -> El {
+    row()
+        .key(format!("callout-{title}"))
+        .w_full()
+        .padding(spacing::S3)
+        .radius(kit.radius.md)
+        .fill(wash)
+        .border(1.0, ink.alpha(0.35))
+        .gap(spacing::S3)
+        .center_y()
+        .child(text(title).font(kit.ty.ui_medium).color(ink))
+        .child(text(body).font(kit.ty.text_small).color(ink).grow(1.0).wrap())
 }
 
 fn platform_sidebar(s: &Gallery, kit: &Kit) -> El {

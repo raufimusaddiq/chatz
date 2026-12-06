@@ -56,9 +56,12 @@ pub struct Roles {
     pub text_muted: Color,
     pub accent: Color,
     pub accent_text: Color,
+    pub accent_fill: Color,
     pub success: Color,
     pub warn: Color,
+    pub warn_bg: Color,
     pub danger: Color,
+    pub danger_bg: Color,
     pub bubble_in: Color,
     pub bubble_out: Color,
     pub badge: Color,
@@ -72,9 +75,17 @@ impl Roles {
         let c = &kit.c;
         // The kit's status inks miss 4.5:1 on light; re-pick the lightness.
         let status = |hue: f32| oklch(if kit.dark { 0.75 } else { 0.42 }, 0.14, hue);
+        let warn = status(80.0);
+        let danger = status(25.0);
+        let surface1 = c.layer_01;
+        // Callout washes: the status ink at 8% over surface 1, so a warning
+        // card reads as amber, not as a dark brown block (T-34's callouts).
+        let warn_bg = surface1.mix(warn, 0.08);
+        let danger_bg = surface1.mix(danger, 0.08);
+        let fill = accent_fill(c.bg_accent);
         Roles {
             bg: c.page,
-            surface1: c.layer_01,
+            surface1,
             surface2: c.layer_02,
             surface3: c.layer_03,
             border: c.border_base,
@@ -84,13 +95,16 @@ impl Roles {
             // derived surfaces; a third of the way to base closes the gap.
             text_muted: c.text_muted.mix(c.text_base, 0.3),
             accent: c.bg_accent,
-            accent_text: on_accent(c.bg_accent),
+            accent_text: Color::WHITE,
+            accent_fill: fill,
             success: status(150.0),
-            warn: status(80.0),
-            danger: status(25.0),
+            warn,
+            warn_bg,
+            danger,
+            danger_bg,
             bubble_in: c.layer_02,
-            bubble_out: c.layer_02.mix(c.bg_accent, 0.16),
-            badge: c.bg_accent,
+            bubble_out: fill,
+            badge: fill,
             focus_ring: c.border_focus,
         }
     }
@@ -106,6 +120,15 @@ pub fn on_accent(accent: Color) -> Color {
     }
 }
 
+/// The deeper shade of `accent` that carries white ink: the chat-app accent
+/// fill (send, badge, own bubbles). Mixes toward black in linear light until
+/// white clears 4.5:1 — luminance scales linearly in `t`, so one division:
+/// white needs luminance <= 0.1833 there. Works for any OS accent.
+pub fn accent_fill(accent: Color) -> Color {
+    let t = (1.0 - 0.1833 / accent.luminance()).max(0.0);
+    accent.mix(Color::BLACK, t)
+}
+
 /// WCAG 2.1 contrast ratio — the same formula as rune-kit's private
 /// `contrast` (rune-kit/src/tokens/palette.rs:16).
 pub fn contrast(a: Color, b: Color) -> f32 {
@@ -114,7 +137,7 @@ pub fn contrast(a: Color, b: Color) -> f32 {
 }
 
 /// The text/background pairs the gallery shows. Every ratio must clear 4.5:1.
-pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 14] {
+pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 16] {
     [
         ("primary/bg", r.text_primary, r.bg),
         ("primary/surface1", r.text_primary, r.surface1),
@@ -124,18 +147,20 @@ pub fn text_pairs(r: &Roles) -> [(&'static str, Color, Color); 14] {
         ("secondary/surface1", r.text_secondary, r.surface1),
         ("muted/bg", r.text_muted, r.bg),
         ("muted/surface1", r.text_muted, r.surface1),
-        ("badge ink/accent", r.accent_text, r.badge),
+        ("badge ink/accent fill", r.accent_text, r.accent_fill),
         ("bubble-in ink", r.text_primary, r.bubble_in),
-        ("bubble-out ink", r.text_primary, r.bubble_out),
+        ("bubble-out ink", r.accent_text, r.bubble_out),
         ("success/bg", r.success, r.bg),
         ("warn/bg", r.warn, r.bg),
         ("danger/bg", r.danger, r.bg),
+        ("warn/callout", r.warn, r.warn_bg),
+        ("danger/callout", r.danger, r.danger_bg),
     ]
 }
 
-/// The 3:1 pairs: the focus ring over bg, and each brand chip's ink over the
-/// chip.
-pub fn ring_and_brand_pairs(r: &Roles) -> [(&'static str, Color, Color); 6] {
+/// The 3:1 pairs: the bright accent as ring/link on surfaces, and each brand
+/// chip's ink over the chip.
+pub fn ring_and_brand_pairs(r: &Roles) -> [(&'static str, Color, Color); 8] {
     let chip = |p: Platform| (brand(p), on_accent(brand(p)));
     let (tg, tg_ink) = chip(Platform::Telegram);
     let (wa, wa_ink) = chip(Platform::WhatsApp);
@@ -144,6 +169,8 @@ pub fn ring_and_brand_pairs(r: &Roles) -> [(&'static str, Color, Color); 6] {
     let (fb, fb_ink) = chip(Platform::Messenger);
     [
         ("focus ring/bg", r.focus_ring, r.bg),
+        ("accent link/bg", r.accent, r.bg),
+        ("accent link/surface2", r.accent, r.surface2),
         ("telegram ink/chip", tg_ink, tg),
         ("whatsapp ink/chip", wa_ink, wa),
         ("slack ink/chip", sl_ink, sl),

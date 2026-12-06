@@ -53,27 +53,37 @@ fn check() -> ExitCode {
 /// Every text pair at 4.5:1, the ring and chip inks at 3:1; prints the ratios
 /// for docs/design/theme-tokens.md.
 fn audit() -> Result<(), String> {
-    let accent = rune::SystemAccent::DEFAULT;
     for dark in [true, false] {
         let appearance = if dark { "dark" } else { "light" };
-        let kit = theme::kit(dark, accent.accent(dark));
-        let roles = theme::Roles::of(&kit);
-        for (name, ink, surface) in theme::text_pairs(&roles) {
-            let ratio = theme::contrast(ink, surface);
+        // The OS accent, and a second one: the fill maths must hold for any.
+        for (label, accent) in [
+            ("os", rune::SystemAccent::DEFAULT.accent(dark)),
+            ("alt", rune::tok::accent(1, dark)),
+        ] {
+            let kit = theme::kit(dark, accent);
+            let roles = theme::Roles::of(&kit);
             println!(
-                "proto_theme: {appearance} {name} {} on {} = {ratio:.2}:1",
-                ink.hex(),
-                surface.hex()
+                "proto_theme: {appearance} {label} accent {} fill {}",
+                accent.hex(),
+                theme::accent_fill(accent).hex()
             );
-            if ratio < 4.5 {
-                return Err(format!("{appearance} {name}: {ratio:.2}:1 < 4.5:1"));
+            for (name, ink, surface) in theme::text_pairs(&roles) {
+                let ratio = theme::contrast(ink, surface);
+                println!(
+                    "proto_theme: {appearance} {label} {name} {} on {} = {ratio:.2}:1",
+                    ink.hex(),
+                    surface.hex()
+                );
+                if ratio < 4.5 {
+                    return Err(format!("{appearance} {label} {name}: {ratio:.2}:1 < 4.5:1"));
+                }
             }
-        }
-        for (name, ink, surface) in theme::ring_and_brand_pairs(&roles) {
-            let ratio = theme::contrast(ink, surface);
-            println!("proto_theme: {appearance} {name} = {ratio:.2}:1");
-            if ratio < 3.0 {
-                return Err(format!("{appearance} {name}: {ratio:.2}:1 < 3:1"));
+            for (name, ink, surface) in theme::ring_and_brand_pairs(&roles) {
+                let ratio = theme::contrast(ink, surface);
+                println!("proto_theme: {appearance} {label} {name} = {ratio:.2}:1");
+                if ratio < 3.0 {
+                    return Err(format!("{appearance} {label} {name}: {ratio:.2}:1 < 3:1"));
+                }
             }
         }
     }

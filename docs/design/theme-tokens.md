@@ -69,10 +69,21 @@ Rune's demo is the visual starting point (pinned checkout
   floor — so the ring uses the opaque accent. `Cx::focus_color()` stays available
   when a later ticket wants AppKit's exact ring.
 - **Additions the kit lacks** (the only values in `Roles`): `bubble_in` (= `layer_02`),
-  `bubble_out` (= `layer_02` mixed 16% toward the accent), `badge` (= the accent,
-  its ink from `on_accent`), and the status inks — the kit's status fg misses 4.5:1
-  on light, so `Roles::of` re-picks its lightness (0.75 dark / 0.42 light at the
-  kit's hues 150/80/25).
+  `bubble_out` (= the accent fill), `badge` (= the accent fill), the callout washes
+  `warn_bg`/`danger_bg` (= the status ink at 8% over surface 1, so a warning card
+  reads as amber, not as a dark brown block), and the status inks — the kit's status
+  fg misses 4.5:1 on light, so `Roles::of` re-picks its lightness (0.75 dark /
+  0.42 light at the kit's hues 150/80/25).
+- **Accent fill vs accent:** the bright OS accent carries white at only ~3.6:1, so
+  the chat-app fills (send, badge, own bubbles) use `accent_fill`: the smallest
+  linear mix of the accent toward black whose luminance gives white >= 4.5:1
+  (`theme::accent_fill`, one division — luminance scales linearly in `t`). The
+  bright accent stays for links, the focus ring and rings on surfaces, all audited
+  at 3:1. `accent_text` is white by construction. Verified for a second accent
+  (`tok::accent(1)`, purple) in the audit: still 4.50:1.
+- **Accent source:** `Theme = System` follows the OS accent (`cx.accent()`,
+  `platform/accent.rs:57`, live on macOS); an explicit Light/Dark pins
+  `SystemAccent::DEFAULT` for that appearance.
 - **Text tiers:** primary = `text_base`; secondary = kit muted mixed 45% toward
   base; muted = kit muted mixed 30% toward base — the kit's muted clears 4.5:1 over
   the seed bg but not over the derived surfaces (4.24:1), the mix closes it.
@@ -112,13 +123,15 @@ updates live (`window/host/events.rs:381`).
 | text primary | `#eff0f2` | `#1a1c1f` |
 | text secondary | `#cdced0` | `#545558` |
 | text muted | `#c2c3c5` | `#5d5f62` |
-| accent / badge | `#0a84ff` | `#007aff` |
-| accent text | `#000000` | `#000000` |
+| accent / badge | `#0a84ff` / `#0875e3` | `#007aff` / `#0072ef` |
+| accent text | `#ffffff` | `#ffffff` |
 | success | `#65c67d` | `#00601c` |
 | warn | `#dca331` | `#733f00` |
+| warn bg (callout) | `#493820` | `#e2e2e6` |
 | danger | `#fa8880` | `#892122` |
+| danger bg (callout) | `#533130` | `#e3e2e6` |
 | bubble in | `#222325` | `#e0e2e6` |
-| bubble out | `#1f4074` | `#cfd6ea` |
+| bubble out | `#0875e3` | `#0072ef` |
 | focus ring | `#0a84ff` | `#007aff` |
 
 ## Contrast ratios (audit, `--check`)
@@ -135,14 +148,22 @@ Every text/background pair ≥ 4.5:1; ring and chip inks ≥ 3:1.
 | secondary/surface1 | 10.82 | 6.20 |
 | muted/bg | 10.55 | 5.70 |
 | muted/surface1 | 9.68 | 5.37 |
-| badge ink/accent | 5.76 | 5.23 |
+| badge ink/accent fill | 4.50 | 4.50 |
 | bubble-in ink | 13.83 | 13.21 |
-| bubble-out ink | 9.03 | 11.78 |
+| bubble-out ink (white on fill) | 4.50 | 4.50 |
 | success/bg | 8.85 | 6.87 |
 | warn/bg | 8.25 | 7.57 |
 | danger/bg | 7.90 | 8.05 |
+| warn/callout wash | 4.96 | 6.64 |
+| danger/callout wash | 4.83 | 7.05 |
 | focus ring/bg (3:1) | 5.11 | 3.55 |
+| accent link/bg (3:1) | 5.11 | 3.55 |
+| accent link/surface2 (3:1) | 4.32 | 3.10 |
 | brand inks/chips (3:1) | 4.96–14.00 | 4.96–14.00 |
+
+The audit repeats every pair with a second accent (`tok::accent(1)`, purple):
+the accent fill stays at exactly 4.50:1 and the callouts unchanged, so the fill
+maths hold for any OS accent.
 
 ## Screenshots
 
