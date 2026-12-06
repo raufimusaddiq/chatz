@@ -772,8 +772,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             ("CHATMUX_TEST_FAKE_CONNECTED", "restored_session"),
             ("CHATMUX_SYNC_HISTORY_TIMEOUT_MS", "300"),
         ],
-        None,
-        Duration::from_secs(2),
+        // Wait on the event itself, not a fixed sleep: under parallel load the
+        // Go binary can take longer to start, but 15 s is a real hang.
+        Some(SyncPhase::UpToDate),
+        Duration::from_secs(15),
     )?;
     check(
         restored_phases.contains(&SyncPhase::UpToDate),
