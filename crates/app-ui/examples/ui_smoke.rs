@@ -9,9 +9,51 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use app_ui::{Screen, SnapScreen, headless_spec_for, headless_spec_for_snap};
+use app_ui::{
+    Screen, SnapScreen, attachment_retry_check, drop_paste_file, headless_spec_for,
+    headless_spec_for_snap, sweep_pastes,
+};
 use chat_core::{Settings, ThemePreference};
 use rune::{App, Env};
+
+/// T-29 review: paste temp files live for one session (dispatch deletes them,
+/// startup sweeps the rest), and the file retry re-validates its stored path.
+fn paste_and_retry_checks() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("chatmux-t29-{}", std::process::id()));
+    let pastes = dir.join("pastes");
+    std::fs::create_dir_all(&pastes).map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("a.png"), b"a").map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("b.png"), b"bb").map_err(|error| error.to_string())?;
+    if sweep_pastes(&dir) != 2 {
+        return Err(String::from("T-29 r1: startup sweep did not clear the pastes dir"));
+    }
+    std::fs::write(pastes.join("c.png"), b"c").map_err(|error| error.to_string())?;
+    std::fs::write(dir.join("outside.png"), b"d").map_err(|error| error.to_string())?;
+    drop_paste_file(&dir, &pastes.join("c.png"));
+    drop_paste_file(&dir, &dir.join("outside.png"));
+    if pastes.join("c.png").exists() {
+        return Err(String::from("T-29 r1: paste file survived dispatch"));
+    }
+    if !dir.join("outside.png").exists() {
+        return Err(String::from("T-29 r1: foreign file was deleted"));
+    }
+    // The retry path gate: missing file, directory, over cap, and a real one.
+    if attachment_retry_check(&dir.join("gone.png"), 10).is_ok() {
+        return Err(String::from("T-29 r1: missing file accepted for retry"));
+    }
+    if attachment_retry_check(&pastes, 10).is_ok() {
+        return Err(String::from("T-29 r1: directory accepted for retry"));
+    }
+    std::fs::write(pastes.join("b.png"), b"bb").map_err(|error| error.to_string())?;
+    if attachment_retry_check(&pastes.join("b.png"), 1).is_ok() {
+        return Err(String::from("T-29 r1: over-cap file accepted for retry"));
+    }
+    if attachment_retry_check(&pastes.join("b.png"), 2).is_err() {
+        return Err(String::from("T-29 r1: in-cap file rejected for retry"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
 
 fn main() -> ExitCode {
     if let Some(screen) = snapshot_screen() {
@@ -28,6 +70,10 @@ fn main() -> ExitCode {
         }
     }
     if let Err(reason) = settings_roundtrip() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = paste_and_retry_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }

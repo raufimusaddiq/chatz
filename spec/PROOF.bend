@@ -1799,3 +1799,28 @@ def Laws.typing_throttled_within_quiet():
 
 def Laws.typing_emits_after_quiet():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 1: restored sends, local id uniqueness, echo-before-ack
+# ---------------------------------------------------------------------------
+
+def Laws.send_restored_sending_fails():
+  {==}
+
+def Laws.send_restored_settled_kept():
+  {==}
+
+def Laws.send_local_id_unique():
+  {==}
+
+def Laws.send_local_id_seq_unique():
+  {==}
+
+def Laws.send_echo_before_ack_single_row():
+  {==}
+
+def Laws.send_echo_idle_room_inserts():
+  {==}
+
+def Laws.send_echo_other_sender_inserts():
+  {==}

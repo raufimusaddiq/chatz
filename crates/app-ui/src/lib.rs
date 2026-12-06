@@ -18,16 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, CoreError, Drafts, FetchOutcome,
-    HistoryShift, MessageContent, MessageId, MessageStatus, Platform, PlatformStatus,
-    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState,
-    burst_individual, burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
-    fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
-    inbox_cmp, is_live_message, local_send_message, notifications_allowed, notify_decision,
-    notify_on_new_row, own_message_while_shifted, platform_status, relink_clears_local,
-    relink_next_auth, relink_notifies_removal, row_badge_label, seed_purge_needed,
-    send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_history_missing,
-    window_capacity,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, CoreError, Drafts, EchoDecision,
+    EchoHolds, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus, Platform,
+    PlatformStatus, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage,
+    WindowState, burst_individual, burst_summary, compact_badge_label, date_separator,
+    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
+    history_fetch_allowed, inbox_cmp, is_live_message, local_id, local_send_message,
+    notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
+    platform_status, relink_clears_local, relink_next_auth, relink_notifies_removal,
+    row_badge_label, seed_purge_needed, send_timeout_settle, toast_body, toast_preview,
+    typing_emits, whatsapp_history_missing, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -291,6 +291,11 @@ pub struct Ui {
     typing_last: Option<i64>,
     /// T-29: the message whose row is hovered; its Reply control shows.
     hovered: Option<MessageId>,
+    /// T-29 review: launch nonce for local send ids (`local-<nonce>-<n>`), so
+    /// ids stay unique across restarts.
+    launch_nonce: i64,
+    /// T-29 review: bounded echo-before-ack buffer.
+    echo_holds: EchoHolds,
 }
 
 impl std::fmt::Debug for Ui {
@@ -741,6 +746,8 @@ fn headless_init() -> Ui {
         typing: None,
         typing_last: None,
         hovered: None,
+        launch_nonce: now_ms(),
+        echo_holds: EchoHolds::default(),
     }
 }
 
@@ -810,6 +817,14 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                 .unwrap_or(MessageStatus::Sending);
             let next = send_timeout_settle(current);
             fail_send_row(s, pending.platform, &pending.room, &pending.local_id, next);
+            changed = true;
+        }
+    }
+    // T-29 review: an echoed own message whose send timed out is released as
+    // a normal message (the ack never came to merge it).
+    if !s.echo_holds.is_empty() {
+        for expired in s.echo_holds.expire(now_ms()) {
+            insert_delivered_message(s, &expired);
             changed = true;
         }
     }
@@ -889,7 +904,30 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                 });
             }
             changed = true;
+            // The ack row is the server row: its buffered echo (if any) is
+            // dropped, never inserted beside it.
+            s.echo_holds.drop_ack(message.id());
             continue;
+        }
+        // T-29 review: an own-message echo while the room has in-flight sends
+        // is held (bounded) until its SendAck arrives or the send times out,
+        // so it never inserts a second row next to the local one. Matched by
+        // server id only, never by content or room order.
+        if let ProviderEvent::MessageReceived { message } = &event {
+            let in_flight = s.pending_sends.iter().any(|pending| {
+                pending.platform == message.platform()
+                    && pending.room.as_str() == message.room_id().as_str()
+            });
+            let timeout_ms = i64::try_from(SEND_TIMEOUT.as_millis()).unwrap_or(i64::MAX);
+            let (decision, evicted) =
+                s.echo_holds.observe(message, in_flight, now_ms(), timeout_ms);
+            if let Some(evicted) = evicted {
+                insert_delivered_message(s, &evicted);
+            }
+            if decision != EchoDecision::Insert {
+                changed = true;
+                continue;
+            }
         }
         // Real-time provider events are persisted before the reducer sees them,
         // so SQLite and RAM apply the same idempotent upsert. SQLite reports
@@ -1380,6 +1418,18 @@ fn init() -> Ui {
             (None, Some(error))
         }
     };
+    // T-29 review: a crash leaves Sending rows and paste temp files behind.
+    // The launch sweep settles every unacked Sending row once; the paste
+    // sweep clears last session's temp files.
+    let mut store_error = store_error;
+    if let Some(store) = store.as_ref()
+        && let Err(error) = store.fail_restored_sending()
+    {
+        let text = format!("store restore sweep failed: {error}");
+        eprintln!("chatmux: {text}");
+        store_error = Some(text);
+    }
+    sweep_pastes(&data_dir);
 
     let mut ui = Ui {
         app,
@@ -1458,6 +1508,8 @@ fn init() -> Ui {
         typing: None,
         typing_last: None,
         hovered: None,
+        launch_nonce: now_ms(),
+        echo_holds: EchoHolds::default(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -5916,7 +5968,14 @@ fn send_from_composer(s: &mut Ui) {
         dispatched = dispatch_text_send(s, platform, room_id.clone(), body, reply.as_ref());
     }
     if let Some(attachment) = s.attachment.take() {
+        // T-29 review: a paste temp file lives for one send, success or
+        // failure; a restart sweeps the rest.
+        let owned_paste = attachment.path.starts_with(s.data_dir.join("pastes"));
+        let path = attachment.path.clone();
         dispatched = dispatch_file_send(s, platform, room_id.clone(), attachment) || dispatched;
+        if owned_paste {
+            drop_paste_file(&s.data_dir, &path);
+        }
     }
     if dispatched {
         s.composer.text.clear();
@@ -6000,6 +6059,26 @@ fn insert_local_row(s: &mut Ui, message: &UnifiedMessage) {
     });
 }
 
+/// T-29 review: insert one delivered message through the store and the
+/// reducer: the echo-release and overflow paths share it.
+fn insert_delivered_message(s: &mut Ui, message: &UnifiedMessage) {
+    let mut inserted = false;
+    if let Some(store) = s.store.as_ref() {
+        match store.upsert_message(message) {
+            Ok(is_new) => inserted = is_new,
+            Err(error) => {
+                let text = format!("store upsert failed: {error}");
+                eprintln!("chatmux: {text}");
+                s.store_error = Some(text);
+            }
+        }
+    }
+    s.app.reduce(AppAction::MessageArrived {
+        message: message.clone(),
+        is_new_row: inserted,
+    });
+}
+
 /// T-29: record the provider's request id against the local row, or fail the
 /// row at once when the command was not even enqueued. Bounded: past the cap
 /// the oldest unacked marker fails instead of leaking.
@@ -6077,10 +6156,11 @@ fn fail_platform_pending(s: &mut Ui, platform: Platform) {
     }
 }
 
-/// T-29: the client-generated local id of the next send row.
+/// T-29: the client-generated local id of the next send row. T-29 review:
+/// `local-<launch nonce>-<seq>`, unique across restarts.
 fn next_local_id(s: &mut Ui) -> MessageId {
     s.send_seq = s.send_seq.saturating_add(1);
-    MessageId::new(format!("local-{}", s.send_seq))
+    local_id(s.launch_nonce, s.send_seq)
 }
 
 /// T-29: retry a Failed row: the reducer moves it Failed -> Sending under the
@@ -6095,11 +6175,28 @@ fn retry_failed_send(s: &mut Ui, platform: Platform, room: RoomId, message_id: M
     }) else {
         return;
     };
-    s.app.reduce(AppAction::SendRetry {
+    // T-29 review: a file retry re-validates the stored path before anything
+    // moves: it must exist, be a regular file and fit the cap (metadata only,
+    // never reads the body). The row keeps its Failed status with a reason.
+    if let MessageContent::File {
+        path: Some(path),
+        name, ..
+    } = &content
+        && let Err(reason) = attachment_retry_check(Path::new(path), MAX_ATTACHMENT_BYTES)
+    {
+        s.composer_notice = Some(format!("{name}: {reason}"));
+        return;
+    }
+    // T-29 review: the dispatch rides on the reducer's transition, so a
+    // double activation (a second press while the row is already Sending)
+    // sends once.
+    if !s.app.reduce(AppAction::SendRetry {
         platform,
         room_id: room.clone(),
         message_id: message_id.clone(),
-    });
+    }) {
+        return;
+    }
     if let Some(store) = s.store.as_ref()
         && let Err(error) = store.retry_status(platform, &room, &message_id)
     {
@@ -6198,6 +6295,43 @@ fn platform_supports_files(platform: Platform) -> bool {
         platform,
         Platform::Telegram | Platform::WhatsApp | Platform::Slack
     )
+}
+
+/// T-29 review: the file retry's path gate: exists, a regular file, within
+/// the cap. Metadata only, never reads the body.
+pub fn attachment_retry_check(path: &Path, cap: u64) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Err(error) => Err(format!("file is gone ({error})")),
+        Ok(meta) if !meta.is_file() => Err(String::from("not a regular file")),
+        Ok(meta) if meta.len() > cap => Err(format!("over the {} cap", human_size(cap))),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// T-29 review: remove one paste temp file (after dispatch, success or
+/// failure).
+pub fn drop_paste_file(data_dir: &Path, path: &Path) {
+    if path.starts_with(data_dir.join("pastes"))
+        && let Err(error) = std::fs::remove_file(path)
+    {
+        eprintln!("chatmux: paste file {} not removed: {error}", path.display());
+    }
+}
+
+/// T-29 review: startup sweep of `<data>/pastes`: paste temp files only live
+/// for one session. Returns how many files it removed.
+pub fn sweep_pastes(data_dir: &Path) -> usize {
+    let dir = data_dir.join("pastes");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
 }
 
 /// L4: every send takes its capability token from AppState, so no platform can

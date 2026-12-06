@@ -464,6 +464,24 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
         Ok(())
     }
 
+    /// T-29 review: the launch sweep. A Sending row restored from a crash was
+    /// never acked, so once at startup it becomes Failed; every settled status
+    /// survives. The SQL CASE mirrors `send_restored_settle` in
+    /// `spec/LAWS.bend`. Returns how many rows it swept (SQLite counts every
+    /// matched row, settled or not).
+    ///
+    /// LAW: send_restored_sending_fails
+    /// LAW: send_restored_settled_kept
+    pub fn fail_restored_sending(&self) -> Result<usize, CoreError> {
+        self.conn
+            .execute(
+                "UPDATE messages SET status = CASE status \
+                 WHEN 'sending' THEN 'failed' ELSE status END",
+                [],
+            )
+            .map_err(store_err)
+    }
+
     /// Number of rows for one platform room. Used by the store smoke check.
     pub fn message_count(&self, platform: Platform, room_id: &RoomId) -> Result<u32, CoreError> {
         let count: i64 = self

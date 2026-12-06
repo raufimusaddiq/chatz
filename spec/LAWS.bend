@@ -4606,3 +4606,84 @@ law typing_throttled_within_quiet:
 
 law typing_emits_after_quiet:
   {typing_emits(True{}, 12n, 9n, 3n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 1: restored sends, local id uniqueness, echo-before-ack
+# ---------------------------------------------------------------------------
+# A Sending row that survives a restart was never acked: once, at launch, it
+# becomes Failed in SQLite (and therefore in RAM too). Mirrors
+# `Store::fail_restored_sending`.
+
+def send_restored_settle(status: MsgStatus) -> MsgStatus:
+  match status:
+    case Sending{}:
+      Failed{}
+    case _:
+      status
+
+law send_restored_sending_fails:
+  {send_restored_settle(Sending{}) == Failed{} : MsgStatus}
+
+law send_restored_settled_kept:
+  {send_restored_settle(Read{}) == Read{} : MsgStatus}
+
+# Local send ids: `local-<launch>-<seq>`. The launch nonce makes ids unique
+# across restarts; the sequence makes them unique within a launch. Mirrors
+# `local_id`.
+
+type LocalId is Data:
+  MkLocalId{launch: Nat, n: Nat}
+
+def local_id(launch: Nat, n: Nat) -> LocalId:
+  MkLocalId{launch, n}
+
+def local_id_cmp_seq(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def local_id_cmp_launch(r: Cmp, an: Nat, bn: Nat) -> Bool:
+  match r:
+    case EQ{}:
+      local_id_cmp_seq(Nat.cmp(an, bn))
+    case _:
+      False{}
+
+def local_id_same(a: LocalId, b: LocalId) -> Bool:
+  match a:
+    case MkLocalId{al, an}:
+      match b:
+        case MkLocalId{bl, bn}:
+          local_id_cmp_launch(Nat.cmp(al, bl), an, bn)
+
+law send_local_id_unique:
+  {local_id_same(local_id(1n, 0n), local_id(2n, 7n)) == False{} : Bool}
+
+law send_local_id_seq_unique:
+  {local_id_same(local_id(5n, 1n), local_id(5n, 2n)) == False{} : Bool}
+
+# Echo-before-ack: an own-message echo while the room has in-flight sends is
+# held (bounded) until its SendAck arrives or the send times out, so the room
+# never shows the echo next to the local row. Mirrors `EchoHolds::echo_holds`.
+
+def echo_holds(from_me: Bool, in_flight: Bool) -> Bool:
+  match from_me:
+    case False{}:
+      False{}
+    case True{}:
+      match in_flight:
+        case False{}:
+          False{}
+        case True{}:
+          True{}
+
+law send_echo_before_ack_single_row:
+  {echo_holds(True{}, True{}) == True{} : Bool}
+
+law send_echo_idle_room_inserts:
+  {echo_holds(True{}, False{}) == False{} : Bool}
+
+law send_echo_other_sender_inserts:
+  {echo_holds(False{}, True{}) == False{} : Bool}

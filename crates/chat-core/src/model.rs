@@ -369,6 +369,17 @@ impl UnifiedMessage {
     }
 }
 
+/// T-29 review: the local send id: `local-<launch nonce>-<seq>`. The launch
+/// nonce (wall clock at startup) keeps ids unique across restarts; the
+/// sequence keeps them unique within a launch, so a fresh id never equals a
+/// persisted one. Mirrors `local_id` in `spec/LAWS.bend`.
+///
+/// LAW: send_local_id_unique
+/// LAW: send_local_id_seq_unique
+pub fn local_id(launch: i64, seq: u64) -> MessageId {
+    MessageId::new(format!("local-{launch}-{seq}"))
+}
+
 /// The status a fresh local send row starts with: Sending. Mirrors
 /// `send_row_start` in `spec/LAWS.bend`.
 ///

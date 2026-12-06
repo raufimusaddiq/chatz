@@ -7,7 +7,7 @@
 //! platform, so same-named rooms on two networks never merge.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::auth::{can_send, next_auth};
 use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
@@ -581,6 +581,111 @@ pub fn typing_emits(has_last: bool, now_ms: i64, last_ms: i64, quiet_ms: i64) ->
     !has_last || now_ms.saturating_sub(last_ms) >= quiet_ms
 }
 
+/// T-29 review: bounded echo buffer cap. Past it the oldest held echo is
+/// released as a normal message, so the buffer can never grow without bound.
+pub const ECHO_HOLD_CAP: usize = 32;
+
+/// T-29 review: what `EchoHolds::observe` decided about one incoming echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoDecision {
+    /// Held: the room has in-flight sends; the echo waits for its SendAck.
+    Hold,
+    /// A redelivery of an echo already held: dropped, never a second row.
+    Drop,
+    /// The normal path: insert the echo now.
+    Insert,
+}
+
+/// One held own-message echo, keyed by its server id.
+#[derive(Debug, Clone)]
+struct EchoHold {
+    server_id: MessageId,
+    message: UnifiedMessage,
+    deadline: i64,
+}
+
+/// T-29 review: the bounded echo-before-ack buffer. An own-message echo
+/// arriving while its room has in-flight sends is held here instead of
+/// inserting a second row next to the local one; the SendAck for its server
+/// id drops it (the ack row is the server row), and a hold that outlives the
+/// send timeout is released as a normal message. Never matched by content or
+/// room order, only by server id.
+#[derive(Debug, Default)]
+pub struct EchoHolds {
+    holds: VecDeque<EchoHold>,
+}
+
+impl EchoHolds {
+    /// T-29 review: whether an own-message echo is held back: exactly while
+    /// it is from me and its room has in-flight sends. Mirrors `echo_holds`
+    /// in `spec/LAWS.bend`.
+    ///
+    /// LAW: send_echo_before_ack_single_row
+    /// LAW: send_echo_idle_room_inserts
+    /// LAW: send_echo_other_sender_inserts
+    pub fn echo_holds(is_from_me: bool, in_flight: bool) -> bool {
+        is_from_me && in_flight
+    }
+
+    /// Decide one incoming echo. `Insert` means the normal path; `Hold` and
+    /// `Drop` mean the caller skips insertion. The second element is an echo
+    /// released by the bounded-cap overflow, which the caller inserts as a
+    /// normal message.
+    pub fn observe(
+        &mut self,
+        message: &UnifiedMessage,
+        in_flight: bool,
+        now: i64,
+        timeout_ms: i64,
+    ) -> (EchoDecision, Option<UnifiedMessage>) {
+        if !Self::echo_holds(message.is_from_me(), in_flight) {
+            return (EchoDecision::Insert, None);
+        }
+        if self
+            .holds
+            .iter()
+            .any(|hold| hold.server_id == *message.id())
+        {
+            return (EchoDecision::Drop, None);
+        }
+        let evicted = if self.holds.len() >= ECHO_HOLD_CAP {
+            self.holds.pop_front()
+        } else {
+            None
+        };
+        self.holds.push_back(EchoHold {
+            server_id: message.id().clone(),
+            message: message.clone(),
+            deadline: now.saturating_add(timeout_ms),
+        });
+        (EchoDecision::Hold, evicted.map(|hold| hold.message))
+    }
+
+    /// The holds whose send timed out: released for the normal path.
+    pub fn expire(&mut self, now: i64) -> Vec<UnifiedMessage> {
+        let mut expired = Vec::new();
+        self.holds.retain(|hold| {
+            if hold.deadline <= now {
+                expired.push(hold.message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// The SendAck for `server_id` landed: its buffered echo is dropped, the
+    /// ack row is the server row.
+    pub fn drop_ack(&mut self, server_id: &MessageId) {
+        self.holds.retain(|hold| hold.server_id != *server_id);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.holds.is_empty()
+    }
+}
+
 /// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
 ///
 /// LAW: unread_reset_is_zero
@@ -857,14 +962,22 @@ impl RoomState {
 
     /// T-29: retry a Failed row in place: the status moves Failed -> Sending
     /// and the row keeps its id and key, so a retry never adds a second row.
+    /// Returns whether it transitioned, so a double activation (a second
+    /// press while the row is already Sending) dispatches nothing.
     ///
     /// LAW: retry_reuses_row
-    pub(crate) fn retry_send(&mut self, id: &MessageId) {
-        if let Some(timestamp) = self.index.get(id).copied()
-            && let Some(message) = self.messages.get_mut(&(timestamp, id.clone()))
-        {
-            message.retry();
+    pub(crate) fn retry_send(&mut self, id: &MessageId) -> bool {
+        let Some(timestamp) = self.index.get(id).copied() else {
+            return false;
+        };
+        let Some(message) = self.messages.get_mut(&(timestamp, id.clone())) else {
+            return false;
+        };
+        if message.status() != MessageStatus::Failed {
+            return false;
         }
+        message.retry();
+        true
     }
 
     /// L3: reset is a floor at zero; `u32` cannot go negative.
@@ -1130,16 +1243,18 @@ impl AppState {
                 false
             }
             // T-29: Failed -> Sending on the same row; the UI re-dispatches
-            // the send with a fresh request id.
+            // the send with a fresh request id. The result is the transition
+            // itself, so a double activation dispatches once.
             AppAction::SendRetry {
                 platform,
                 room_id,
                 message_id,
             } => {
                 if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
-                    room.retry_send(&message_id);
+                    room.retry_send(&message_id)
+                } else {
+                    false
                 }
-                false
             }
             AppAction::HistoryLoaded {
                 platform,
