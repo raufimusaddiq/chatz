@@ -584,12 +584,16 @@ impl SyncWatch {
         self.connected_at.store(0, Ordering::Relaxed);
         self.fresh_pairing.store(false, Ordering::Relaxed);
         self.last_chunk.store(0, Ordering::Relaxed);
-        self.finished.store(false, Ordering::Relaxed);
+        // Mark the session finished so the watchdog cannot emit a stale
+        // UpToDate/Error after the child is gone. The next Connected resets it.
+        self.finished.store(true, Ordering::Relaxed);
     }
 
     fn observe(&self, phase: SyncPhase, done: u32, total: Option<u32>) {
         match phase {
             SyncPhase::Syncing => {
+                // A new chunk starts (or resumes) a session's quiet window.
+                self.finished.store(false, Ordering::Relaxed);
                 self.last_chunk.store(now_ms(), Ordering::Relaxed);
                 let done = i64::from(done);
                 if done > self.done.load(Ordering::Relaxed) {
@@ -1625,6 +1629,12 @@ impl Supervisor {
     }
 
     fn emit_crash(&mut self, auth: &mut AuthState) {
+        // Stop the history watchdog before the crash event: a stale timer must
+        // never mark this dead session UpToDate or Error. Every spawn/pipe/
+        // process-failure path funnels through here.
+        if let Some(watch) = self.sync_watch.as_ref() {
+            watch.disconnected();
+        }
         // The auth transition mirrors `wa_crash_disconnects` /
         // `ig_crash_disconnects`; SidecarCrashed is the L5 fault signal the core
         // reducer handles.

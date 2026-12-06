@@ -43,6 +43,16 @@ fn history_unread(current: u32) -> u32 {
     current
 }
 
+/// A sync report is meaningful only while the platform is authenticated. A
+/// late watchdog event from a disconnected/crashed session is ignored, so it
+/// can never mark a dead session "Up to date". Mirrors
+/// `sync_progress_allowed` in `spec/LAWS.bend`.
+///
+/// LAW: sync_progress_requires_connected
+pub fn sync_progress_allowed(auth: AuthState) -> bool {
+    matches!(auth, AuthState::Connected)
+}
+
 /// How one platform's history sync may move. A session advances Connecting ->
 /// Syncing -> UpToDate and never back; Error is reachable from any phase and is
 /// terminal for that session. Mirrors `next_sync_phase` in `spec/LAWS.bend`.
@@ -613,7 +623,11 @@ impl AppState {
                 done,
                 total,
             } => {
-                self.apply_sync_progress(platform, phase, done, total);
+                // A stale watchdog report for a crashed/disconnected session
+                // must not resurrect its sync state.
+                if sync_progress_allowed(self.auth_state(platform)) {
+                    self.apply_sync_progress(platform, phase, done, total);
+                }
                 false
             }
             ProviderEvent::RoomUpserted { room } => {

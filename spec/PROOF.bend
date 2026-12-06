@@ -1227,6 +1227,29 @@ def Laws.sync_error_from_any(curr):
 def Laws.sync_error_terminal():
   {==}
 
+def Laws.sync_progress_requires_connected(auth):
+  match auth:
+    case Laws.Disconnected{}:
+      {==}
+    case Laws.WaitingForQr{}:
+      {==}
+    case Laws.WaitingForPhone{}:
+      {==}
+    case Laws.WaitingForUsername{}:
+      {==}
+    case Laws.WaitingForCode{}:
+      {==}
+    case Laws.WaitingForPassword{}:
+      {==}
+    case Laws.WaitingForCookies{}:
+      {==}
+    case Laws.Submitting{}:
+      {==}
+    case Laws.Connected{}:
+      {==}
+    case Laws.Error{}:
+      {==}
+
 def Laws.sync_history_never_unread(curr):
   {==}
 

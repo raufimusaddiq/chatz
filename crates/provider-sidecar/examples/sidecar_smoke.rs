@@ -238,6 +238,82 @@ fn collect_sync_phases(
     Ok(phases)
 }
 
+/// Terminate a session mid-Syncing through the crash path. `emit_crash` must
+/// stop the history watchdog before it sends SidecarCrashed, so no stale
+/// UpToDate/Error can arrive for the dead session.
+fn terminate_mid_sync_has_no_stale_progress(
+    binary: &Path,
+    data_dir: &Path,
+    env: &[(&str, &str)],
+    quiet: Duration,
+) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(data_dir)?;
+    let (event_tx, mut event_rx) = mpsc::channel::<ProviderEvent>(256);
+    let mut config = SidecarConfig::new(binary.to_path_buf(), data_dir.to_path_buf());
+    config.env.push((
+        OsString::from("CHATMUX_TEST_NO_NETWORK"),
+        OsString::from("1"),
+    ));
+    for (key, value) in env {
+        config.env.push((OsString::from(*key), OsString::from(*value)));
+    }
+    let provider = spawn(config, event_tx, Arc::new(|| {}))?;
+    provider.start(data_dir)?;
+
+    // Wait for the fixture to be mid-sync (Syncing, no UpToDate).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_syncing = false;
+    while Instant::now() < deadline && !saw_syncing {
+        while let Ok(event) = event_rx.try_recv() {
+            if let ProviderEvent::SyncProgress {
+                phase: SyncPhase::Syncing,
+                ..
+            } = event
+            {
+                saw_syncing = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(saw_syncing, "terminate-mid-sync test never reached Syncing")?;
+
+    // Stop is terminal, so the stale timer cannot be confused with a restart.
+    provider.stop();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut crashed = false;
+    while Instant::now() < deadline && !crashed {
+        while let Ok(event) = event_rx.try_recv() {
+            if let ProviderEvent::SidecarCrashed { .. } = event {
+                crashed = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(crashed, "terminating mid-sync never emitted SidecarCrashed")?;
+
+    // A buggy watchdog fires `quiet` after the last chunk. The supervisor is
+    // Stopped, so anything in this window is stale.
+    let stale_deadline = Instant::now() + quiet + Duration::from_millis(200);
+    let mut stale: Option<SyncPhase> = None;
+    while Instant::now() < stale_deadline {
+        while let Ok(event) = event_rx.try_recv() {
+            if let ProviderEvent::SyncProgress { phase, .. } = event {
+                stale = Some(phase);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    check(
+        stale.is_none(),
+        &format!("stale SyncProgress after crash: {stale:?}"),
+    )?;
+    check(
+        provider.phase() == SidecarPhase::Stopped,
+        "terminate mid-sync did not reach Stopped",
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -281,6 +357,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.env.push((
         OsString::from("CHATMUX_TEST_HISTORY_FIXTURE"),
         fixture.into_os_string(),
+    ));
+    // This fixture models a fresh pairing, so the core accepts its progress.
+    config.env.push((
+        OsString::from("CHATMUX_TEST_FAKE_CONNECTED"),
+        OsString::from("pair_success"),
     ));
     let provider = spawn(config, event_tx, Arc::new(|| {}))?;
     provider.start(&data_dir)?;
@@ -573,6 +654,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         error_phases.contains(&SyncPhase::Connecting),
         "no-history watchdog did not emit Connecting first",
+    )?;
+
+    // T-24 fix: terminating mid-Syncing must stop the watchdog before the
+    // crash event, so a dead session cannot become UpToDate later.
+    terminate_mid_sync_has_no_stale_progress(
+        &binary,
+        &temp.join("crash-data"),
+        &[
+            ("CHATMUX_TEST_FAKE_CONNECTED", "pair_success"),
+            ("CHATMUX_TEST_HISTORY_FIXTURE", partial_fixture_text),
+            ("CHATMUX_SYNC_QUIET_MS", "500"),
+            ("CHATMUX_SYNC_HISTORY_TIMEOUT_MS", "10000"),
+        ],
+        Duration::from_millis(500),
     )?;
 
     let _ = WhatsAppMark;

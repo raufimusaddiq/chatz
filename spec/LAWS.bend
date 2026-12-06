@@ -2903,6 +2903,23 @@ law sync_error_from_any:
 law sync_error_terminal:
   {next_sync_phase(SyncFailed{}, SyncSyncing{}) == SyncFailed{} : SyncPhase}
 
+# A sync report is accepted only while the platform is authenticated. A stale
+# watchdog event from a crashed/disconnected session is ignored, so it can
+# never mark a dead session UpToDate. Rust counterpart:
+# chat_core::state::sync_progress_allowed, called from
+# AppState::reduce_event for ProviderEvent::SyncProgress.
+
+def sync_progress_allowed(auth: AuthState) -> Bool:
+  match auth:
+    case Connected{}:
+      True{}
+    case _:
+      False{}
+
+law sync_progress_requires_connected:
+  for auth: AuthState
+  {sync_progress_allowed(auth) == auth_is_connected(auth) : Bool}
+
 # Backfill safety: a history-sync message is stored for paging but never bumps
 # unread and never raises a toast. Rust counterparts: chat_core::state::
 # history_unread, called from RoomState::apply_history, and
