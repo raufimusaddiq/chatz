@@ -19,7 +19,7 @@ use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed,
+    burst_summary, exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, inbox_cmp,
     is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
     own_message_while_shifted, platform_status, seed_purge_needed, toast_body, toast_preview,
     window_capacity,
@@ -51,6 +51,12 @@ const HISTORY_PAGE: u32 = 50;
 
 /// Backstop for a provider fetch that never reports done.
 const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Live search runs this long after the last keystroke.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// One day in milliseconds, for relative timestamps.
+const DAY_MS: i64 = 86_400_000;
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
 /// one thing (T-16, BLUEPRINT 8C.4). `provider-sidecar` extracts and
@@ -110,6 +116,8 @@ pub struct Ui {
     slack_auth_detail: Option<String>,
     active: Platform,
     selected: Option<(Platform, RoomId)>,
+    /// Sidebar filter: `None` is the unified "All chats" inbox.
+    filter: Option<Platform>,
     /// Global search box and the page it last loaded.
     search: TextEdit,
     search_query: String,
@@ -117,11 +125,15 @@ pub struct Ui {
     search_offset: u32,
     search_done: bool,
     search_error: Option<String>,
+    /// When the debounced live search should run.
+    search_due: Option<Instant>,
     /// Muted rooms are silent; the tray can flip this while the window is away.
     muted: bool,
     /// Rooms the demo seed marks as muted. Empty outside the debug dataset;
     /// only a glyph in the room row reads it.
     muted_rooms: BTreeSet<(Platform, RoomId)>,
+    /// Pinned rooms sort to the top of the inbox. Empty outside the demo seed.
+    pinned_rooms: BTreeSet<(Platform, RoomId)>,
     /// Per-platform live watermark: app start or the latest connect. Messages
     /// at/after it are live; old sync/replay is backfill and never toasts.
     live_since: BTreeMap<Platform, i64>,
@@ -343,14 +355,17 @@ fn headless_init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected,
+        filter: None,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
         search_offset: 0,
         search_done: true,
         search_error: None,
+        search_due: None,
         muted: false,
         muted_rooms: demo_muted_rooms(),
+        pinned_rooms: demo_pinned_rooms(),
         live_since: BTreeMap::new(),
         window: None,
         tray: None,
@@ -385,6 +400,17 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
         .collect();
     for key in expired {
         changed = resolve_older_fetch(s, &key, FetchOutcome::Timeout, 0) || changed;
+    }
+    // Live search: run once the debounce elapses, never inside `view`.
+    if let Some(due) = s.search_due {
+        if Instant::now() >= due {
+            s.search_due = None;
+            run_search(s);
+            changed = true;
+        } else {
+            // Keep frames coming until the deadline is reached.
+            changed = true;
+        }
     }
     while let Ok(event) = s.events.try_recv() {
         // Real-time provider events are persisted before the reducer sees them,
@@ -573,7 +599,17 @@ fn poll(s: &mut Ui, _now: f64, _tx: &mut Tx) -> bool {
             && notify_on_new_row(
                 notifications_allowed(
                     s.settings.notifications,
-                    notify_decision(message.is_from_me(), active, s.muted, live, is_new),
+                    notify_decision(
+                        message.is_from_me(),
+                        active,
+                        s.muted
+                            || s.muted_rooms.contains(&(
+                                message.platform(),
+                                message.room_id().clone(),
+                            )),
+                        live,
+                        is_new,
+                    ),
                 ),
                 is_new,
             )
@@ -740,14 +776,17 @@ fn init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected: None,
+        filter: None,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
         search_offset: 0,
         search_done: true,
         search_error: None,
+        search_due: None,
         muted: false,
         muted_rooms: BTreeSet::new(),
+        pinned_rooms: BTreeSet::new(),
         live_since: BTreeMap::new(),
         window: None,
         tray: None,
@@ -1351,7 +1390,7 @@ fn now_ms() -> i64 {
 fn seed_state() -> AppState {
     #[cfg(debug_assertions)]
     {
-        demo::seed_state()
+        demo::seed_state(now_ms())
     }
     #[cfg(not(debug_assertions))]
     {
@@ -1364,6 +1403,18 @@ fn demo_muted_rooms() -> BTreeSet<(Platform, RoomId)> {
     #[cfg(debug_assertions)]
     {
         demo::muted_rooms()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        BTreeSet::new()
+    }
+}
+
+/// Pinned demo rooms are a screenshot detail; production has none.
+fn demo_pinned_rooms() -> BTreeSet<(Platform, RoomId)> {
+    #[cfg(debug_assertions)]
+    {
+        demo::pinned_rooms()
     }
     #[cfg(not(debug_assertions))]
     {
@@ -2177,7 +2228,7 @@ fn laws_proven() -> usize {
 fn platform_sidebar(s: &Ui, t: Theme) -> El {
     let mut sidebar = col()
         .key("platforms")
-        .w(184.0)
+        .w(188.0)
         .h_full()
         .px(space::S3)
         .py(16.0)
@@ -2190,74 +2241,9 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
             .center_y()
             .child(text("ChatMux").font(type_::TITLE).color(t.text)),
     );
-    for platform in [
-        Platform::Telegram,
-        Platform::WhatsApp,
-        Platform::Instagram,
-        Platform::Messenger,
-        Platform::Slack,
-    ] {
-        let active = s.active == platform;
-        let sync = s.app.sync_state(platform);
-        let status = platform_status(s.app.auth_state(platform), sync.map(|sync| sync.phase()));
-        let tooltip = status_tooltip(platform, status, sync);
-        sidebar = sidebar.child(
-            col()
-                .key(format!("platform-{}", platform.as_str()))
-                .w_full()
-                // Hover tooltip plus its accessible description.
-                .help(tooltip)
-                .px(space::S2)
-                .py(5.0)
-                .gap(1.0)
-                .radius(radius::MD)
-                .fill(if active { t.hover } else { t.card.alpha(0.0) })
-                .hover(t.hover)
-                .on_press(move |s: &mut Ui| match first_room(&s.app, platform) {
-                    Some((platform, room_id)) => open_room(s, platform, room_id),
-                    None => {
-                        s.active = platform;
-                        s.selected = None;
-                        s.screen = Screen::Main;
-                        if platform == Platform::WhatsApp {
-                            ensure_whatsapp(s);
-                        }
-                        if platform == Platform::Instagram {
-                            ensure_instagram(s);
-                        }
-                        if platform == Platform::Messenger {
-                            ensure_messenger(s);
-                        }
-                    }
-                })
-                .child(
-                    row()
-                        .key(format!("platform-name-{}", platform.as_str()))
-                        .h(20.0)
-                        .gap(space::S2)
-                        .center_y()
-                        .child(
-                            el().size(8.0, 8.0)
-                                .radius(4.0)
-                                .fill(status_color(status, t)),
-                        )
-                        .child(
-                            text(platform_label(platform))
-                                .font(type_::BODY)
-                                .color(if active { t.text } else { t.text_secondary }),
-                        ),
-                )
-                .child(
-                    row()
-                        .key(format!("status-{}", platform.as_str()))
-                        .px(16.0)
-                        .child(
-                            text(status_text(status, sync))
-                                .font(TextStyle::new(9.5, 450.0))
-                                .color(status_color(status, t)),
-                        ),
-                ),
-        );
+    sidebar = sidebar.child(all_chats_filter(s, t));
+    for platform in ALL_PLATFORMS {
+        sidebar = sidebar.child(platform_filter(s, t, platform));
     }
     sidebar = sidebar.child(el().grow(1.0));
     sidebar.child(
@@ -2276,16 +2262,168 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
     )
 }
 
-fn room_list(s: &Ui, t: Theme) -> El {
-    let rooms: Vec<Room> = s
+/// The unified inbox row. `None` filter means every platform, newest first.
+fn all_chats_filter(s: &Ui, t: Theme) -> El {
+    let active = s.filter.is_none();
+    let unread = s.app.total_unread();
+    row()
+        .key("filter-all")
+        .role("button")
+        .label("All chats")
+        .w_full()
+        .h(34.0)
+        .px(space::S2)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::MD)
+        .fill(if active { t.hover } else { t.card.alpha(0.0) })
+        .hover(t.hover)
+        .on_press(|s: &mut Ui| select_filter(s, None))
+        .child(
+            text("All chats")
+                .font(type_::BODY)
+                .color(if active { t.text } else { t.text_secondary })
+                .grow(1.0),
+        )
+        .child(unread_badge(unread, t))
+}
+
+/// One platform filter: name, unread count and the T-26 status line.
+fn platform_filter(s: &Ui, t: Theme, platform: Platform) -> El {
+    let active = s.filter == Some(platform);
+    let sync = s.app.sync_state(platform);
+    let status = platform_status(s.app.auth_state(platform), sync.map(|sync| sync.phase()));
+    let tooltip = status_tooltip(platform, status, sync);
+    let unread = platform_unread(&s.app, platform);
+    col()
+        .key(format!("platform-{}", platform.as_str()))
+        .w_full()
+        .help(tooltip)
+        .px(space::S2)
+        .py(5.0)
+        .gap(1.0)
+        .radius(radius::MD)
+        .fill(if active { t.hover } else { t.card.alpha(0.0) })
+        .hover(t.hover)
+        .on_press(move |s: &mut Ui| select_filter(s, Some(platform)))
+        .child(
+            row()
+                .key(format!("platform-name-{}", platform.as_str()))
+                .h(20.0)
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    el().size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(status_color(status, t)),
+                )
+                .child(
+                    text(platform_label(platform))
+                        .font(type_::BODY)
+                        .color(if active { t.text } else { t.text_secondary })
+                        .grow(1.0),
+                )
+                .child(unread_badge(unread, t)),
+        )
+        .child(
+            row()
+                .key(format!("status-{}", platform.as_str()))
+                .px(16.0)
+                .child(
+                    text(status_text(status, sync))
+                        .font(TextStyle::new(9.5, 450.0))
+                        .color(status_color(status, t)),
+                ),
+        )
+}
+
+fn select_filter(s: &mut Ui, filter: Option<Platform>) {
+    s.filter = filter;
+    let Some(platform) = filter else {
+        return;
+    };
+    s.screen = Screen::Main;
+    s.active = platform;
+    match first_room(&s.app, platform) {
+        Some((platform, room_id)) => open_room(s, platform, room_id),
+        None => s.selected = None,
+    }
+    match platform {
+        Platform::WhatsApp => ensure_whatsapp(s),
+        Platform::Instagram => ensure_instagram(s),
+        Platform::Messenger => ensure_messenger(s),
+        Platform::Telegram | Platform::Slack => {}
+    }
+}
+
+fn platform_unread(app: &AppState, platform: Platform) -> u32 {
+    app.rooms()
+        .filter(|room| room.platform == platform)
+        .fold(0_u32, |sum, room| {
+            sum.saturating_add(app.unread_count(room.platform, &room.id))
+        })
+}
+
+/// One inbox row, already resolved to everything the row draws.
+struct InboxEntry {
+    room: Room,
+    last_ts: i64,
+    last_id: String,
+    preview: String,
+    unread: u32,
+    pinned: bool,
+    muted: bool,
+}
+
+fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
+    let mut entries: Vec<InboxEntry> = s
         .app
         .rooms()
-        .filter(|room| room.platform == s.active)
-        .cloned()
+        .filter(|room| s.filter.is_none_or(|platform| room.platform == platform))
+        .map(|room| {
+            let last = s
+                .app
+                .room(room.platform, &room.id)
+                .and_then(|state| state.messages().last());
+            let (last_ts, last_id, preview) = match last {
+                Some(message) => (
+                    message.timestamp(),
+                    message.id().to_string(),
+                    room_preview(message),
+                ),
+                None => (i64::MIN, String::new(), String::from("No messages yet")),
+            };
+            InboxEntry {
+                room: room.clone(),
+                last_ts,
+                last_id,
+                preview,
+                unread: s.app.unread_count(room.platform, &room.id),
+                pinned: s.pinned_rooms.contains(&(room.platform, room.id.clone())),
+                muted: s.muted_rooms.contains(&(room.platform, room.id.clone())),
+            }
+        })
         .collect();
+    // LAW: inbox_pinned_first / inbox_newest_first / inbox_id_tiebreak
+    entries.sort_by(|a, b| {
+        inbox_cmp(
+            a.pinned,
+            a.last_ts,
+            &a.last_id,
+            b.pinned,
+            b.last_ts,
+            &b.last_id,
+        )
+    });
+    entries
+}
+
+fn room_list(s: &Ui, t: Theme) -> El {
+    let entries = inbox_entries(s);
+    let title = s.filter.map_or("All chats", platform_label);
     let mut list = col()
         .key("rooms")
-        .w(272.0)
+        .w(304.0)
         .h_full()
         .fill(t.card.alpha(0.35))
         .child(
@@ -2295,31 +2433,35 @@ fn room_list(s: &Ui, t: Theme) -> El {
                 .px(16.0)
                 .py(16.0)
                 .gap(2.0)
+                .child(text(title).font(type_::TITLE).color(t.text))
                 .child(
-                    text(platform_label(s.active))
-                        .font(type_::TITLE)
-                        .color(t.text),
-                )
-                .child(
-                    text(format!("{} rooms", rooms.len()))
+                    text(format!("{} chats", entries.len()))
                         .font(type_::LABEL)
                         .color(t.text_secondary),
                 ),
         );
     list = list.child(search_box(s, t));
+    let nav: Vec<(Platform, RoomId)> = entries
+        .iter()
+        .map(|entry| (entry.room.platform, entry.room.id.clone()))
+        .collect();
     let body = if !s.search_query.is_empty() {
         search_results(s, t)
-    } else if rooms.is_empty() {
-        // A platform that is not signed in says so, instead of "no rooms" or,
-        // worse, demo chats (T-26).
-        if s.app.auth_state(s.active) == AuthState::Connected {
-            empty_hint("No rooms on this platform", t)
-        } else {
-            empty_hint(&format!("Sign in to {}", platform_label(s.active)), t)
-        }
+    } else if entries.is_empty() {
+        empty_chats(s, t)
     } else {
-        let keys = rooms.clone();
-        let rows = rooms;
+        let now = now_ms();
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "room-{}-{}",
+                    entry.room.platform.as_str(),
+                    entry.room.id
+                )
+            })
+            .collect();
+        let rows = entries;
         col()
             .key("room-rows")
             .w_full()
@@ -2329,17 +2471,15 @@ fn room_list(s: &Ui, t: Theme) -> El {
             .growth(GrowthSpec::default())
             .virtual_rows(
                 rows.len(),
-                56.0,
-                move |_s: &Ui, i| {
-                    keys.get(i).map_or(Cow::Borrowed("room"), |room| {
-                        Cow::Owned(room.id.to_string())
-                    })
-                },
+                64.0,
+                move |_s: &Ui, i| keys.get(i).map_or(Cow::Borrowed("room"), |key| {
+                    Cow::Owned(key.clone())
+                }),
                 move |s: &Ui, i| {
-                    let Some(room) = rows.get(i) else {
+                    let Some(entry) = rows.get(i) else {
                         return el();
                     };
-                    room_row(s, room, t)
+                    room_row(s, entry, t, now)
                 },
             )
     };
@@ -2354,7 +2494,107 @@ fn room_list(s: &Ui, t: Theme) -> El {
             })
             .child(body),
     );
-    list
+    list.focusable(true)
+        .on_key(move |s: &mut Ui, key, _tx| room_list_key(s, key, &nav))
+}
+
+/// Up/Down move the selection, Enter opens it, Escape clears the search.
+fn room_list_key(s: &mut Ui, key: &rune::KeyEvent, nav: &[(Platform, RoomId)]) -> bool {
+    match &key.key {
+        rune::Key::Escape => clear_search(s),
+        rune::Key::Down => {
+            move_selection(s, nav, 1);
+            true
+        }
+        rune::Key::Up => {
+            move_selection(s, nav, -1);
+            true
+        }
+        rune::Key::Enter => match s.selected.clone() {
+            Some((platform, room_id)) => {
+                open_room(s, platform, room_id);
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn move_selection(s: &mut Ui, nav: &[(Platform, RoomId)], step: isize) {
+    let Some(last) = nav.len().checked_sub(1) else {
+        return;
+    };
+    let current = s.selected.as_ref().and_then(|(platform, id)| {
+        nav.iter()
+            .position(|(p, r)| p == platform && r.as_str() == id.as_str())
+    });
+    let next = match current {
+        Some(index) => (index as isize + step).clamp(0, last as isize) as usize,
+        None if step < 0 => last,
+        None => 0,
+    };
+    if let Some((platform, room_id)) = nav.get(next) {
+        s.active = *platform;
+        s.selected = Some((*platform, room_id.clone()));
+    }
+}
+
+fn clear_search(s: &mut Ui) -> bool {
+    if s.search_query.is_empty() && s.search.text.is_empty() {
+        return false;
+    }
+    s.search = TextEdit::new("");
+    s.search_due = None;
+    s.search_query.clear();
+    s.search_hits.clear();
+    s.search_done = true;
+    s.search_error = None;
+    true
+}
+
+/// Empty inbox for the current filter, with a sign-in action when signed out.
+fn empty_chats(s: &Ui, t: Theme) -> El {
+    let signed_out = match s.filter {
+        Some(platform) => s.app.auth_state(platform) != AuthState::Connected,
+        None => ALL_PLATFORMS
+            .iter()
+            .any(|platform| s.app.auth_state(*platform) != AuthState::Connected),
+    };
+    let mut card = col()
+        .key("empty-chats")
+        .w_full()
+        .px(space::S3)
+        .py(24.0)
+        .gap(space::S2)
+        .child(text("No chats yet").font(type_::TITLE).color(t.text));
+    if signed_out {
+        card = card.child(
+            text("Sign in to load your chats.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+        let target = s.filter;
+        card = card.child(
+            row()
+                .key("empty-signin")
+                .role("button")
+                .label("Sign in")
+                .h(32.0)
+                .px(14.0)
+                .center()
+                .radius(radius::MD)
+                .fill(tok::accent(0, true))
+                .hover(t.hover)
+                .on_press(move |s: &mut Ui| match target {
+                    Some(platform) => begin_sign_in(s, platform),
+                    None => s.screen = Screen::Welcome,
+                })
+                .child(text("Sign in").font(type_::LABEL).color(rune::Color::WHITE)),
+        );
+    }
+    card
 }
 
 fn search_box(s: &Ui, t: Theme) -> El {
@@ -2363,65 +2603,55 @@ fn search_box(s: &Ui, t: Theme) -> El {
         .w_full()
         .px(space::S2)
         .pb(space::S2)
-        .gap(space::S2)
         .child(
-            el().key("search-shell")
+            row().key("search-shell")
                 .w_full()
                 .h(34.0)
                 .px(space::S2)
+                .gap(6.0)
                 .center_y()
                 .radius(radius::MD)
                 .fill(t.bg)
                 .border(1.0, t.card_border)
                 .child(
-                    text_input(&s.search, type_::BODY)
-                        .key("search-input")
-                        .w_full()
-                        .single_line()
-                        .label("Search all chats")
-                        .color(t.text)
-                        .on_edit(|s: &mut Ui| &mut s.search)
-                        .on_submit(|s: &mut Ui, _tx| run_search(s)),
-                ),
-        )
-        .child(
-            row()
-                .key("search-actions")
-                .w_full()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    row()
-                        .key("search-go")
-                        .role("button")
-                        .label("Search")
-                        .h(30.0)
-                        .px(12.0)
-                        .center()
-                        .radius(radius::MD)
-                        .fill(tok::accent(0, true))
-                        .hover(t.hover)
-                        .on_press(run_search)
-                        .child(text("Search").font(type_::LABEL).color(rune::Color::WHITE)),
+                    text("🔍")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(t.text_secondary),
                 )
                 .child(
-                    row()
-                        .key("mute-toggle")
+                    text_input(&s.search, type_::BODY)
+                        .key("search-input")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .single_line()
+                        .placeholder("Search chats", t.text_secondary)
+                        .color(t.text)
+                        .on_edit(|s: &mut Ui| {
+                            // Debounced: `poll` runs the query once typing pauses.
+                            s.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+                            &mut s.search
+                        })
+                        .on_submit(|s: &mut Ui, _tx| run_search(s)),
+                )
+                .child(if s.search.text.is_empty() {
+                    el()
+                } else {
+                    row().key("search-clear")
                         .role("button")
-                        .label(if s.muted { "Unmute" } else { "Mute" })
-                        .h(30.0)
-                        .px(12.0)
+                        .label("Clear search")
+                        .size(18.0, 18.0)
                         .center()
-                        .radius(radius::MD)
-                        .fill(t.card)
+                        .radius(9.0)
                         .hover(t.hover)
-                        .on_press(|s: &mut Ui| s.muted = !s.muted)
+                        .on_press(|s: &mut Ui| {
+                            clear_search(s);
+                        })
                         .child(
-                            text(if s.muted { "Unmute" } else { "Mute" })
-                                .font(type_::LABEL)
+                            text("✕")
+                                .font(TextStyle::new(11.0, 600.0))
                                 .color(t.text_secondary),
-                        ),
-                ),
+                        )
+                }),
         )
 }
 
@@ -2516,75 +2746,245 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, t: Theme) -> El {
         )
 }
 
-fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
+fn room_row(s: &Ui, entry: &InboxEntry, t: Theme, now: i64) -> El {
+    let room = &entry.room;
     let picked = s.selected.as_ref().is_some_and(|(platform, id)| {
         *platform == room.platform && id.as_str() == room.id.as_str()
     });
-    let unread = s.app.unread_count(room.platform, &room.id);
-    let preview = s
-        .app
-        .room(room.platform, &room.id)
-        .and_then(|state| state.messages().last())
-        .map(|message| content_text(message.content()))
-        .unwrap_or_default();
     let platform = room.platform;
     let room_id = room.id.clone();
+    let name_weight = if entry.unread > 0 { 640.0 } else { 540.0 };
+    let preview_color = if entry.unread > 0 {
+        t.text
+    } else {
+        t.text_secondary
+    };
     row()
-        .key(format!("room-{}", room.id))
+        .key(format!("room-{}-{}", platform.as_str(), room.id))
         .w_full()
-        .h(54.0)
-        .px(space::S3)
+        .h(62.0)
+        .px(space::S2)
         .gap(space::S2)
         .center_y()
         .radius(radius::MD)
         .fill(if picked { t.hover } else { t.card.alpha(0.0) })
         .hover(t.hover)
         .on_press(move |s: &mut Ui| open_room(s, platform, room_id.clone()))
+        .child(avatar(&room.name))
         .child(
             col()
                 .key("room-copy")
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(3.0)
                 .child(
-                    text(room.name.clone())
-                        .font(TextStyle::new(13.0, 560.0))
-                        .color(t.text)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(room.name.clone())
+                                .font(TextStyle::new(13.0, name_weight))
+                                .color(t.text)
+                                .truncate()
+                                .grow(1.0),
+                        )
+                        .child(platform_badge(platform)),
                 )
                 .child(
-                    text(preview)
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(entry.preview.clone())
+                                .font(type_::LABEL)
+                                .color(preview_color)
+                                .truncate()
+                                .grow(1.0),
+                        )
+                        .child(if entry.muted {
+                            text("muted")
+                                .font(TextStyle::new(9.0, 450.0))
+                                .color(t.text_secondary)
+                        } else {
+                            el()
+                        }),
                 ),
         )
         .child(
-            if s.muted_rooms.contains(&(room.platform, room.id.clone())) {
-                text("muted")
-                    .font(TextStyle::new(9.0, 450.0))
-                    .color(t.text_secondary)
-            } else {
-                el()
-            },
-        )
-        .child(if unread > 0 {
-            row()
-                .key("unread")
-                .h(18.0)
-                .px(6.0)
-                .center()
-                .radius(9.0)
-                .fill(tok::accent(0, true))
+            col()
+                .key("room-meta")
+                .items_end()
+                .gap(3.0)
                 .child(
-                    text(unread.to_string())
-                        .font(TextStyle::new(10.0, 600.0))
-                        .color(rune::Color::WHITE),
+                    text(relative_time(entry.last_ts, now))
+                        .font(TextStyle::new(10.5, 450.0))
+                        .color(t.text_secondary),
                 )
-        } else {
-            el()
-        })
+                .child(if entry.unread > 0 {
+                    unread_badge(entry.unread, t)
+                } else if entry.pinned {
+                    text("pinned")
+                        .font(TextStyle::new(9.0, 500.0))
+                        .color(t.text_secondary)
+                } else {
+                    el()
+                }),
+        )
+}
+
+fn unread_badge(unread: u32, _t: Theme) -> El {
+    if unread == 0 {
+        return el();
+    }
+    row()
+        .key("unread")
+        .h(18.0)
+        .px(6.0)
+        .center()
+        .radius(9.0)
+        .fill(tok::accent(0, true))
+        .child(
+            text(unread.to_string())
+                .font(TextStyle::new(10.0, 600.0))
+                .color(rune::Color::WHITE),
+        )
+}
+
+/// Initials on a stable colour derived from the name (no image avatar yet).
+fn avatar(name: &str) -> El {
+    row()
+        .size(36.0, 36.0)
+        .radius(18.0)
+        .center()
+        .fill(name_color(name))
+        .child(
+            text(initials(name))
+                .font(TextStyle::new(12.5, 650.0))
+                .color(rune::Color::WHITE),
+        )
+}
+
+fn initials(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.trim_start_matches('#').split_whitespace() {
+        if let Some(ch) = word.chars().next() {
+            out.extend(ch.to_uppercase());
+            if out.chars().count() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        String::from("?")
+    } else {
+        out
+    }
+}
+
+fn name_color(name: &str) -> rune::Color {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    tok::accent((hash % 6) as usize, true)
+}
+
+fn platform_short(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Telegram => "TG",
+        Platform::WhatsApp => "WA",
+        Platform::Slack => "SL",
+        Platform::Instagram => "IG",
+        // Messenger's parent brand is Facebook; "MS" read as Microsoft.
+        Platform::Messenger => "FB",
+    }
+}
+
+/// Brand-ish badge colours, dark enough for white text (contrast >= 4.5:1).
+fn platform_accent(platform: Platform) -> rune::Color {
+    match platform {
+        Platform::Telegram => rune::oklch(0.55, 0.13, 245.0),
+        Platform::WhatsApp => rune::oklch(0.52, 0.14, 150.0),
+        Platform::Slack => rune::oklch(0.50, 0.13, 320.0),
+        Platform::Instagram => rune::oklch(0.55, 0.19, 5.0),
+        Platform::Messenger => rune::oklch(0.53, 0.17, 275.0),
+    }
+}
+
+/// A small filled platform tag next to the room name.
+fn platform_badge(platform: Platform) -> El {
+    let color = platform_accent(platform);
+    row()
+        .h(15.0)
+        .px(4.0)
+        .center()
+        .radius(7.5)
+        .fill(color)
+        .child(
+            text(platform_short(platform))
+                .font(TextStyle::new(8.5, 600.0))
+                .color(rune::Color::WHITE),
+        )
+}
+
+fn room_preview(message: &UnifiedMessage) -> String {
+    let body = content_text(message.content());
+    if message.is_from_me() {
+        format!("You: {body}")
+    } else {
+        body
+    }
+}
+
+/// HH:mm today, weekday within the last week, date older. UTC, because the
+/// core has no timezone database; local time is a later upgrade.
+fn relative_time(timestamp: i64, now: i64) -> String {
+    if timestamp == i64::MIN {
+        return String::new();
+    }
+    let day = timestamp.div_euclid(DAY_MS);
+    let today = now.div_euclid(DAY_MS);
+    let diff = today.saturating_sub(day);
+    if diff == 0 {
+        let secs = timestamp.rem_euclid(DAY_MS) / 1000;
+        format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    } else if (1..=6).contains(&diff) {
+        weekday_label(day).to_owned()
+    } else {
+        let (year, month, day_of_month) = civil_date(day);
+        format!("{day_of_month:02}.{month:02}.{year}")
+    }
+}
+
+fn weekday_label(day: i64) -> &'static str {
+    let index = (day + 4).rem_euclid(7) as usize;
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    NAMES.get(index).copied().unwrap_or("")
+}
+
+/// Days since 1970-01-01 to (year, month, day), after Howard Hinnant.
+fn civil_date(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
+}
+
+fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
+    if !s.muted_rooms.remove(&key) {
+        s.muted_rooms.insert(key);
+    }
 }
 
 fn ensure_whatsapp(s: &mut Ui) {
@@ -3415,6 +3815,25 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                     .child(text("Sign out").font(type_::LABEL).color(t.text_secondary)),
                 _ => el(),
             };
+            // Mute lives in the room header (T-27), out of the list toolbar.
+            let mute_key = (room.platform, room.id.clone());
+            let muted = s.muted_rooms.contains(&mute_key);
+            let mute = row()
+                .key("mute-room")
+                .role("button")
+                .label(if muted { "Unmute" } else { "Mute" })
+                .h(30.0)
+                .px(10.0)
+                .center()
+                .radius(radius::MD)
+                .fill(t.card)
+                .hover(t.hover)
+                .on_press(move |s: &mut Ui| toggle_room_mute(s, mute_key.clone()))
+                .child(
+                    text(if muted { "Unmute" } else { "Mute" })
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                );
             row()
                 .key("chat-header")
                 .w_full()
@@ -3438,6 +3857,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         ),
                 )
                 .child(trailing)
+                .child(mute)
         }
         None => row()
             .key("chat-header")
@@ -3849,7 +4269,9 @@ fn status_color(status: PlatformStatus, t: Theme) -> rune::Color {
         PlatformStatus::UpToDate => tok::accent(4, true),
         PlatformStatus::Connecting | PlatformStatus::Syncing => tok::accent(3, true),
         PlatformStatus::Error => tok::accent(2, true),
-        PlatformStatus::SignedOut => t.control_off,
+        // T-27: text_secondary is a readable grey (>4.5:1 on the sidebar);
+        // `control_off` (8.5% white) was effectively invisible.
+        PlatformStatus::SignedOut => t.text_secondary,
     }
 }
 

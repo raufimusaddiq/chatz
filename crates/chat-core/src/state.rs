@@ -279,6 +279,27 @@ pub(crate) fn key_cmp(a: &MessageKey, b: &MessageKey) -> Ordering {
     cmp_nat(a.0, b.0).then_with(|| a.1.cmp(&b.1))
 }
 
+/// Unified inbox order: pinned rows first, then newest `(timestamp, id)` first.
+/// Ids compare lexicographically; the law only requires a deterministic total
+/// order. Mirrors `inbox_cmp` in spec/LAWS.bend.
+///
+/// LAW: inbox_pinned_first
+/// LAW: inbox_newest_first
+/// LAW: inbox_id_tiebreak
+pub fn inbox_cmp(
+    a_pinned: bool,
+    a_timestamp: i64,
+    a_id: &str,
+    b_pinned: bool,
+    b_timestamp: i64,
+    b_id: &str,
+) -> Ordering {
+    b_pinned
+        .cmp(&a_pinned)
+        .then_with(|| b_timestamp.cmp(&a_timestamp))
+        .then_with(|| b_id.cmp(a_id))
+}
+
 /// L6: the `BTreeMap` insert is `ordered_insert`'s equal-replaces, order-free
 /// contract. Mirrors `ordered_insert` in spec/LAWS.bend.
 ///

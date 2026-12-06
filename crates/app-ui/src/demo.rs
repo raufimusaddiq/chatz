@@ -9,12 +9,12 @@
 use std::collections::BTreeSet;
 
 use chat_core::{
-    AppState, AuthState, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room,
-    RoomId, SyncPhase, UnifiedMessage,
+    AppState, AuthState, MessageContent, MessageId, MessageStatus, PeerKind, Platform,
+    ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage,
 };
 
-/// Fixed clock so screenshots are byte-stable. ~7 days of history in total.
-const BASE_MS: i64 = 1_700_000_000_000;
+/// Fixed clock anchor passed by the caller; the newest demo message lands an
+/// hour before `now` so relative times read naturally (today, this week, older).
 const HOUR_MS: i64 = 3_600_000;
 
 enum Body {
@@ -516,11 +516,29 @@ pub(crate) fn muted_rooms() -> BTreeSet<(Platform, RoomId)> {
         .collect()
 }
 
+/// Demo rooms pinned to the top of the unified inbox, across platforms.
+pub(crate) fn pinned_rooms() -> BTreeSet<(Platform, RoomId)> {
+    ["tg-team", "wa-family", "sl-release"]
+        .into_iter()
+        .filter_map(|id| {
+            ROOMS
+                .iter()
+                .find(|room| room.id == id)
+                .map(|room| (room.platform, RoomId::new(room.id)))
+        })
+        .collect()
+}
+
 /// The whole demo state: rooms, multi-day history, unread counts, and one
 /// platform per status so a screenshot shows every state. Auth events arrive
 /// before their sync report, because a sync is accepted only while connected.
-pub(crate) fn seed_state() -> AppState {
+pub(crate) fn seed_state(now: i64) -> AppState {
     let mut app = AppState::default();
+    let span = (ROOMS.len() as i64)
+        .saturating_sub(1)
+        .saturating_mul(6)
+        .saturating_mul(HOUR_MS);
+    let base = now.saturating_sub(span).saturating_sub(HOUR_MS);
     for (room_index, room) in ROOMS.iter().enumerate() {
         app.reduce(ProviderEvent::RoomUpserted {
             room: Room {
@@ -545,7 +563,7 @@ pub(crate) fn seed_state() -> AppState {
                 room.platform,
                 RoomId::new(room.id),
                 id.clone(),
-                BASE_MS.saturating_add(offset),
+                base.saturating_add(offset),
                 msg.from_me,
                 content,
             );
@@ -562,6 +580,29 @@ pub(crate) fn seed_state() -> AppState {
                 });
             }
         }
+        // The demo read position is just after my last own message, so unread is
+        // exactly the incoming messages after it. A room ending in my message is
+        // therefore always read: own sends never add unread (L3).
+        let unread = room
+            .msgs
+            .iter()
+            .rev()
+            .take_while(|msg| !msg.from_me)
+            .count() as u32;
+        let last_timestamp = room.msgs.len().checked_sub(1).map(|last| {
+            let offset = (room_index as i64) * 6 * HOUR_MS + (last as i64) * 7 * 60_000;
+            base.saturating_add(offset)
+        });
+        app.reduce(ProviderEvent::DialogUpserted {
+            platform: room.platform,
+            room_id: RoomId::new(room.id),
+            unread,
+            pinned: false,
+            archived: false,
+            peer_kind: PeerKind::Group,
+            last_preview: None,
+            last_timestamp,
+        });
     }
     for (platform, state) in [
         (Platform::Telegram, AuthState::Connected),

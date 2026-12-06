@@ -139,6 +139,16 @@ def Laws.order_arrival_independent():
 def Laws.order_arrival_tiebreak():
   {==}
 
+# Unified inbox ordering: pinned first, then newest (timestamp, id) first.
+def Laws.inbox_pinned_first(ka, kb):
+  {==}
+
+def Laws.inbox_newest_first():
+  {==}
+
+def Laws.inbox_id_tiebreak():
+  {==}
+
 # ---------------------------------------------------------------------------
 # Auth flow
 # ---------------------------------------------------------------------------
