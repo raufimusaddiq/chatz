@@ -7,11 +7,12 @@
 use std::error::Error;
 
 use chat_core::{
-    AppAction, AppState, DEMO_ROOMS, INDIVIDUAL_TOASTS, MessageContent, MessageId, MessageStatus,
-    Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store, TOAST_BUDGET,
-    TOAST_PREVIEW_CHARS, UnifiedMessage, burst_individual, burst_summary, is_live_message,
-    notify_decision, search_next_offset, search_page_size, seed_purge_needed, should_notify,
-    toast_preview, unread_total,
+    AppAction, AppState, DEMO_ROOMS, EchoDecision, EchoHolds, INDIVIDUAL_TOASTS, MessageContent,
+    MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Store,
+    TOAST_BUDGET, TOAST_PREVIEW_CHARS, UnifiedMessage, burst_individual, burst_summary,
+    echo_matches_otid, is_live_message, local_id, local_send_message, notify_decision,
+    search_next_offset,
+    search_page_size, seed_purge_needed, should_notify, toast_preview, unread_total,
 };
 
 fn message(
@@ -70,8 +71,213 @@ fn restart_sender_name() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// T-29 review round 1: restored Sending rows, local id uniqueness, the retry
+/// transition gate and the echo-before-ack buffer.
+fn send_pipeline_round1() -> Result<(), Box<dyn Error>> {
+    // (1) A restored Sending row settles to Failed once; a settled row survives.
+    let store = Store::open_in_memory()?;
+    let platform = Platform::Telegram;
+    let room = RoomId::new("room-1");
+    let sending = MessageId::new("local-restored");
+    let settled = MessageId::new("read-row");
+    store.upsert_message(&message(platform, &room, &sending, 10, "never acked"))?;
+    let mut settled_message = message(platform, &room, &settled, 11, "acked");
+    settled_message.advance_status(MessageStatus::Read);
+    store.upsert_message(&settled_message)?;
+    // SQLite counts every matched row, settled or not; the statuses below are
+    // the real check.
+    store.fail_restored_sending()?;
+    let rows = store.page_before(platform, &room, None, 10)?;
+    let restored = rows
+        .iter()
+        .find(|row| row.id() == &sending)
+        .ok_or_else(|| String::from("T-29 r1 failed: restored row missing"))?;
+    if restored.status() != MessageStatus::Failed {
+        return Err(String::from("T-29 r1 failed: restored Sending row not Failed").into());
+    }
+    let kept = rows
+        .iter()
+        .find(|row| row.id() == &settled)
+        .ok_or_else(|| String::from("T-29 r1 failed: settled row missing"))?;
+    if kept.status() != MessageStatus::Read {
+        return Err(String::from("T-29 r1 failed: settled row regressed").into());
+    }
+
+    // (2) Local ids: unique across launches and within a launch.
+    if local_id(1, 0, 0) == local_id(2, 7, 9) {
+        return Err(String::from("T-29 r1 failed: ids equal across launches").into());
+    }
+    if local_id(5, 1, 3) == local_id(5, 2, 3) {
+        return Err(String::from("T-29 r1 failed: ids equal within a launch").into());
+    }
+    if local_id(5, 1, 3) == local_id(5, 1, 4) {
+        return Err(String::from("T-29 r2 failed: random component ignored").into());
+    }
+
+    // (3) The retry transition gate: Failed -> Sending once, then nothing.
+    let mut app = AppState::default();
+    let local = local_id(9, 1, 0);
+    app.reduce(AppAction::SendLocal {
+        message: local_send_message(
+            platform,
+            room.clone(),
+            local.clone(),
+            20,
+            MessageContent::Text(String::from("retry me")),
+        ),
+    });
+    app.reduce(ProviderEvent::MessageStatusUpdated {
+        platform,
+        room_id: room.clone(),
+        message_id: local.clone(),
+        status: MessageStatus::Failed,
+    });
+    if !app.reduce(AppAction::SendRetry {
+        platform,
+        room_id: room.clone(),
+        message_id: local.clone(),
+    }) {
+        return Err(String::from("T-29 r1 failed: first retry did not transition").into());
+    }
+    if app.reduce(AppAction::SendRetry {
+        platform,
+        room_id: room.clone(),
+        message_id: local.clone(),
+    }) {
+        return Err(String::from("T-29 r1 failed: double retry transitioned twice").into());
+    }
+
+    // (6) Echo-before-ack: held while in flight, a redelivery dropped, the
+    // ack drops the hold, a timeout releases it; idle room / other sender
+    // insert normally.
+    let mut holds = EchoHolds::default();
+    let own_echo = UnifiedMessage::new(
+        platform,
+        room.clone(),
+        MessageId::new("srv-9"),
+        30,
+        true,
+        MessageContent::Text(String::from("echo")),
+    );
+    let (decision, evicted) = holds.observe(&own_echo, true, 100, 1_000);
+    if decision != EchoDecision::Hold || evicted.is_some() {
+        return Err(String::from("T-29 r1 failed: own echo not held while in flight").into());
+    }
+    let (decision, _) = holds.observe(&own_echo, true, 101, 1_000);
+    if decision != EchoDecision::Drop {
+        return Err(String::from("T-29 r1 failed: echo redelivery not dropped").into());
+    }
+    // The ack for its server id drops the held echo: nothing left to release.
+    holds.drop_ack(own_echo.id(), None);
+    if !holds.is_empty() {
+        return Err(String::from("T-29 r1 failed: ack did not drop the held echo").into());
+    }
+    if !holds.expire(2_000).is_empty() {
+        return Err(String::from("T-29 r1 failed: acked echo released anyway").into());
+    }
+    // A hold whose send timed out is released as a normal message.
+    holds.observe(&own_echo, true, 100, 1_000);
+    if holds.expire(1_200).len() != 1 {
+        return Err(String::from("T-29 r1 failed: held echo not released on timeout").into());
+    }
+    // T-29 review round 2: an echo whose otid matches the ack's otid matches
+    // even when the server ids differ; a missing otid never matches.
+    let three = MessageId::new("3");
+    let four = MessageId::new("4");
+    if !echo_matches_otid(Some(&three), Some(&three)) {
+        return Err(String::from("T-29 r2 failed: equal otids did not match").into());
+    }
+    if echo_matches_otid(Some(&three), Some(&four)) {
+        return Err(String::from("T-29 r2 failed: different otids matched").into());
+    }
+    if echo_matches_otid(None, Some(&three)) {
+        return Err(String::from("T-29 r2 failed: missing otid matched").into());
+    }
+    // The ack carries an otid: a hold under that otid is taken for the real
+    // replacement row.
+    let mut meta_echo = own_echo.clone();
+    meta_echo.set_otid(Some(three.clone()));
+    holds.observe(&meta_echo, true, 100, 1_000);
+    if holds.take_otid(&three).is_none() {
+        return Err(String::from("T-29 r2 failed: otid hold not taken").into());
+    }
+    if holds.take_otid(&three).is_some() {
+        return Err(String::from("T-29 r2 failed: otid hold taken twice").into());
+    }
+    let (decision, _) = holds.observe(&own_echo, false, 10, 1_000);
+    if decision != EchoDecision::Insert {
+        return Err(String::from("T-29 r1 failed: idle-room echo not inserted").into());
+    }
+    let other = UnifiedMessage::new(
+        platform,
+        room.clone(),
+        MessageId::new("srv-9"),
+        30,
+        false,
+        MessageContent::Text(String::from("echo")),
+    );
+    let (decision, _) = holds.observe(&other, true, 10, 1_000);
+    if decision != EchoDecision::Insert {
+        return Err(String::from("T-29 r1 failed: other-sender echo not inserted").into());
+    }
+
+    // The ack replaces the local row: one row, the server id.
+    let mut app2 = AppState::default();
+    let local2 = local_id(11, 1, 0);
+    app2.reduce(AppAction::SendLocal {
+        message: local_send_message(
+            platform,
+            room.clone(),
+            local2.clone(),
+            40,
+            MessageContent::Text(String::from("x")),
+        ),
+    });
+    app2.reduce(AppAction::SendAck {
+        platform,
+        room_id: room.clone(),
+        local_id: local2.clone(),
+        message: UnifiedMessage::new(
+            platform,
+            room.clone(),
+            MessageId::new("srv-11"),
+            41,
+            true,
+            MessageContent::Text(String::from("x")),
+        ),
+    });
+    let state = app2
+        .room(platform, &room)
+        .ok_or("T-29 r1 failed: room missing after ack")?;
+    let ids: Vec<&MessageId> = state.messages().map(UnifiedMessage::id).collect();
+    if ids.len() != 1 || ids.first().copied() != Some(&MessageId::new("srv-11")) {
+        return Err(String::from("T-29 r1 failed: ack did not replace the local row").into());
+    }
+    // T-29 review round 2: discarding a row drops exactly that row.
+    if !app2.room(platform, &room).is_some_and(|state| {
+        state
+            .messages()
+            .any(|message| message.id() == &MessageId::new("srv-11"))
+    }) {
+        return Err(String::from("T-29 r2 failed: acked row missing before discard").into());
+    }
+    app2.reduce(AppAction::RowDiscarded {
+        platform,
+        room_id: room.clone(),
+        message_id: MessageId::new("srv-11"),
+    });
+    let after = app2
+        .room(platform, &room)
+        .ok_or("T-29 r2 failed: room missing after discard")?;
+    if !after.messages().next().is_none() {
+        return Err(String::from("T-29 r2 failed: discard kept a row").into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     restart_sender_name()?;
+    send_pipeline_round1()?;
     let store = Store::open_in_memory()?;
     let platform = Platform::Telegram;
     let room = RoomId::new("room-1");

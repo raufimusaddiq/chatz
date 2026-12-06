@@ -7,7 +7,7 @@
 //! platform, so same-named rooms on two networks never merge.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::auth::{can_send, next_auth};
 use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
@@ -569,6 +569,156 @@ pub fn sync_phase_for(complete: bool) -> SyncPhase {
     }
 }
 
+/// T-29: whether an outbound typing signal goes out now. Before the first
+/// signal of a session (`has_last == false`) it always goes; afterwards only
+/// once `quiet_ms` have passed since the last one. Mirrors `typing_emits` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: typing_first_emits
+/// LAW: typing_throttled_within_quiet
+/// LAW: typing_emits_after_quiet
+pub fn typing_emits(has_last: bool, now_ms: i64, last_ms: i64, quiet_ms: i64) -> bool {
+    !has_last || now_ms.saturating_sub(last_ms) >= quiet_ms
+}
+
+/// T-29 review: bounded echo buffer cap. Past it the oldest held echo is
+/// released as a normal message, so the buffer can never grow without bound.
+pub const ECHO_HOLD_CAP: usize = 32;
+
+/// T-29 review: what `EchoHolds::observe` decided about one incoming echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoDecision {
+    /// Held: the room has in-flight sends; the echo waits for its SendAck.
+    Hold,
+    /// A redelivery of an echo already held: dropped, never a second row.
+    Drop,
+    /// The normal path: insert the echo now.
+    Insert,
+}
+
+/// One held own-message echo, keyed by its server id.
+#[derive(Debug, Clone)]
+struct EchoHold {
+    server_id: MessageId,
+    /// T-29 review round 2: the otid the echo carries, when the provider
+    /// exposed one; the ack drops the hold by otid even when the ids differ.
+    otid: Option<MessageId>,
+    message: UnifiedMessage,
+    deadline: i64,
+}
+
+/// T-29 review round 2: whether an echo's otid matches the ack's otid (the
+/// offline threading id): both present and equal. Mirrors `echo_matches_otid`
+/// in `spec/LAWS.bend`.
+///
+/// LAW: send_echo_matches_otid
+/// LAW: send_echo_matches_otid_missing
+pub fn echo_matches_otid(echo_otid: Option<&MessageId>, ack_otid: Option<&MessageId>) -> bool {
+    match (echo_otid, ack_otid) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// T-29 review: the bounded echo-before-ack buffer. An own-message echo
+/// arriving while its room has in-flight sends is held here instead of
+/// inserting a second row next to the local one; the SendAck for its server
+/// id drops it (the ack row is the server row), and a hold that outlives the
+/// send timeout is released as a normal message. Never matched by content or
+/// room order, only by server id.
+#[derive(Debug, Default)]
+pub struct EchoHolds {
+    holds: VecDeque<EchoHold>,
+}
+
+impl EchoHolds {
+    /// T-29 review: whether an own-message echo is held back: exactly while
+    /// it is from me and its room has in-flight sends. Mirrors `echo_holds`
+    /// in `spec/LAWS.bend`.
+    ///
+    /// LAW: send_echo_before_ack_single_row
+    /// LAW: send_echo_idle_room_inserts
+    /// LAW: send_echo_other_sender_inserts
+    pub fn echo_holds(is_from_me: bool, in_flight: bool) -> bool {
+        is_from_me && in_flight
+    }
+
+    /// Decide one incoming echo. `Insert` means the normal path; `Hold` and
+    /// `Drop` mean the caller skips insertion. The second element is an echo
+    /// released by the bounded-cap overflow, which the caller inserts as a
+    /// normal message.
+    pub fn observe(
+        &mut self,
+        message: &UnifiedMessage,
+        in_flight: bool,
+        now: i64,
+        timeout_ms: i64,
+    ) -> (EchoDecision, Option<UnifiedMessage>) {
+        if !Self::echo_holds(message.is_from_me(), in_flight) {
+            return (EchoDecision::Insert, None);
+        }
+        if self
+            .holds
+            .iter()
+            .any(|hold| hold.server_id == *message.id())
+        {
+            return (EchoDecision::Drop, None);
+        }
+        let evicted = if self.holds.len() >= ECHO_HOLD_CAP {
+            self.holds.pop_front()
+        } else {
+            None
+        };
+        self.holds.push_back(EchoHold {
+            server_id: message.id().clone(),
+            otid: message.otid().cloned(),
+            message: message.clone(),
+            deadline: now.saturating_add(timeout_ms),
+        });
+        (EchoDecision::Hold, evicted.map(|hold| hold.message))
+    }
+
+    /// The holds whose send timed out: released for the normal path.
+    pub fn expire(&mut self, now: i64) -> Vec<UnifiedMessage> {
+        let mut expired = Vec::new();
+        self.holds.retain(|hold| {
+            if hold.deadline <= now {
+                expired.push(hold.message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// The SendAck for `server_id` landed: its buffered echo is dropped, the
+    /// ack row is the server row. When the ack carries an otid, a hold with
+    /// that otid is dropped too even when its server id differs (the ack
+    /// invented a temporary id on Instagram/Messenger).
+    pub fn drop_ack(&mut self, server_id: &MessageId, otid: Option<&MessageId>) {
+        self.holds.retain(|hold| {
+            hold.server_id != *server_id
+                && !otid.is_some_and(|otid| hold.otid.as_ref() == Some(otid))
+        });
+    }
+
+    /// T-29 review round 2: take the held echo whose otid matches, so the ack
+    /// replaces the local row with the echo's REAL server id instead of the
+    /// invented one. `None` when no hold carries that otid.
+    pub fn take_otid(&mut self, otid: &MessageId) -> Option<UnifiedMessage> {
+        let index = self
+            .holds
+            .iter()
+            .position(|hold| hold.otid.as_ref() == Some(otid))?;
+        self.holds.remove(index).map(|hold| hold.message)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.holds.is_empty()
+    }
+}
+
 /// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
 ///
 /// LAW: unread_reset_is_zero
@@ -797,6 +947,82 @@ impl RoomState {
         {
             message.advance_status(next);
         }
+    }
+
+    /// T-29: the current status of one row, for the send pipeline's timeout
+    /// sweep and the UI's Retry gate.
+    pub fn status_of(&self, id: &MessageId) -> Option<MessageStatus> {
+        let timestamp = self.index.get(id).copied()?;
+        self.messages
+            .get(&(timestamp, id.clone()))
+            .map(UnifiedMessage::status)
+    }
+
+    /// T-29: one-step replace. The local send row's id becomes the provider's
+    /// server id: the local key is removed and the server row inserted in the
+    /// same step, so the room never holds both (no duplicate). A redelivered
+    /// ack for a server row that already exists refreshes its payload and
+    /// offers its status through the store guard, never regressing it.
+    ///
+    /// LAW: send_ack_replaces_local_id
+    pub(crate) fn acknowledge(&mut self, local_id: &MessageId, message: UnifiedMessage) {
+        if let Some(previous_ts) = self.index.remove(local_id) {
+            self.messages.remove(&(previous_ts, local_id.clone()));
+        }
+        let id = message.id().clone();
+        let key = (message.timestamp(), id.clone());
+        match self
+            .index
+            .get(&id)
+            .copied()
+            .and_then(|ts| self.messages.get_mut(&(ts, id.clone())))
+        {
+            Some(existing) => {
+                existing.refresh_content(
+                    message.content().clone(),
+                    key.0,
+                    message.sender_name().map(str::to_owned),
+                );
+                existing.replace_status(message.status());
+            }
+            None => {
+                insert_message(&mut self.messages, key.clone(), message);
+                self.index.insert(id, key.0);
+            }
+        }
+        self.prune_window();
+    }
+
+    /// T-29 review round 2: discard one row (the user dropping a failed
+    /// send): exactly that row leaves the room; the others stay. Mirrors
+    /// `rows_after_discard` in `spec/LAWS.bend`.
+    ///
+    /// LAW: send_discard_drops_row
+    pub(crate) fn discard_row(&mut self, id: &MessageId) -> bool {
+        let Some(timestamp) = self.index.remove(id) else {
+            return false;
+        };
+        self.messages.remove(&(timestamp, id.clone())).is_some()
+    }
+
+/// T-29: retry a Failed row in place: the status moves Failed -> Sending
+    /// and the row keeps its id and key, so a retry never adds a second row.
+    /// Returns whether it transitioned, so a double activation (a second
+    /// press while the row is already Sending) dispatches nothing.
+    ///
+    /// LAW: retry_reuses_row
+    pub(crate) fn retry_send(&mut self, id: &MessageId) -> bool {
+        let Some(timestamp) = self.index.get(id).copied() else {
+            return false;
+        };
+        let Some(message) = self.messages.get_mut(&(timestamp, id.clone())) else {
+            return false;
+        };
+        if message.status() != MessageStatus::Failed {
+            return false;
+        }
+        message.retry();
+        true
     }
 
     /// L3: reset is a floor at zero; `u32` cannot go negative.
@@ -1039,6 +1265,53 @@ impl AppState {
                     .or_default()
                     .apply_incoming(message, is_new_row)
             }
+            // T-29: the optimistic Sending row of a local send. Its own send
+            // never bumps unread (L3), and the provider's SendAck replaces it.
+            AppAction::SendLocal { message } => {
+                let key = (message.platform(), message.room_id().clone());
+                self.room_states
+                    .entry(key)
+                    .or_default()
+                    .apply_incoming(message, true);
+                false
+            }
+            // T-29: one step, the local row's id becomes the server id.
+            AppAction::SendAck {
+                platform,
+                room_id,
+                local_id,
+                message,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.acknowledge(&local_id, message);
+                }
+                false
+            }
+            // T-29 review round 2: the discarded row leaves the room.
+            AppAction::RowDiscarded {
+                platform,
+                room_id,
+                message_id,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.discard_row(&message_id);
+                }
+                false
+            }
+            // T-29: Failed -> Sending on the same row; the UI re-dispatches
+            // the send with a fresh request id. The result is the transition
+            // itself, so a double activation dispatches once.
+            AppAction::SendRetry {
+                platform,
+                room_id,
+                message_id,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.retry_send(&message_id)
+                } else {
+                    false
+                }
+            }
             AppAction::HistoryLoaded {
                 platform,
                 room_id,
@@ -1164,6 +1437,15 @@ impl AppState {
                     room.advance_status(&message_id, status);
                 }
                 false
+            }
+            // An ack whose local row is already gone (restart, late event) is
+            // just a delivery of the server row.
+            ProviderEvent::SendAck { message, .. } => {
+                let key = (message.platform(), message.room_id().clone());
+                self.room_states
+                    .entry(key)
+                    .or_default()
+                    .apply_incoming(message, true)
             }
             // The supervisor persists cookies; the model never sees them.
             ProviderEvent::SessionCookies { .. } => false,

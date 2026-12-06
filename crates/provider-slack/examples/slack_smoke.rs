@@ -10,6 +10,7 @@
 //! live watermark.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::error::Error;
 use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
@@ -128,6 +129,7 @@ impl SlackTransport for FakeTransport {
         &mut self,
         room: &RoomId,
         text: &str,
+        _reply_to: Option<&MessageId>,
     ) -> Result<UnifiedMessage, SlackError> {
         self.send_attempts = self.send_attempts.saturating_add(1);
         if let Ok(mut times) = self.send_times.lock() {
@@ -143,6 +145,27 @@ impl SlackTransport for FakeTransport {
             1_700_000_000_000,
             true,
             MessageContent::Text(text.to_owned()),
+        );
+        message.advance_status(chat_core::MessageStatus::Sent);
+        Ok(message)
+    }
+
+    async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("file"));
+        let mut message = UnifiedMessage::new(
+            Platform::Slack,
+            room.clone(),
+            MessageId::new("srv-file-1"),
+            1_700_000_000_000,
+            true,
+            MessageContent::File {
+                name,
+                size: 0,
+                path: Some(path.to_string_lossy().into_owned()),
+            },
         );
         message.advance_status(chat_core::MessageStatus::Sent);
         Ok(message)
@@ -437,7 +460,7 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
     let token = connected
         .connected::<SlackMark>(Platform::Slack)
         .ok_or("connected Slack must yield a token")?;
-    provider.send_text(&token, &room, "hello from the smoke")?;
+    provider.send_text(&token, &room, "hello from the smoke", None)?;
     match command_rx.try_recv() {
         Ok(SlackCommand::SendText {
             room: sent, text, ..
@@ -630,14 +653,22 @@ async fn rate_limit_checks() -> Result<(), Box<dyn Error>> {
         let token = app
             .connected::<SlackMark>(Platform::Slack)
             .ok_or("expected a connected token")?;
-        provider.send_text(&token, &RoomId::new("C-FAKE"), "outgoing")?;
+        provider.send_text(&token, &RoomId::new("C-FAKE"), "outgoing", None)?;
         let sent = events_rx
             .recv()
             .await
             .ok_or("events channel closed before send retry")?;
         check(
-            matches!(sent, ProviderEvent::MessageReceived { .. }),
-            "the rate-limited send eventually succeeds",
+            matches!(
+                &sent,
+                ProviderEvent::SendAck {
+                    message,
+                    req_id,
+                    ..
+                } if req_id.as_str().starts_with("slack-req-")
+                    && message.id().as_str() == "srv-1"
+            ),
+            "the rate-limited send eventually succeeds as a SendAck on its request id",
         )?;
         let times = send_times
             .lock()
@@ -719,14 +750,22 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
         let token = app
             .connected::<SlackMark>(Platform::Slack)
             .ok_or("expected a connected token")?;
-        provider.send_text(&token, &room, "outgoing")?;
+        provider.send_text(&token, &room, "outgoing", None)?;
         let sent = events_rx
             .recv()
             .await
             .ok_or("events channel closed before send")?;
         check(
-            matches!(sent, ProviderEvent::MessageReceived { .. }),
-            "a successful send emits MessageReceived",
+            matches!(
+                &sent,
+                ProviderEvent::SendAck {
+                    message,
+                    req_id,
+                    ..
+                } if req_id.as_str().starts_with("slack-req-")
+                    && message.id().as_str() == "srv-1"
+            ),
+            "a successful send emits a SendAck carrying its request id and server id",
         )?;
 
         provider.fetch_history(room.clone(), None, 500)?;

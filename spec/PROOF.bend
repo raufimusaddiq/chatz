@@ -1739,3 +1739,104 @@ def Laws.window_geometry_restore_monitor_overlap():
 
 def Laws.window_geometry_restore_monitor_disjoint_primary():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-29: send pipeline, drafts, typing throttle
+# ---------------------------------------------------------------------------
+
+def Laws.send_local_row_sending():
+  {==}
+
+def Laws.send_local_row_mine():
+  {==}
+
+def Laws.send_ack_replaces_local_id(row, server):
+  match row:
+    case Laws.MkSendRow{_, status}:
+      {==}
+
+def Laws.send_failure_marks_failed():
+  {==}
+
+def Laws.send_timeout_fails():
+  {==}
+
+def Laws.send_timeout_settled_untouched():
+  {==}
+
+def Laws.retry_only_from_failed():
+  {==}
+
+def Laws.retry_non_failed_ignored():
+  {==}
+
+def Laws.retry_reuses_row(row):
+  match row:
+    case Laws.MkSendRow{id, status}:
+      {==}
+
+def Laws.send_row_replace_guard_holds():
+  {==}
+
+def Laws.send_row_replace_failed_replaced():
+  {==}
+
+def Laws.draft_survives_switch(book, text):
+  match book:
+    case Laws.MkDraftBook{here, there}:
+      {==}
+
+def Laws.draft_isolation_other_room(book, text):
+  match book:
+    case Laws.MkDraftBook{here, there}:
+      {==}
+
+def Laws.typing_first_emits():
+  {==}
+
+def Laws.typing_throttled_within_quiet():
+  {==}
+
+def Laws.typing_emits_after_quiet():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 1: restored sends, local id uniqueness, echo-before-ack
+# ---------------------------------------------------------------------------
+
+def Laws.send_restored_sending_fails():
+  {==}
+
+def Laws.send_restored_settled_kept():
+  {==}
+
+def Laws.send_local_id_unique():
+  {==}
+
+def Laws.send_local_id_seq_unique():
+  {==}
+
+def Laws.send_echo_before_ack_single_row():
+  {==}
+
+def Laws.send_echo_idle_room_inserts():
+  {==}
+
+def Laws.send_echo_other_sender_inserts():
+  {==}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 2: random local ids, otid echo matching, discarded rows
+# ---------------------------------------------------------------------------
+
+def Laws.send_local_id_random_unique():
+  {==}
+
+def Laws.send_echo_matches_otid():
+  {==}
+
+def Laws.send_echo_matches_otid_missing():
+  {==}
+
+def Laws.send_discard_drops_row():
+  {==}

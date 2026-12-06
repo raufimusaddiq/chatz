@@ -6,6 +6,7 @@
 
 pub mod avatar;
 pub mod auth;
+pub mod drafts;
 pub mod event;
 pub mod media;
 pub mod model;
@@ -20,12 +21,14 @@ pub use avatar::{
     AVATAR_TICK_BUDGET, AvatarFace, AvatarOwner, AvatarQueue, AvatarRef, avatar_budget,
     avatar_face, avatar_needs_fetch,
 };
+pub use drafts::Drafts;
 pub use event::{
     AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, Secret,
     SidecarCommand, SyncPhase,
 };
 pub use model::{
     MessageContent, MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
+    local_id, local_send_message, retry_send, send_row_replace, send_timeout_settle,
     transition_status,
 };
 pub use media::{
@@ -47,17 +50,18 @@ pub use settings::{
     settings_load_action, theme_from_preference, toast_body,
 };
 pub use state::{
-    AppState, BadgeScale, FetchOutcome, PlatformSlot, PlatformStatus, RAM_ROOM_WINDOW, RoomState,
-    RowBadge, SyncState, WindowState, advance_snapshot_watermark, badge_cap, badge_cap_rank,
-    badge_units_scale, compact_badge_label, date_separator, exhausted_after_fetch,
-    fetch_clears_guard, fetch_history_settles, fetch_history_throttled, group_continues,
-    history_fetch_allowed, inbox_cmp, live_enters_window, next_sync_phase, next_unread_live,
-    next_unread_row, notify_on_new_row, own_message_while_shifted, pill_increments,
-    platform_status, preferred_name, relink_clears_local, relink_next_auth,
-    relink_notifies_removal, row_badge_label, row_badge_scale, snapshot_unread,
-    snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for, sync_progress_allowed,
-    unread_total, unread_total_visible, visible_unread_count, whatsapp_history_missing,
-    window_capacity, window_state_for_has_newer, window_trim_len,
+    AppState, BadgeScale, EchoDecision, EchoHolds, ECHO_HOLD_CAP, FetchOutcome, PlatformSlot,
+    PlatformStatus, RAM_ROOM_WINDOW, RoomState, RowBadge, SyncState, WindowState,
+    advance_snapshot_watermark, badge_cap, badge_cap_rank, badge_units_scale, compact_badge_label,
+    date_separator, echo_matches_otid, exhausted_after_fetch, fetch_clears_guard, fetch_history_settles,
+    fetch_history_throttled, group_continues, history_fetch_allowed, inbox_cmp, live_enters_window,
+    next_sync_phase, next_unread_live, next_unread_row, notify_on_new_row,
+    own_message_while_shifted, pill_increments, platform_status, preferred_name,
+    relink_clears_local, relink_next_auth, relink_notifies_removal, row_badge_label,
+    row_badge_scale, snapshot_unread, snapshot_watermark_accepts, sync_complete, sync_done,
+    sync_phase_for, sync_progress_allowed, typing_emits, unread_total, unread_total_visible,
+    visible_unread_count, whatsapp_history_missing, window_capacity, window_state_for_has_newer,
+    window_trim_len,
 };
 pub use store::{
     DEMO_ROOMS, SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size,

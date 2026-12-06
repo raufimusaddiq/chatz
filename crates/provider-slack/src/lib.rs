@@ -30,6 +30,7 @@ pub use oauth::{
     relay_destination, relay_port_allowed, run_flow, save_tokens,
 };
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -371,6 +372,14 @@ pub enum SlackCommand {
     SendText {
         room: RoomId,
         text: String,
+        /// T-29: the message being replied to (a Slack thread root ts).
+        reply_to: Option<MessageId>,
+        req_id: MessageId,
+    },
+    /// T-29: upload and send one file.
+    SendFile {
+        room: RoomId,
+        path: PathBuf,
         req_id: MessageId,
     },
     FetchHistory {
@@ -438,22 +447,48 @@ impl SlackProvider {
 impl ChatProvider for SlackProvider {
     type Platform = SlackMark;
 
+    const SUPPORTS_FILES: bool = true;
+
     fn send_text(
         &self,
         token: &ConnectedToken<'_, Self::Platform>,
         room: &RoomId,
         text: &str,
-    ) -> Result<(), CoreError> {
+        reply_to: Option<&MessageId>,
+    ) -> Result<MessageId, CoreError> {
         if token.platform() != Platform::Slack {
             return Err(CoreError::NotConnected(token.platform()));
         }
+        let req_id = next_req_id();
         self.commands
             .try_send(SlackCommand::SendText {
                 room: room.clone(),
                 text: text.to_owned(),
-                req_id: next_req_id(),
+                reply_to: reply_to.cloned(),
+                req_id: req_id.clone(),
             })
-            .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))
+            .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))?;
+        Ok(req_id)
+    }
+
+    fn send_file(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        path: &Path,
+    ) -> Result<MessageId, CoreError> {
+        if token.platform() != Platform::Slack {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = next_req_id();
+        self.commands
+            .try_send(SlackCommand::SendFile {
+                room: room.clone(),
+                path: path.to_path_buf(),
+                req_id: req_id.clone(),
+            })
+            .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))?;
+        Ok(req_id)
     }
 }
 
@@ -477,7 +512,14 @@ pub trait SlackTransport {
         before: Option<&MessageId>,
         limit: u32,
     ) -> Result<Vec<UnifiedMessage>, SlackError>;
-    async fn send_text(&mut self, room: &RoomId, text: &str) -> Result<UnifiedMessage, SlackError>;
+    async fn send_text(
+        &mut self,
+        room: &RoomId,
+        text: &str,
+        reply_to: Option<&MessageId>,
+    ) -> Result<UnifiedMessage, SlackError>;
+    /// T-29: upload and send one file as a Slack file message.
+    async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError>;
     async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError>;
 
     async fn mark_read(&mut self, _room: &RoomId) -> Result<(), SlackError> {
@@ -656,11 +698,26 @@ pub async fn run_with<T: SlackTransport>(
             _ = timer => Step::Timer,
         };
         match step {
-            Step::Command(Some(SlackCommand::SendText { room, text, req_id })) => {
-                match transport.send_text(&room, &text).await {
+            Step::Command(Some(SlackCommand::SendText {
+                room,
+                text,
+                reply_to,
+                req_id,
+            })) => {
+                match transport.send_text(&room, &text, reply_to.as_ref()).await {
                     Ok(message) => {
-                        let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message })
-                            .await;
+                        let _ = emit(
+                            &events,
+                            &wake,
+                            ProviderEvent::SendAck {
+                                platform: Platform::Slack,
+                                room_id: room,
+                                req_id,
+                                otid: None,
+                                message,
+                            },
+                        )
+                        .await;
                     }
                     Err(error) => {
                         let class = error.class();
@@ -670,6 +727,7 @@ pub async fn run_with<T: SlackTransport>(
                             pending.push(PendingSend {
                                 room,
                                 text,
+                                reply_to,
                                 req_id,
                                 due: tokio::time::Instant::now()
                                     + Duration::from_secs(seconds),
@@ -689,6 +747,39 @@ pub async fn run_with<T: SlackTransport>(
                             let detail = error.to_string();
                             let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
                         }
+                    }
+                }
+            }
+            Step::Command(Some(SlackCommand::SendFile { room, path, req_id })) => {
+                match transport.send_file(&room, &path).await {
+                    Ok(message) => {
+                        let _ = emit(
+                            &events,
+                            &wake,
+                            ProviderEvent::SendAck {
+                                platform: Platform::Slack,
+                                room_id: room,
+                                req_id,
+                                otid: None,
+                                message,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        let _ = emit(
+                            &events,
+                            &wake,
+                            ProviderEvent::MessageStatusUpdated {
+                                platform: Platform::Slack,
+                                room_id: room,
+                                message_id: req_id,
+                                status: chat_core::MessageStatus::Failed,
+                            },
+                        )
+                        .await;
+                        let detail = error.to_string();
+                        let _ = emit_auth(&events, &wake, SlackAuth::Error, Some(detail)).await;
                     }
                 }
             }
@@ -793,11 +884,23 @@ pub async fn run_with<T: SlackTransport>(
                 let now = tokio::time::Instant::now();
                 if let Some(index) = pending.iter().position(|send| send.due <= now) {
                     let send = pending.swap_remove(index);
-                    match transport.send_text(&send.room, &send.text).await {
+                    match transport
+                        .send_text(&send.room, &send.text, send.reply_to.as_ref())
+                        .await
+                    {
                         Ok(message) => {
-                            let _ =
-                                emit(&events, &wake, ProviderEvent::MessageReceived { message })
-                                    .await;
+                            let _ = emit(
+                                &events,
+                                &wake,
+                                ProviderEvent::SendAck {
+                                    platform: Platform::Slack,
+                                    room_id: send.room,
+                                    req_id: send.req_id,
+                                    otid: None,
+                                    message,
+                                },
+                            )
+                            .await;
                         }
                         Err(error) => {
                             let class = error.class();
@@ -849,6 +952,7 @@ enum Step {
 struct PendingSend {
     room: RoomId,
     text: String,
+    reply_to: Option<MessageId>,
     req_id: MessageId,
     due: tokio::time::Instant,
 }

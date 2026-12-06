@@ -9,9 +9,67 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use app_ui::{Screen, SnapScreen, headless_spec_for, headless_spec_for_snap};
+use app_ui::{
+    Screen, SnapScreen, attachment_retry_check, drop_paste_file, headless_spec_for,
+    headless_spec_for_snap, sweep_pastes,
+};
 use chat_core::{Settings, ThemePreference};
 use rune::{App, Env};
+
+/// T-29 review: paste temp files live for one session (dispatch deletes them,
+/// startup sweeps the rest), and the file retry re-validates its stored path.
+fn paste_and_retry_checks() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("chatmux-t29-{}", std::process::id()));
+    let pastes = dir.join("pastes");
+    std::fs::create_dir_all(&pastes).map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("a.png"), b"a").map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("b.png"), b"bb").map_err(|error| error.to_string())?;
+    if sweep_pastes(&dir, &std::collections::BTreeSet::new()) != 2 {
+        return Err(String::from("T-29 r1: startup sweep did not clear the pastes dir"));
+    }
+    std::fs::write(pastes.join("c.png"), b"c").map_err(|error| error.to_string())?;
+    std::fs::write(dir.join("outside.png"), b"d").map_err(|error| error.to_string())?;
+    drop_paste_file(&dir, &pastes.join("c.png"));
+    drop_paste_file(&dir, &dir.join("outside.png"));
+    if pastes.join("c.png").exists() {
+        return Err(String::from("T-29 r1: paste file survived dispatch"));
+    }
+    if !dir.join("outside.png").exists() {
+        return Err(String::from("T-29 r1: foreign file was deleted"));
+    }
+    // The retry path gate: missing file, directory, over cap, and a real one.
+    if attachment_retry_check(&dir.join("gone.png"), 10).is_ok() {
+        return Err(String::from("T-29 r1: missing file accepted for retry"));
+    }
+    if attachment_retry_check(&pastes, 10).is_ok() {
+        return Err(String::from("T-29 r1: directory accepted for retry"));
+    }
+    std::fs::write(pastes.join("b.png"), b"bb").map_err(|error| error.to_string())?;
+    if attachment_retry_check(&pastes.join("b.png"), 1).is_ok() {
+        return Err(String::from("T-29 r1: over-cap file accepted for retry"));
+    }
+    if attachment_retry_check(&pastes.join("b.png"), 2).is_err() {
+        return Err(String::from("T-29 r1: in-cap file rejected for retry"));
+    }
+    // T-29 review round 3: the reference-aware sweep - a paste a persisted
+    // row references survives; an orphan is deleted.
+    std::fs::write(pastes.join("kept.png"), b"k").map_err(|error| error.to_string())?;
+    std::fs::write(pastes.join("orphan.png"), b"o").map_err(|error| error.to_string())?;
+    let referenced: std::collections::BTreeSet<String> = [pastes
+        .join("kept.png")
+        .to_string_lossy()
+        .into_owned()]
+        .into_iter()
+        .collect();
+    if sweep_pastes(&dir, &referenced) != 2 {
+        return Err(String::from("T-29 r3: sweep deleted the wrong count"));
+    }
+    if !pastes.join("kept.png").exists() {
+        return Err(String::from("T-29 r3: referenced paste did not survive"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
 
 fn main() -> ExitCode {
     if let Some(screen) = snapshot_screen() {
@@ -28,6 +86,10 @@ fn main() -> ExitCode {
         }
     }
     if let Err(reason) = settings_roundtrip() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = paste_and_retry_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -99,6 +161,10 @@ fn snapshot_screen() -> Option<SnapScreen> {
                 Some("ig-2fa") => Some(SnapScreen::IgTwoFactor),
                 Some("msg-signin") => Some(SnapScreen::MsgSignIn),
                 Some("large-unread") => Some(SnapScreen::LargeUnread),
+                Some("composer-draft") => Some(SnapScreen::ComposerDraft),
+                Some("composer-reply") => Some(SnapScreen::ComposerReply),
+                Some("send-states") => Some(SnapScreen::SendStates),
+                Some("attachment") => Some(SnapScreen::Attachment),
                 _ => None,
             };
         }
@@ -172,6 +238,12 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             let status = format!("status-{platform}");
             if runtime.find(&status).is_none() {
                 return Err(format!("{status}: missing platform status"));
+            }
+        }
+        // T-29: the composer and its controls must lay out.
+        for key in ["composer", "composer-shell", "send", "attach-button", "emoji-button"] {
+            if runtime.find(key).is_none() {
+                return Err(format!("{key}: missing composer control"));
             }
         }
         if cfg!(debug_assertions) && runtime.find("chat-header").is_none() {

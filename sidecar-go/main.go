@@ -98,6 +98,8 @@ type sidecarCommand struct {
 	RoomID        string  `json:"room_id,omitempty"`
 	Text          string  `json:"text,omitempty"`
 	ReplyTo       *string `json:"reply_to,omitempty"`
+	Path          string  `json:"path,omitempty"`
+	Typing        bool    `json:"typing"`
 	MessageID     string  `json:"message_id,omitempty"`
 	BeforeID      *string `json:"before_id,omitempty"`
 	Limit         uint32  `json:"limit,omitempty"`
@@ -124,9 +126,12 @@ type providerEvent struct {
 	Room      *room    `json:"room,omitempty"`
 	Message   *message `json:"message,omitempty"`
 	RoomID    string   `json:"room_id,omitempty"`
+	ReqID     string   `json:"req_id,omitempty"`
+	Otid      string   `json:"otid,omitempty"`
 	MessageID string   `json:"message_id,omitempty"`
 	Status    string   `json:"status,omitempty"`
 	IsTyping  *bool    `json:"is_typing,omitempty"`
+	Name      *string  `json:"name,omitempty"`
 	Rows      uint32   `json:"rows,omitempty"`
 	Cookies   string   `json:"cookies,omitempty"`
 	FlowID    string   `json:"flow_id,omitempty"`
@@ -154,6 +159,10 @@ type message struct {
 	Content    any       `json:"content"`
 	Status     string    `json:"status"`
 	Media      *mediaRef `json:"media,omitempty"`
+	// Otid is the offline threading id: messagix stamps it on the inserted
+	// message, and the send ack carries the same value, so the app correlates
+	// an own echo with its ack even when the ids differ.
+	Otid string `json:"otid,omitempty"`
 }
 
 // mediaRef mirrors chat_core::MediaRef. Additive: an older Rust build ignores
@@ -608,13 +617,13 @@ func (s *sidecarServer) handleInstagramEvent(platform string, raw any) {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text, msg.OfflineThreadingId)
 	}
 	for _, msg := range tbl.LSDeleteThenInsertMessage {
 		if msg == nil {
 			continue
 		}
-		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text)
+		s.emitInstagramMessage(platform, msg.ThreadKey, msg.TimestampMs, msg.MessageId, msg.SenderId, msg.Text, msg.OfflineThreadingId)
 	}
 }
 
@@ -624,6 +633,7 @@ func (s *sidecarServer) emitInstagramMessage(
 	messageID string,
 	senderID int64,
 	text string,
+	otid string,
 ) {
 	if messageID == "" {
 		return
@@ -654,6 +664,7 @@ func (s *sidecarServer) emitInstagramMessage(
 			IsFromMe:  fromMe,
 			Content:   content,
 			Status:    status,
+			Otid:      otid,
 		},
 	})
 }
@@ -685,11 +696,26 @@ func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
 	})
 	if err != nil {
 		logger.Errorf("%s send_text: %v", platform, err)
+		// T-29: the failure carries the request id so the optimistic row is
+		// marked Failed; the auth detail stays for the panel.
+		emit(providerEvent{
+			Type:      "message_status_updated",
+			Platform:  platform,
+			RoomID:    cmd.RoomID,
+			MessageID: cmd.ReqID,
+			Status:    "failed",
+		})
 		emitAuthFor(platform, "error", stringPtr("send failed"))
 		return
 	}
 	emit(providerEvent{
-		Type: "message_received",
+		Type:     "send_ack",
+		Platform: platform,
+		RoomID:   cmd.RoomID,
+		ReqID:    cmd.ReqID,
+		// T-29 review round 2: the ack carries the otid so the echo (which
+		// carries the REAL server id) can be correlated with it.
+		Otid: strconv.FormatInt(otid, 10),
 		Message: &message{
 			Platform:  platform,
 			RoomID:    cmd.RoomID,
@@ -790,6 +816,7 @@ func (s *sidecarServer) handleEvent(raw any) {
 			Platform: platformWhatsApp,
 			RoomID:   evt.Chat.String(),
 			IsTyping: &typing,
+			Name:     stringPtr(s.senderName(evt.Sender, "", false)),
 		})
 	}
 }
@@ -1610,15 +1637,36 @@ func (s *sidecarServer) sendText(cmd sidecarCommand) {
 		logger.Warnf("send_text bad room %q: %v", redactLog(cmd.RoomID), err)
 		return
 	}
-	response, err := client.SendMessage(context.Background(), chat, &waE2E.Message{
-		Conversation: proto.String(cmd.Text),
-	})
+	// T-29: a reply quotes the replied-to message (WhatsApp's stanza id),
+	// which rides on the extended-text variant; plain sends stay Conversation.
+	msg := &waE2E.Message{}
+	if cmd.ReplyTo != nil {
+		msg.ExtendedTextMessage = &waE2E.ExtendedTextMessage{
+			Text:        proto.String(cmd.Text),
+			ContextInfo: &waE2E.ContextInfo{StanzaID: cmd.ReplyTo},
+		}
+	} else {
+		msg.Conversation = proto.String(cmd.Text)
+	}
+	response, err := client.SendMessage(context.Background(), chat, msg)
 	if err != nil {
 		logger.Errorf("send_text: %v", err)
+		// T-29: the failure carries the request id, so the UI can mark the
+		// optimistic local row Failed instead of leaking a Sending marker.
+		emit(providerEvent{
+			Type:      "message_status_updated",
+			Platform:  platformWhatsApp,
+			RoomID:    cmd.RoomID,
+			MessageID: cmd.ReqID,
+			Status:    "failed",
+		})
 		return
 	}
 	emit(providerEvent{
-		Type: "message_received",
+		Type:     "send_ack",
+		Platform: platformWhatsApp,
+		RoomID:   cmd.RoomID,
+		ReqID:    cmd.ReqID,
 		Message: &message{
 			Platform:  platformWhatsApp,
 			RoomID:    cmd.RoomID,
@@ -1629,6 +1677,101 @@ func (s *sidecarServer) sendText(cmd sidecarCommand) {
 			Status:    "sent",
 		},
 	})
+}
+
+// T-29: upload one file and send it as a WhatsApp document. The ack carries
+// the request id plus the local file name/size/path for the Failed-row retry.
+func (s *sidecarServer) sendFile(cmd sidecarCommand) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		logger.Warnf("send_file before start")
+		return
+	}
+	chat, err := types.ParseJID(cmd.RoomID)
+	if err != nil {
+		logger.Warnf("send_file bad room %q: %v", cmd.RoomID, err)
+		return
+	}
+	data, err := os.ReadFile(cmd.Path)
+	if err != nil {
+		logger.Errorf("send_file read %q: %v", cmd.Path, err)
+		s.emitSendFailed(cmd)
+		return
+	}
+	upload, err := client.Upload(context.Background(), data, whatsmeow.MediaDocument)
+	if err != nil {
+		logger.Errorf("send_file upload: %v", err)
+		s.emitSendFailed(cmd)
+		return
+	}
+	name := filepath.Base(cmd.Path)
+	doc := &waE2E.DocumentMessage{
+		Title:         proto.String(name),
+		FileName:      proto.String(name),
+		Mimetype:      proto.String("application/octet-stream"),
+		FileLength:    proto.Uint64(uint64(len(data))),
+		URL:           &upload.URL,
+		DirectPath:    &upload.DirectPath,
+		MediaKey:      upload.MediaKey,
+		FileEncSHA256: upload.FileEncSHA256,
+		FileSHA256:    upload.FileSHA256,
+	}
+	response, err := client.SendMessage(context.Background(), chat, &waE2E.Message{DocumentMessage: doc})
+	if err != nil {
+		logger.Errorf("send_file: %v", err)
+		s.emitSendFailed(cmd)
+		return
+	}
+	emit(providerEvent{
+		Type:     "send_ack",
+		Platform: platformWhatsApp,
+		RoomID:   cmd.RoomID,
+		ReqID:    cmd.ReqID,
+		Message: &message{
+			Platform:  platformWhatsApp,
+			RoomID:    cmd.RoomID,
+			ID:        string(response.ID),
+			Timestamp: response.Timestamp.UnixMilli(),
+			IsFromMe:  true,
+			Content:   map[string]any{"file": map[string]any{"name": name, "size": len(data), "path": cmd.Path}},
+			Status:    "sent",
+		},
+	})
+}
+
+// T-29: the visible failure of one sidecar send, against its request id.
+func (s *sidecarServer) emitSendFailed(cmd sidecarCommand) {
+	emit(providerEvent{
+		Type:      "message_status_updated",
+		Platform:  s.activePlatform(),
+		RoomID:    cmd.RoomID,
+		MessageID: cmd.ReqID,
+		Status:    "failed",
+	})
+}
+
+// T-29: outbound typing/composing presence for one room.
+func (s *sidecarServer) sendTyping(cmd sidecarCommand) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return
+	}
+	chat, err := types.ParseJID(cmd.RoomID)
+	if err != nil {
+		logger.Warnf("typing bad room %q: %v", cmd.RoomID, err)
+		return
+	}
+	state := types.ChatPresencePaused
+	if cmd.Typing {
+		state = types.ChatPresenceComposing
+	}
+	if err := client.SendChatPresence(context.Background(), chat, state, types.ChatPresenceMediaText); err != nil {
+		logger.Warnf("typing: %v", err)
+	}
 }
 
 func (s *sidecarServer) markRead(cmd sidecarCommand) {
@@ -1765,6 +1908,16 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 		} else {
 			server.sendText(cmd)
 		}
+	case "send_file":
+		if isMetaPlatform(server.activePlatform()) {
+			// IG/Messenger have no file primitive; the UI gates on
+			// SUPPORTS_FILES, so this is a defensive failure only.
+			server.emitSendFailed(cmd)
+		} else {
+			server.sendFile(cmd)
+		}
+	case "typing":
+		server.sendTyping(cmd)
 	case "mark_read":
 		server.markRead(cmd)
 	case "fetch_history":

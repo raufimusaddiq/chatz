@@ -1108,26 +1108,81 @@ static LOGIN_FLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 impl<M: PlatformMark> ChatProvider for SidecarProvider<M> {
     type Platform = M;
 
+    const SUPPORTS_FILES: bool = true;
+
     fn send_text(
         &self,
         token: &ConnectedToken<'_, Self::Platform>,
         room: &RoomId,
         text: &str,
+        reply_to: Option<&MessageId>,
+    ) -> Result<MessageId, CoreError> {
+        if token.platform() != M::PLATFORM {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = MessageId::new(format!(
+            "{}-{}",
+            M::PLATFORM.as_str(),
+            SEND_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.commands
+            .try_send(SidecarCommand::SendText {
+                req_id: req_id.as_str().to_owned(),
+                room_id: room.clone(),
+                text: text.to_owned(),
+                reply_to: reply_to.cloned(),
+            })
+            .map_err(|_| {
+                CoreError::Provider(format!(
+                    "{} sidecar command queue is full",
+                    M::PLATFORM.as_str()
+                ))
+            })?;
+        Ok(req_id)
+    }
+
+    fn send_file(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        path: &Path,
+    ) -> Result<MessageId, CoreError> {
+        if token.platform() != M::PLATFORM {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = MessageId::new(format!(
+            "{}-{}",
+            M::PLATFORM.as_str(),
+            SEND_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.commands
+            .try_send(SidecarCommand::SendFile {
+                req_id: req_id.as_str().to_owned(),
+                room_id: room.clone(),
+                path: path.to_string_lossy().into_owned(),
+            })
+            .map_err(|_| {
+                CoreError::Provider(format!(
+                    "{} sidecar command queue is full",
+                    M::PLATFORM.as_str()
+                ))
+            })?;
+        Ok(req_id)
+    }
+
+    fn send_typing(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        typing: bool,
     ) -> Result<(), CoreError> {
         if token.platform() != M::PLATFORM {
             return Err(CoreError::NotConnected(token.platform()));
         }
-        let req_id = format!(
-            "{}-{}",
-            M::PLATFORM.as_str(),
-            SEND_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
         self.commands
-            .try_send(SidecarCommand::SendText {
-                req_id,
+            .try_send(SidecarCommand::Typing {
                 room_id: room.clone(),
-                text: text.to_owned(),
-                reply_to: None,
+                typing,
             })
             .map_err(|_| {
                 CoreError::Provider(format!(

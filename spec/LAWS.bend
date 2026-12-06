@@ -1,4 +1,4 @@
-# =====================================================================# spec/LAWS.bend - Phase 0 laws for the unified chat app (Bend 2 syntax).
+# ======# spec/LAWS.bend - Phase 0 laws for the unified chat app (Bend 2 syntax).
 #
 # This file holds the types, the functions and the L1-L6 law declarations.
 # spec/PROOF.bend imports this file and proves each law.
@@ -10,7 +10,7 @@
 #   L4 -> provider::ConnectedToken + AppState::connected
 #   L5 -> state::PlatformSlot + AppState::reduce
 #   L6 -> state::RoomState::messages (BTreeMap<(i64, MessageId), _>)
-# =====================================================================
+# ======
 import Base
 
 # ---------------------------------------------------------------------------
@@ -3635,9 +3635,9 @@ law seed_purge_skipped_in_debug:
   for demo_purged: Bool
   {seed_purge_needed(demo_purged, True{}) == False{} : Bool}
 
-# ===========================================================================
+# =====
 # Media backend (T-32). Rust mirror: crates/chat-core/src/media.rs.
-# ===========================================================================
+# =====
 
 type MediaState is Data:
   MediaNotDownloaded{}
@@ -4439,3 +4439,309 @@ law window_geometry_restore_monitor_overlap:
 
 law window_geometry_restore_monitor_disjoint_primary:
   {spans_overlap(2400n, 900n, 2400n, 1800n, 0n, 0n, 1920n, 1080n) == False{} : Bool}
+
+# T-29: send pipeline - optimistic local rows, ack replace, failure, timeout,
+# retry, and the store delete/replace status guard
+# ---------------------------------------------------------------------------
+# One local send: the client-generated local id and the status a fresh local
+# row starts with. A new local send is always Sending and always from me;
+# nothing else may seed it.
+
+type SendRow is Data:
+  MkSendRow{id: Nat, status: MsgStatus}
+
+def send_row_start() -> MsgStatus:
+  Sending{}
+
+def send_row_mine() -> Bool:
+  True{}
+
+law send_local_row_sending:
+  {send_row_start() == Sending{} : MsgStatus}
+
+law send_local_row_mine:
+  {send_row_mine() == True{} : Bool}
+
+# (1) The ack replaces the local row: in one step the row's id becomes the
+# provider's server id, so the room never holds the local and server rows at
+# the same time (no duplicate).
+
+def send_row_id(row: SendRow) -> Nat:
+  match row:
+    case MkSendRow{id, _}:
+      id
+
+def send_ack_replace(row: SendRow, server: Nat) -> SendRow:
+  match row:
+    case MkSendRow{_, status}:
+      MkSendRow{server, status}
+
+law send_ack_replaces_local_id:
+  for row: SendRow
+  for server: Nat
+  {send_row_id(send_ack_replace(row, server)) == server : Nat}
+
+# (2) A provider failure for the request id marks that row Failed, and a send
+# with no ack within the timeout becomes Failed too. An already-settled row is
+# never moved by a timeout.
+
+def send_failure(status: MsgStatus) -> MsgStatus:
+  transition_status(status, Failed{})
+
+law send_failure_marks_failed:
+  {send_failure(Sending{}) == Failed{} : MsgStatus}
+
+def send_timeout_settle(status: MsgStatus) -> MsgStatus:
+  match status:
+    case Sending{}:
+      Failed{}
+    case _:
+      status
+
+law send_timeout_fails:
+  {send_timeout_settle(Sending{}) == Failed{} : MsgStatus}
+
+law send_timeout_settled_untouched:
+  {send_timeout_settle(Read{}) == Read{} : MsgStatus}
+
+# (3) Retry re-sends under the SAME local row: only a Failed row retries, and
+# the retried row keeps its id, so a retry never adds a second row.
+
+def retry_send(status: MsgStatus) -> MsgStatus:
+  match status:
+    case Failed{}:
+      Sending{}
+    case _:
+      status
+
+law retry_only_from_failed:
+  {retry_send(Failed{}) == Sending{} : MsgStatus}
+
+law retry_non_failed_ignored:
+  {retry_send(Sent{}) == Sent{} : MsgStatus}
+
+def retry_row(row: SendRow) -> SendRow:
+  match row:
+    case MkSendRow{id, status}:
+      MkSendRow{id, retry_send(status)}
+
+law retry_reuses_row:
+  for row: SendRow
+  {send_row_id(row) == send_row_id(retry_row(row)) : Nat}
+
+# (4) The store delete/replace guard: when a row with the same key already
+# exists, a non-failed stored row survives a re-delivered write; a Failed row
+# is replaced. Mirrors the SQL CASE of the upsert and the retry write.
+
+def send_row_replace(stored: MsgStatus, incoming: MsgStatus) -> MsgStatus:
+  match stored:
+    case Failed{}:
+      incoming
+    case _:
+      stored
+
+law send_row_replace_guard_holds:
+  {send_row_replace(Sent{}, Sending{}) == Sent{} : MsgStatus}
+
+law send_row_replace_failed_replaced:
+  {send_row_replace(Failed{}, Sending{}) == Sending{} : MsgStatus}
+
+# ---------------------------------------------------------------------------
+# T-29: per-room drafts - isolation and survival across room switches
+# ---------------------------------------------------------------------------
+# Two rooms' drafts. A write into one room never touches the other room's
+# draft, and the draft a room holds is exactly what the next read of that
+# room returns (the composer is restored on switch).
+
+type DraftBook is Data:
+  MkDraftBook{here: Nat, there: Nat}
+
+def draft_write(book: DraftBook, into_here: Bool, text: Nat) -> DraftBook:
+  match book:
+    case MkDraftBook{here, there}:
+      match into_here:
+        case True{}:
+          MkDraftBook{text, there}
+        case False{}:
+          MkDraftBook{here, text}
+
+def draft_here(book: DraftBook) -> Nat:
+  match book:
+    case MkDraftBook{here, _}:
+      here
+
+def draft_there(book: DraftBook) -> Nat:
+  match book:
+    case MkDraftBook{_, there}:
+      there
+
+law draft_survives_switch:
+  for book: DraftBook
+  for text: Nat
+  {draft_here(draft_write(book, True{}, text)) == text : Nat}
+
+law draft_isolation_other_room:
+  for book: DraftBook
+  for text: Nat
+  {draft_there(draft_write(book, True{}, text)) == draft_there(book) : Nat}
+
+# ---------------------------------------------------------------------------
+# T-29: typing throttle - one outbound typing signal per quiet window
+# ---------------------------------------------------------------------------
+# `has_last` is false before the first typing signal; afterwards a signal only
+# goes out once `quiet` has passed since the last one (sync_due idiom).
+
+def typing_emits(has_last: Bool, now: Nat, last: Nat, quiet: Nat) -> Bool:
+  match has_last:
+    case False{}:
+      True{}
+    case True{}:
+      sync_due(now, last, quiet)
+
+law typing_first_emits:
+  {typing_emits(False{}, 10n, 0n, 3n) == True{} : Bool}
+
+law typing_throttled_within_quiet:
+  {typing_emits(True{}, 10n, 9n, 3n) == False{} : Bool}
+
+law typing_emits_after_quiet:
+  {typing_emits(True{}, 12n, 9n, 3n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 1: restored sends, local id uniqueness, echo-before-ack
+# ---------------------------------------------------------------------------
+# A Sending row that survives a restart was never acked: once, at launch, it
+# becomes Failed in SQLite (and therefore in RAM too). Mirrors
+# `Store::fail_restored_sending`.
+
+def send_restored_settle(status: MsgStatus) -> MsgStatus:
+  match status:
+    case Sending{}:
+      Failed{}
+    case _:
+      status
+
+law send_restored_sending_fails:
+  {send_restored_settle(Sending{}) == Failed{} : MsgStatus}
+
+law send_restored_settled_kept:
+  {send_restored_settle(Read{}) == Read{} : MsgStatus}
+
+# Local send ids: `local-<launch>-<seq>`. The launch nonce makes ids unique
+# across restarts; the sequence makes them unique within a launch. Mirrors
+# `local_id`.
+
+type LocalId is Data:
+  MkLocalId{launch: Nat, n: Nat, r: Nat}
+
+def local_id(launch: Nat, n: Nat, r: Nat) -> LocalId:
+  MkLocalId{launch, n, r}
+
+def local_id_cmp_random(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def local_id_cmp_seq(r: Cmp, ar: Nat, br: Nat) -> Bool:
+  match r:
+    case EQ{}:
+      local_id_cmp_random(Nat.cmp(ar, br))
+    case _:
+      False{}
+
+def local_id_cmp_launch(r: Cmp, an: Nat, ar: Nat, bn: Nat, br: Nat) -> Bool:
+  match r:
+    case EQ{}:
+      local_id_cmp_seq(Nat.cmp(an, bn), ar, br)
+    case _:
+      False{}
+
+def local_id_same(a: LocalId, b: LocalId) -> Bool:
+  match a:
+    case MkLocalId{al, an, ar}:
+      match b:
+        case MkLocalId{bl, bn, br}:
+          local_id_cmp_launch(Nat.cmp(al, bl), an, ar, bn, br)
+
+law send_local_id_unique:
+  {local_id_same(local_id(1n, 0n, 0n), local_id(2n, 7n, 9n)) == False{} : Bool}
+
+law send_local_id_seq_unique:
+  {local_id_same(local_id(5n, 1n, 3n), local_id(5n, 2n, 3n)) == False{} : Bool}
+
+# Echo-before-ack: an own-message echo while the room has in-flight sends is
+# held (bounded) until its SendAck arrives or the send times out, so the room
+# never shows the echo next to the local row. Mirrors `EchoHolds::echo_holds`.
+
+def echo_holds(from_me: Bool, in_flight: Bool) -> Bool:
+  match from_me:
+    case False{}:
+      False{}
+    case True{}:
+      match in_flight:
+        case False{}:
+          False{}
+        case True{}:
+          True{}
+
+law send_echo_before_ack_single_row:
+  {echo_holds(True{}, True{}) == True{} : Bool}
+
+law send_echo_idle_room_inserts:
+  {echo_holds(True{}, False{}) == False{} : Bool}
+
+law send_echo_other_sender_inserts:
+  {echo_holds(False{}, True{}) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-29 review round 2: random local ids, otid echo matching, discarded rows
+# ---------------------------------------------------------------------------
+# The local id carries a random component on top of launch and sequence, so a
+# fresh id never equals a persisted one even when launch and sequence repeat.
+
+law send_local_id_random_unique:
+  {local_id_same(local_id(5n, 1n, 3n), local_id(5n, 1n, 4n)) == False{} : Bool}
+
+# Echo matching by the offline threading id: the sidecar stamps the otid on
+# BOTH the ack and the echo, so an echo whose otid equals the ack's otid
+# matches the held echo even when their server ids differ (the invented
+# `meta-<otid>` versus the real id). Mirrors `echo_matches_otid`.
+
+def echo_otid_eq(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      True{}
+    case _:
+      False{}
+
+def echo_matches_otid(echo_otid: Nat, ack_otid: Nat) -> Bool:
+  match echo_otid:
+    case 0n:
+      False{}
+    case 1n+p:
+      match ack_otid:
+        case 0n:
+          False{}
+        case 1n+q:
+          echo_otid_eq(Nat.cmp(p, q))
+
+law send_echo_matches_otid:
+  {echo_matches_otid(3n, 3n) == True{} : Bool}
+
+law send_echo_matches_otid_missing:
+  {echo_matches_otid(0n, 3n) == False{} : Bool}
+
+# Discarding a failed row drops exactly that row; the others stay. Mirrors
+# `RoomState::discard_row`.
+
+def rows_after_discard(rows: Nat) -> Nat:
+  match rows:
+    case 0n:
+      0n
+    case 1n+p:
+      p
+
+law send_discard_drops_row:
+  {rows_after_discard(1n) == 0n : Nat}
