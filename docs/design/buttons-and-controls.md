@@ -26,23 +26,24 @@ composition.
 ## Decisions
 
 - `Kind::Primary` → `ButtonVariant::Submit` re-skinned to the accent in
-  `kit()`: the accent roles point at the OS accent (`rune::system_accent()`);
-  every accent FILL (`bg_accent` for badges and switch-on, the submit/contrast
-  fill) is the accent stepped toward black, closed-form, until white ink
-  clears 4.75:1 (blend quantization still lands ≥ 4.6); text, icons and the
-  focus ring keep the raw hue. The 20% white sheen
-  (`submit_highlight`) is neutralized to transparent so it cannot wash the
-  label. Hover and pressed are black overlays (0.22 / 0.5): measured white-on-
-  fill contrast rest/hover/pressed = 4.77/7.00/11.57 dark and
-  4.73/7.00/11.68 light. `Secondary` → `Neutral`, `Ghost` → `Ghost`,
+  `kit()`, which is T-37's `theme::kit(dark, accent)` seeded with the OS
+  accent (`rune::system_accent()`), plus this ticket's overrides: every
+  accent FILL (badge and switch-on `bg_accent`, submit/contrast) is
+  `theme::accent_fill` (the accent darkened until quantized white ink clears
+  4.6:1); text, icons and the focus ring keep the raw hue. The 20% white
+  sheen (`submit_highlight`) is neutralized to transparent so it cannot wash
+  the label. Hover and pressed are black overlays (0.22 / 0.5): measured
+  white-on-fill contrast rest/hover/pressed = 4.62/6.80/11.52 dark and
+  4.64/6.87/11.49 light. `Secondary` → `Neutral`, `Ghost` → `Ghost`,
   `Danger` → `Danger` as before.
 - `Size::Sm` → `ControlSize::Small` (20 pt), `Size::Md` → `ControlSize::Regular`
   (24 pt) — AppKit's control sizes, as rune-kit measures them.
 - Loading button (`controls::loading_button`): the kind's own variant colour,
   built disabled (no hover, press or click — `Button::disabled` at build time,
   not `El::disabled` after), with its 12 pt `Loader` visible in the spinner
-  slot. Every push button reserves that slot invisibly (`button()`), so a
-  button swapping to loading never changes width. Not
+  slot. Every push button reserves that slot invisibly, front and back, so a
+  button swapping to loading never changes width and the rest-state label
+  stays centred (measured margins 32/33 px on the Secondary row). Not
   `ButtonVariant::Loading`, which repaints every variant flat grey.
 - Busy indicators use `Loader` (ring + turning arc), not `Spinner`: the
   `Spinner` is Soft-Radar's 5×5 dot grid (`feedback/radar.rs:1`), which reads
@@ -51,7 +52,7 @@ composition.
 - Forced gallery states come from `rune_kit::State` (`Rest/Hover/Pressed/Focus/
   Disabled`); live hover/press/focus come from the runtime, not this module.
   The submit hover/pressed overlays are a black ramp (0.22 / 0.5): luminance
-  steps of 7.0 and 5.9 points, both themes, and white ink only gains contrast.
+  steps of 7.3 and 6.3 points, both themes, and white ink only gains contrast.
 - The mask lives on the `TextEdit` (`secure`), not in the gallery: the reveal
   toggle only flips `set_revealed`.
 - `rune-kit` is a dependency at the same git rev, `default-features = false`

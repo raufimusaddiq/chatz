@@ -15,16 +15,16 @@ pub use rune_kit::{
 
 /// The token kit every control reads: palette, type scale, radii, motion.
 ///
-/// ponytail: rune-kit's neutral kit (built from `rune::tok::theme`, the same
-/// tokens the app's screens use today) with the accent roles pointed at the OS
-/// accent and Primary re-skinned to it. When T-37's theme lands, point this at
-/// it (or at its extension of the kit); callers do not change.
+/// T-37's [`theme`](super::theme) kit seeded with the OS accent, then the
+/// chat-app extensions this ticket owns: accent fills stepped for white ink
+/// (badges, switch-on, submit), the submit sheen neutralized and a black
+/// hover/press ramp. Callers do not change when the theme moves on.
 pub fn kit(dark: bool) -> Kit {
-    let mut k = Kit::neutral(dark);
-    let accent = rune::system_accent().accent(dark);
-    // Fills read the accent stepped until white ink clears 4.6:1 (badges,
-    // switch-on, submit); text, icons and the focus ring keep the raw hue.
-    let fill = accent_ink_safe(accent);
+    let mut k = super::theme::kit(dark, rune::system_accent().accent(dark));
+    // Text, icons and the focus ring keep the raw accent hue; only the fills
+    // take the stepped one.
+    let accent = k.c.bg_accent;
+    let fill = super::theme::accent_fill(accent);
     k.c.bg_accent = fill;
     k.c.text_accent = accent;
     k.c.icon_accent = accent;
@@ -42,18 +42,6 @@ pub fn kit(dark: bool) -> Kit {
     k.c.contrast_hover = Color::BLACK.alpha(0.22);
     k.c.contrast_pressed = Color::BLACK.alpha(0.5);
     k
-}
-
-/// `accent` darkened until white ink clears 4.6:1, targeting 4.75 so blend
-/// quantization still lands above it. Mixing toward black scales luminance
-/// linearly, so the mix that lands the target is closed-form.
-fn accent_ink_safe(accent: Color) -> Color {
-    let need = 1.05 / 4.75 - 0.05;
-    let l = accent.luminance();
-    if l <= need {
-        return accent;
-    }
-    accent.mix(Color::BLACK, 1.0 - need / l)
 }
 
 /// A button's kind. `Primary` is the one strong action per view.
@@ -114,17 +102,15 @@ fn action_button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size, load
         .control_size(control_size(size))
         .disabled(loading)
         .label_with(move |font, ink| {
+            let slot = || Loader::new().size(12.0).color(ink).build(&kit);
             row()
                 .gap(6.0)
                 .center()
-                .child(
-                    Loader::new()
-                        .size(12.0)
-                        .color(ink)
-                        .build(&kit)
-                        .opacity(if loading { 1.0 } else { 0.0 }),
-                )
+                .child(slot().opacity(if loading { 1.0 } else { 0.0 }))
                 .child(text(label_text).font(font).color(ink))
+                // A matching invisible trailing spacer: the rest-state label
+                // stays centred, and loading never changes the width.
+                .child(slot().opacity(0.0))
         })
 }
 
