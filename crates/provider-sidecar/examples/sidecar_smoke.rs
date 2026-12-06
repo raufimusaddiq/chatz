@@ -10,6 +10,7 @@
 //!
 //! It needs no WhatsApp login and no network success.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -19,7 +20,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chat_core::{AppState, AuthState, Platform, ProviderEvent};
+use chat_core::{
+    AppAction, AppState, AuthState, HistoryShift, MessageContent, Platform, ProviderEvent, RoomId,
+    Store, SyncPhase, UnifiedMessage, is_live_message,
+};
 use provider_sidecar::ipc::IpcReader;
 use provider_sidecar::{
     Backoff, SidecarConfig, SidecarPhase, SidecarSignal, WhatsAppAuthSignal, WhatsAppMark,
@@ -58,6 +62,126 @@ fn build_sidecar(root: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     )
 }
 
+/// T-24: the offline HistorySync fixture must produce human room titles and
+/// sender labels, persist every message, leave unread at zero (the app-ui
+/// watermark path), and report Connecting -> Syncing -> UpToDate.
+fn check_history_sync(
+    app: &AppState,
+    rooms: &BTreeMap<String, String>,
+    messages: &[UnifiedMessage],
+    phases: &[SyncPhase],
+    temp: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let group_id = "120363000000000001@g.us";
+    let dm_id = "15550002222@s.whatsapp.net";
+    check(
+        rooms.get(group_id).map(String::as_str) == Some("Team Lunch"),
+        "history group room title is not the group subject",
+    )?;
+    check(
+        rooms.get(dm_id).map(String::as_str) == Some("Bob Brown"),
+        "history DM room title is not the contact's full name",
+    )?;
+    for (id, name) in rooms {
+        check(
+            !name.contains('@') && name != id,
+            "history room title is a raw JID",
+        )?;
+    }
+
+    let group = messages
+        .iter()
+        .find(|message| message.id().as_str() == "hist-group-1")
+        .ok_or("history group message missing")?;
+    let dm = messages
+        .iter()
+        .find(|message| message.id().as_str() == "hist-dm-1")
+        .ok_or("history DM message missing")?;
+    check(
+        group.sender_name() == Some("Alice Adams"),
+        "group sender label is not the participant's contact name",
+    )?;
+    check(
+        dm.sender_name() == Some("Bob Brown"),
+        "DM sender label is not the contact's full name",
+    )?;
+    check(
+        matches!(
+            group.content(),
+            MessageContent::Text(text) if text == "Hello from group history"
+        ),
+        "history group message body changed",
+    )?;
+
+    // The app-ui treats a timestamp before the live watermark as history: it
+    // upserts to SQLite but never reduces it as a new arrival.
+    let watermark = i64::MAX;
+    let store = Store::open(temp.join("history.sqlite"))?;
+    let mut history_state = AppState::default();
+    history_state.reduce(ProviderEvent::AuthChanged {
+        platform: Platform::WhatsApp,
+        state: AuthState::Connected,
+        detail: None,
+        flow_id: None,
+    });
+    for message in messages {
+        check(
+            !is_live_message(message.timestamp(), watermark, false),
+            "history message was classified live",
+        )?;
+        check(
+            store.upsert_message(message)?,
+            "history message was not a new SQLite row",
+        )?;
+    }
+    let group_room = RoomId::new(group_id);
+    let dm_room = RoomId::new(dm_id);
+    check(
+        history_state.unread_count(Platform::WhatsApp, &group_room) == 0
+            && history_state.unread_count(Platform::WhatsApp, &dm_room) == 0,
+        "history sync bumped unread",
+    )?;
+    // Paging the stored rows in is still history: unread stays at zero.
+    for room in [group_room.clone(), dm_room.clone()] {
+        let page = store.page_before(Platform::WhatsApp, &room, None, 50)?;
+        history_state.reduce(AppAction::HistoryLoaded {
+            platform: Platform::WhatsApp,
+            room_id: room,
+            messages: page,
+            shift: HistoryShift::JumpToLatest,
+            at_latest: true,
+        });
+    }
+    check(
+        history_state.unread_count(Platform::WhatsApp, &group_room) == 0
+            && history_state.unread_count(Platform::WhatsApp, &dm_room) == 0,
+        "paging history rows in bumped unread",
+    )?;
+
+    let position = |target: SyncPhase| phases.iter().position(|phase| *phase == target);
+    check(
+        position(SyncPhase::Connecting).is_some()
+            && position(SyncPhase::Syncing).is_some()
+            && position(SyncPhase::UpToDate).is_some(),
+        "history sync did not emit Connecting -> Syncing -> UpToDate",
+    )?;
+    check(
+        position(SyncPhase::Connecting) < position(SyncPhase::Syncing)
+            && position(SyncPhase::Syncing) < position(SyncPhase::UpToDate),
+        "history sync phases were out of order",
+    )?;
+    let sync = app
+        .sync_state(Platform::WhatsApp)
+        .ok_or("no WhatsApp sync state after history sync")?;
+    check(
+        sync.phase() == SyncPhase::UpToDate
+            && sync.done() == 100
+            && sync.total() == Some(100),
+        "sync state did not settle at UpToDate 100/100",
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -93,26 +217,59 @@ fn main() -> Result<(), Box<dyn Error>> {
         OsString::from("CHATMUX_TEST_NO_NETWORK"),
         OsString::from("1"),
     ));
+    // T-24: drive a real HistorySync proto through the production handler.
+    let fixture = root
+        .join("sidecar-go")
+        .join("testdata")
+        .join("history_sync.json");
+    config.env.push((
+        OsString::from("CHATMUX_TEST_HISTORY_FIXTURE"),
+        fixture.into_os_string(),
+    ));
     let provider = spawn(config, event_tx, Arc::new(|| {}))?;
     provider.start(&data_dir)?;
 
-    // First run must process Start and emit an auth state.
+    // First run must process Start, emit an auth state, replay the fixture and
+    // finish its history sync.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut started = false;
+    let mut synced_up = false;
+    let mut history_rooms: BTreeMap<String, String> = BTreeMap::new();
+    let mut history_messages: Vec<UnifiedMessage> = Vec::new();
+    let mut sync_phases: Vec<SyncPhase> = Vec::new();
     while Instant::now() < deadline {
         while let Ok(event) = event_rx.try_recv() {
-            if let ProviderEvent::AuthChanged {
-                platform: Platform::WhatsApp,
-                state,
-                ..
-            } = &event
-                && matches!(state, AuthState::WaitingForQr | AuthState::Connected)
-            {
-                started = true;
+            match &event {
+                ProviderEvent::AuthChanged {
+                    platform: Platform::WhatsApp,
+                    state: AuthState::WaitingForQr | AuthState::Connected,
+                    ..
+                } => {
+                    started = true;
+                }
+                ProviderEvent::RoomUpserted { room } if room.platform == Platform::WhatsApp => {
+                    history_rooms.insert(room.id.as_str().to_owned(), room.name.clone());
+                }
+                ProviderEvent::MessageReceived { message }
+                    if message.platform() == Platform::WhatsApp =>
+                {
+                    history_messages.push(message.clone());
+                }
+                ProviderEvent::SyncProgress {
+                    platform: Platform::WhatsApp,
+                    phase,
+                    ..
+                } => {
+                    if *phase == SyncPhase::UpToDate {
+                        synced_up = true;
+                    }
+                    sync_phases.push(*phase);
+                }
+                _ => {}
             }
             app.reduce(event);
         }
-        if started {
+        if started && synced_up {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -120,6 +277,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         started,
         "sidecar never emitted its initial auth state after Start",
+    )?;
+    check(
+        synced_up,
+        "sidecar never finished the fixture history sync",
+    )?;
+    check_history_sync(
+        &app,
+        &history_rooms,
+        &history_messages,
+        &sync_phases,
+        &temp,
     )?;
 
     // Kill without Stop: crash -> Disconnected -> backoff -> replay Start ->

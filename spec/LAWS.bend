@@ -2837,3 +2837,85 @@ law slack_release_unbaked_missing:
   for env: Bool
   for file: Bool
   {slack_cred_source(ReleaseBuild{}, env, file, False{}) == SCMissing{} : SlackCredSource}
+
+# ---------------------------------------------------------------------------
+# T-24: WhatsApp history sync progress and backfill safety
+# ---------------------------------------------------------------------------
+# History sync reports one phase per platform. A session may only move forward
+# Connecting -> Syncing -> UpToDate; a later Syncing cannot drag an UpToDate
+# session backwards, and Error is reachable from any phase and is terminal for
+# that session (a new session starts from Connecting). Rust counterpart:
+# chat_core::state::next_sync_phase, called from AppState::apply_sync_progress.
+
+type SyncPhase is Data:
+  SyncConnecting{}
+  SyncSyncing{}
+  SyncUpToDate{}
+  SyncFailed{}
+
+def next_sync_phase(curr: SyncPhase, incoming: SyncPhase) -> SyncPhase:
+  match curr:
+    case SyncFailed{}:
+      SyncFailed{}
+    case SyncUpToDate{}:
+      match incoming:
+        case SyncFailed{}:
+          SyncFailed{}
+        case _:
+          SyncUpToDate{}
+    case SyncConnecting{}:
+      match incoming:
+        case SyncConnecting{}:
+          SyncConnecting{}
+        case SyncSyncing{}:
+          SyncSyncing{}
+        case SyncUpToDate{}:
+          SyncUpToDate{}
+        case SyncFailed{}:
+          SyncFailed{}
+    case SyncSyncing{}:
+      match incoming:
+        case SyncConnecting{}:
+          SyncSyncing{}
+        case SyncSyncing{}:
+          SyncSyncing{}
+        case SyncUpToDate{}:
+          SyncUpToDate{}
+        case SyncFailed{}:
+          SyncFailed{}
+
+law sync_connecting_to_syncing:
+  {next_sync_phase(SyncConnecting{}, SyncSyncing{}) == SyncSyncing{} : SyncPhase}
+
+law sync_syncing_to_up_to_date:
+  {next_sync_phase(SyncSyncing{}, SyncUpToDate{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_never_regresses:
+  {next_sync_phase(SyncSyncing{}, SyncConnecting{}) == SyncSyncing{} : SyncPhase}
+
+law sync_up_to_date_terminal:
+  {next_sync_phase(SyncUpToDate{}, SyncSyncing{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_error_from_any:
+  for curr: SyncPhase
+  {next_sync_phase(curr, SyncFailed{}) == SyncFailed{} : SyncPhase}
+
+law sync_error_terminal:
+  {next_sync_phase(SyncFailed{}, SyncSyncing{}) == SyncFailed{} : SyncPhase}
+
+# Backfill safety: a history-sync message is stored for paging but never bumps
+# unread and never raises a toast. Rust counterparts: chat_core::state::
+# history_unread, called from RoomState::apply_history, and
+# chat_core::notify::is_live_message, called from app_ui::poll.
+
+def sync_history_unread(curr: Nat) -> Nat:
+  curr
+
+law sync_history_never_unread:
+  for curr: Nat
+  {sync_history_unread(curr) == curr : Nat}
+
+law sync_history_never_toasts:
+  for ts: Nat
+  for watermark: Nat
+  {is_live_message(ts, watermark, True{}) == False{} : Bool}

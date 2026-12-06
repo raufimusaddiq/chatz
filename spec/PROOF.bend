@@ -1198,3 +1198,37 @@ def Laws.redirect_default_relay(debug):
       {==}
     case False{}:
       {==}
+
+# T-24: WhatsApp history sync progress and backfill safety.
+
+def Laws.sync_connecting_to_syncing():
+  {==}
+
+def Laws.sync_syncing_to_up_to_date():
+  {==}
+
+def Laws.sync_never_regresses():
+  {==}
+
+def Laws.sync_up_to_date_terminal():
+  {==}
+
+def Laws.sync_error_from_any(curr):
+  match curr:
+    case Laws.SyncConnecting{}:
+      {==}
+    case Laws.SyncSyncing{}:
+      {==}
+    case Laws.SyncUpToDate{}:
+      {==}
+    case Laws.SyncFailed{}:
+      {==}
+
+def Laws.sync_error_terminal():
+  {==}
+
+def Laws.sync_history_never_unread(curr):
+  {==}
+
+def Laws.sync_history_never_toasts(ts, watermark):
+  {==}

@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow"
@@ -38,14 +40,15 @@ import (
 	igsocket "go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	igtypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
-	"maunium.net/go/mautrix/bridgev2"
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
+	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
-	"google.golang.org/protobuf/proto"
+	"maunium.net/go/mautrix/bridgev2"
 )
 
 // maxLineBytes mirrors MAX_IPC_LINE_BYTES on the Rust side (BLUEPRINT 7D).
@@ -56,6 +59,19 @@ const (
 	platformInstagram = "instagram"
 	platformMessenger = "messenger"
 )
+
+// SyncPhase values match chat_core::event::SyncPhase (serde snake_case).
+const (
+	syncConnecting = "connecting"
+	syncSyncing    = "syncing"
+	syncUpToDate   = "up_to_date"
+	syncError      = "error"
+)
+
+// Longest text body sent for one history message. The IPC reader caps a whole
+// line at 1 MiB; this leaves room for JSON and keeps a single huge body from
+// being dropped as an oversized line.
+const maxMessageTextBytes = 64 * 1024
 
 // AuthState::Connected is gated on one of these detail markers, so a bare
 // socket reconnect cannot grant a ConnectedToken before pairing or restore.
@@ -100,6 +116,9 @@ type providerEvent struct {
 	Rows      uint32   `json:"rows,omitempty"`
 	Cookies   string   `json:"cookies,omitempty"`
 	FlowID    string   `json:"flow_id,omitempty"`
+	Phase     string   `json:"phase,omitempty"`
+	Done      uint32   `json:"done,omitempty"`
+	Total     *uint32  `json:"total,omitempty"`
 }
 
 type room struct {
@@ -109,13 +128,14 @@ type room struct {
 }
 
 type message struct {
-	Platform  string `json:"platform"`
-	RoomID    string `json:"room_id"`
-	ID        string `json:"id"`
-	Timestamp int64  `json:"timestamp"`
-	IsFromMe  bool   `json:"is_from_me"`
-	Content   any    `json:"content"`
-	Status    string `json:"status"`
+	Platform   string `json:"platform"`
+	RoomID     string `json:"room_id"`
+	ID         string `json:"id"`
+	Timestamp  int64  `json:"timestamp"`
+	IsFromMe   bool   `json:"is_from_me"`
+	SenderName string `json:"sender_name,omitempty"`
+	Content    any    `json:"content"`
+	Status     string `json:"status"`
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +217,21 @@ func emitAuthForFlow(platform, state string, detail *string, flowID string) {
 	})
 }
 
+// emitSyncProgress reports one history-sync phase. WhatsApp reports a
+// percentage (0..100), so total is 100 while syncing.
+func emitSyncProgress(platform, phase string, done uint32, total *uint32) {
+	if phase == "" {
+		return
+	}
+	emit(providerEvent{
+		Type:     "sync_progress",
+		Platform: platform,
+		Phase:    phase,
+		Done:     done,
+		Total:    total,
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Sidecar state
 // ---------------------------------------------------------------------------
@@ -218,6 +253,10 @@ type sidecarServer struct {
 	platform   string
 	// The in-progress password/2FA flow for this Meta process.
 	meta *metaFlow
+
+	// Human-readable names learned from history sync, push names and group
+	// metadata, keyed by JID. The UI always renders these, never a raw JID.
+	names map[string]string
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -264,6 +303,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.mu.Unlock()
 		logger.Errorf("create data dir: %v", err)
 		emitAuth("error", stringPtr("cannot create WhatsApp data dir: "+err.Error()))
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -274,6 +314,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.mu.Unlock()
 		logger.Errorf("open session store: %v", err)
 		emitAuth("error", stringPtr("cannot open WhatsApp session store: "+err.Error()))
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
 		return
 	}
 	device, err := container.GetFirstDevice(ctx)
@@ -283,6 +324,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.mu.Unlock()
 		logger.Errorf("load device: %v", err)
 		emitAuth("error", stringPtr("cannot load WhatsApp session: "+err.Error()))
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
 		return
 	}
 	client := whatsmeow.NewClient(device, logger.Sub("client"))
@@ -297,6 +339,8 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.started = true
 		s.mu.Unlock()
 		emitAuth("waiting_for_qr", nil)
+		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
+		s.runHistoryFixture()
 		return
 	}
 
@@ -318,9 +362,11 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	s.started = true
 	s.mu.Unlock()
 
+	emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
 	if err := client.Connect(); err != nil {
 		logger.Errorf("connect: %v", err)
 		emitAuth("error", stringPtr("WhatsApp connect failed: "+err.Error()))
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
 	}
 }
 
@@ -595,15 +641,24 @@ func (s *sidecarServer) handleEvent(raw any) {
 		s.mu.Lock()
 		paired := s.client != nil && s.client.Store.ID != nil
 		s.mu.Unlock()
+		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
 		if paired {
 			emitAuth("connected", stringPtr(restoredSignal))
 		}
 	case *events.PairSuccess:
 		emitAuth("connected", stringPtr(pairSignal))
+		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
+	case *events.HistorySync:
+		s.handleHistorySync(evt)
+	case *events.PushName:
+		s.rememberPushName(evt)
+	case *events.GroupInfo:
+		s.handleGroupInfo(evt)
 	case *events.Disconnected:
 		emitAuth("disconnected", stringPtr("socket disconnected"))
 	case *events.LoggedOut:
 		emitAuth("disconnected", stringPtr("logged out"))
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
 	case *events.Message:
 		s.handleMessage(evt)
 	case *events.Receipt:
@@ -629,7 +684,7 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 		Room: &room{
 			ID:       chat,
 			Platform: platformWhatsApp,
-			Name:     chatName(evt),
+			Name:     s.roomName(evt.Info.Chat),
 		},
 	})
 	status := "read"
@@ -639,13 +694,14 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
-			Platform:  platformWhatsApp,
-			RoomID:    chat,
-			ID:        string(evt.Info.ID),
-			Timestamp: evt.Info.Timestamp.UnixMilli(),
-			IsFromMe:  evt.Info.IsFromMe,
-			Content:   content,
-			Status:    status,
+			Platform:   platformWhatsApp,
+			RoomID:     chat,
+			ID:         string(evt.Info.ID),
+			Timestamp:  evt.Info.Timestamp.UnixMilli(),
+			IsFromMe:   evt.Info.IsFromMe,
+			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
+			Content:    content,
+			Status:     status,
 		},
 	})
 }
@@ -666,11 +722,344 @@ func (s *sidecarServer) handleReceipt(evt *events.Receipt) {
 	}
 }
 
-func chatName(evt *events.Message) string {
-	if evt.Info.PushName != "" {
-		return evt.Info.PushName
+// ---------------------------------------------------------------------------
+// History sync: rooms, human names, sender labels, progress
+// ---------------------------------------------------------------------------
+
+// rememberName caches a human name for a JID. Empty values are ignored so a
+// missing push name never erases a good contact or group name.
+func (s *sidecarServer) rememberName(jid, name string) {
+	jid = strings.TrimSpace(jid)
+	name = strings.TrimSpace(name)
+	if jid == "" || name == "" {
+		return
 	}
-	return evt.Info.Chat.String()
+	s.mu.Lock()
+	if s.names == nil {
+		s.names = make(map[string]string)
+	}
+	s.names[jid] = name
+	s.mu.Unlock()
+}
+
+// cachedName returns a previously learned name, then falls back to whatsmeow's
+// contact store. The result is cached so each JID costs one lookup.
+func (s *sidecarServer) cachedName(jid types.JID) string {
+	if jid.IsEmpty() {
+		return ""
+	}
+	s.mu.Lock()
+	name := s.names[jid.String()]
+	client := s.client
+	s.mu.Unlock()
+	if name != "" {
+		return name
+	}
+	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	info, err := client.Store.Contacts.GetContact(ctx, jid)
+	if err != nil || !info.Found {
+		return ""
+	}
+	for _, candidate := range []string{info.FullName, info.FirstName, info.BusinessName, info.PushName} {
+		if strings.TrimSpace(candidate) != "" {
+			s.rememberName(jid.String(), candidate)
+			return candidate
+		}
+	}
+	return ""
+}
+
+// formatJIDName is the last-resort label. It never returns a raw JID.
+func formatJIDName(jid types.JID) string {
+	if jid.IsEmpty() {
+		return "Unknown"
+	}
+	switch jid.Server {
+	case types.GroupServer:
+		return "Group"
+	case types.NewsletterServer:
+		return "Channel"
+	case types.BroadcastServer:
+		return "Broadcast"
+	}
+	user := strings.TrimSpace(jid.User)
+	if user == "" {
+		return "Chat"
+	}
+	if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
+		if strings.HasPrefix(user, "+") {
+			return user
+		}
+		return "+" + user
+	}
+	return user
+}
+
+// roomName is the only title the UI sees: group subject first, then a contact's
+// full/push name, then a formatted phone (never a raw JID).
+func (s *sidecarServer) roomName(chat types.JID) string {
+	if name := s.cachedName(chat); name != "" {
+		return name
+	}
+	if chat.Server == types.GroupServer {
+		return "Group"
+	}
+	return formatJIDName(chat)
+}
+
+// senderName labels one message. Our own sends are "You"; group participants
+// and DM contacts resolve to a human name or a formatted phone.
+func (s *sidecarServer) senderName(sender types.JID, pushName string, fromMe bool) string {
+	if fromMe {
+		return "You"
+	}
+	if name := s.cachedName(sender); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(pushName); name != "" {
+		s.rememberName(sender.String(), name)
+		return name
+	}
+	return formatJIDName(sender)
+}
+
+func (s *sidecarServer) persistPushName(rawJID, name string) {
+	jid, err := types.ParseJID(rawJID)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := client.Store.Contacts.PutPushName(ctx, jid, name); err != nil {
+		logger.Warnf("store push name: %v", err)
+	}
+}
+
+func (s *sidecarServer) persistContactName(rawJID, first, full string) {
+	jid, err := types.ParseJID(rawJID)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := client.Store.Contacts.PutContactName(ctx, jid, first, full); err != nil {
+		logger.Warnf("store contact name: %v", err)
+	}
+}
+
+func (s *sidecarServer) rememberPushName(evt *events.PushName) {
+	name := strings.TrimSpace(evt.NewPushName)
+	if name == "" {
+		return
+	}
+	s.rememberName(evt.JID.String(), name)
+	if !evt.JIDAlt.IsEmpty() {
+		s.rememberName(evt.JIDAlt.String(), name)
+	}
+	s.persistPushName(evt.JID.String(), name)
+}
+
+func (s *sidecarServer) handleGroupInfo(evt *events.GroupInfo) {
+	if evt == nil || evt.Name == nil {
+		return
+	}
+	name := strings.TrimSpace(evt.Name.Name)
+	if name == "" {
+		return
+	}
+	s.rememberName(evt.JID.String(), name)
+	emit(providerEvent{
+		Type: "room_upserted",
+		Room: &room{ID: evt.JID.String(), Platform: platformWhatsApp, Name: name},
+	})
+}
+
+// handleHistorySync turns one downloaded HistorySync blob into the same
+// room_upserted / message_received events as live traffic, plus progress. It
+// walks conversations and messages one at a time and emits immediately, so a
+// large sync is not accumulated in RAM on this side; the Rust reader's bounded
+// channel and the stdout pipe provide backpressure. Historical timestamps stay
+// in the past, so the existing live watermark treats them as backfill (no
+// unread, no toast) and SQLite pages them in.
+func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
+	if evt == nil || evt.Data == nil {
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+		return
+	}
+	data := evt.Data
+	// Learn names first so both room titles and sender labels are human.
+	for _, push := range data.GetPushnames() {
+		name := strings.TrimSpace(push.GetPushname())
+		if name == "" {
+			continue
+		}
+		s.rememberName(push.GetID(), name)
+		s.persistPushName(push.GetID(), name)
+	}
+	for _, contact := range data.GetInlineContacts() {
+		name := firstNonEmpty(contact.GetFullName(), contact.GetFirstName(), contact.GetUsername())
+		if name == "" {
+			continue
+		}
+		s.rememberName(contact.GetPnJID(), name)
+		s.rememberName(contact.GetLidJID(), name)
+		s.persistContactName(contact.GetPnJID(), contact.GetFirstName(), contact.GetFullName())
+	}
+
+	done := data.GetProgress()
+	if evt.Notification != nil && evt.Notification.GetProgress() > done {
+		done = evt.Notification.GetProgress()
+	}
+	total := uint32(100)
+	emitSyncProgress(platformWhatsApp, syncSyncing, done, &total)
+	for _, conv := range data.GetConversations() {
+		s.handleHistoryConversation(conv)
+	}
+	if done >= total {
+		emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
+	}
+}
+
+func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversation) {
+	if conv == nil {
+		return
+	}
+	chatJID, err := types.ParseJID(conv.GetID())
+	if err != nil {
+		// Older chunks may carry only one of the alternate JIDs.
+		for _, alt := range []string{conv.GetNewJID(), conv.GetOldJID(), conv.GetPnJID(), conv.GetLidJID()} {
+			if parsed, parseErr := types.ParseJID(alt); parseErr == nil {
+				chatJID, err = parsed, nil
+				break
+			}
+		}
+	}
+	if err != nil {
+		logger.Warnf("history conversation has no usable JID")
+		return
+	}
+	name := firstNonEmpty(conv.GetName(), conv.GetDisplayName(), conv.GetUsername())
+	if name != "" {
+		s.rememberName(chatJID.String(), name)
+		s.rememberName(conv.GetPnJID(), name)
+		s.rememberName(conv.GetLidJID(), name)
+	}
+	emit(providerEvent{
+		Type: "room_upserted",
+		Room: &room{ID: chatJID.String(), Platform: platformWhatsApp, Name: s.roomName(chatJID)},
+	})
+	for _, historyMsg := range conv.GetMessages() {
+		if historyMsg == nil {
+			continue
+		}
+		s.emitHistoryMessage(chatJID, historyMsg.GetMessage())
+	}
+}
+
+func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebMessageInfo) {
+	if webMsg == nil {
+		return
+	}
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return
+	}
+	evt, err := client.ParseWebMessage(chatJID, webMsg)
+	if err != nil {
+		// System/protocol rows without a sender are not displayable messages.
+		logger.Debugf("history message skipped: %v", err)
+		return
+	}
+	status := "read"
+	if evt.Info.IsFromMe {
+		status = "delivered"
+	}
+	emit(providerEvent{
+		Type: "message_received",
+		Message: &message{
+			Platform:   platformWhatsApp,
+			RoomID:     chatJID.String(),
+			ID:         string(evt.Info.ID),
+			Timestamp:  evt.Info.Timestamp.UnixMilli(),
+			IsFromMe:   evt.Info.IsFromMe,
+			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
+			Content:    contentOf(evt.Message),
+			Status:     status,
+		},
+	})
+}
+
+// runHistoryFixture is the offline test path: CHATMUX_TEST_NO_NETWORK starts
+// the sidecar without dialing, and CHATMUX_TEST_HISTORY_FIXTURE feeds a real
+// HistorySync proto through the production handler.
+func (s *sidecarServer) runHistoryFixture() {
+	path := os.Getenv("CHATMUX_TEST_HISTORY_FIXTURE")
+	if path == "" {
+		return
+	}
+	data, err := loadHistoryFixture(path)
+	if err != nil {
+		logger.Errorf("load history fixture: %v", err)
+		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+		return
+	}
+	s.handleHistorySync(&events.HistorySync{Data: data})
+}
+
+func loadHistoryFixture(path string) (*waHistorySync.HistorySync, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var data waHistorySync.HistorySync
+	if err := protojson.Unmarshal(raw, &data); err != nil {
+		return nil, err
+	}
+	return &data, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func truncateText(text string) string {
+	const ellipsis = "..."
+	if len(text) <= maxMessageTextBytes {
+		return text
+	}
+	var out strings.Builder
+	limit := maxMessageTextBytes - len(ellipsis)
+	for _, r := range text {
+		if out.Len()+len(string(r)) > limit {
+			break
+		}
+		out.WriteRune(r)
+	}
+	out.WriteString(ellipsis)
+	return out.String()
 }
 
 func contentOf(msg *waE2E.Message) any {
@@ -678,16 +1067,16 @@ func contentOf(msg *waE2E.Message) any {
 		return "unsupported"
 	}
 	if text := msg.GetConversation(); text != "" {
-		return map[string]any{"text": text}
+		return map[string]any{"text": truncateText(text)}
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
-		return map[string]any{"text": ext.GetText()}
+		return map[string]any{"text": truncateText(ext.GetText())}
 	}
 	if img := msg.GetImageMessage(); img != nil {
-		return map[string]any{"image": map[string]any{"url": img.GetURL()}}
+		return map[string]any{"image": map[string]any{"url": truncateText(img.GetURL())}}
 	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		return map[string]any{"file": map[string]any{"name": doc.GetFileName()}}
+		return map[string]any{"file": map[string]any{"name": truncateText(doc.GetFileName())}}
 	}
 	return "unsupported"
 }
@@ -1027,8 +1416,8 @@ func (s *sidecarServer) fakeJar(platform string) *igcookies.Cookies {
 	jar := &igcookies.Cookies{Platform: metaPlatformTypes(platform)}
 	if platform == platformMessenger {
 		jar.UpdateValues(map[igcookies.MetaCookieName]string{
-			igcookies.FBCookieXS:    "FAKE-MESSENGER-XS",
-			igcookies.FBCookieCUser: "42",
+			igcookies.FBCookieXS:     "FAKE-MESSENGER-XS",
+			igcookies.FBCookieCUser:  "42",
 			igcookies.MetaCookieDatr: "FAKE-DATR",
 		})
 	} else {
