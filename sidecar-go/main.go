@@ -260,6 +260,9 @@ type sidecarServer struct {
 	// History sync types already processed in this session. INITIAL_BOOTSTRAP
 	// plus RECENT is the recent window; no later 100% progress is required.
 	historyTypes map[waHistorySync.HistorySync_HistorySyncType]bool
+	// True when this process started with an existing link. Only then is a
+	// Connected a restore with no new history; a fresh pair still expects one.
+	restoredAtStart bool
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -344,14 +347,20 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		s.mu.Unlock()
 		emitAuth("waiting_for_qr", nil)
 		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
-		if os.Getenv("CHATMUX_TEST_FAKE_CONNECTED") == "1" {
+		switch os.Getenv("CHATMUX_TEST_FAKE_CONNECTED") {
+		case "pair_success":
+			emitAuth("connected", stringPtr(pairSignal))
+		case "restored_session":
 			emitAuth("connected", stringPtr(restoredSignal))
+			total := uint32(100)
+			emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 		}
 		s.runHistoryFixture()
 		return
 	}
 
-	if client.Store.ID == nil {
+	restored := client.Store.ID != nil
+	if !restored {
 		qrChannel, qrErr := client.GetQRChannel(ctx)
 		if qrErr != nil {
 			logger.Errorf("qr channel: %v", qrErr)
@@ -361,8 +370,11 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		emitAuth("waiting_for_qr", nil)
 	} else {
 		emitAuth("connected", stringPtr(restoredSignal))
+		total := uint32(100)
+		emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 	}
 
+	s.restoredAtStart = restored
 	s.client = client
 	s.container = container
 	s.cancel = cancel
@@ -647,10 +659,15 @@ func (s *sidecarServer) handleEvent(raw any) {
 	case *events.Connected:
 		s.mu.Lock()
 		paired := s.client != nil && s.client.Store.ID != nil
+		restored := s.restoredAtStart
 		s.mu.Unlock()
 		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
-		if paired {
+		// Only a process that started with an existing link is a restore; a
+		// Connected after a fresh pair still expects a history sync.
+		if paired && restored {
 			emitAuth("connected", stringPtr(restoredSignal))
+			total := uint32(100)
+			emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 		}
 	case *events.PairSuccess:
 		emitAuth("connected", stringPtr(pairSignal))
@@ -1186,6 +1203,7 @@ func (s *sidecarServer) shutdown() {
 	s.started = false
 	s.igStarted = false
 	s.platform = ""
+	s.restoredAtStart = false
 	s.meta = nil
 	s.mu.Unlock()
 	if flow != nil {

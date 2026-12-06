@@ -1245,12 +1245,22 @@ def Laws.sync_quiet_needs_a_chunk():
 def Laws.sync_history_missing_errors():
   {==}
 
-def Laws.sync_history_present_no_error(now, connected_at, wait):
+def Laws.sync_history_present_no_error(now, connected_at, wait, fresh_pairing):
   match connected_at:
     case 0n:
       {==}
     case 1n+p:
       {==}
 
-def Laws.sync_history_not_connected_no_error(now, wait):
+def Laws.sync_history_not_connected_no_error(now, wait, fresh_pairing):
+  {==}
+
+def Laws.sync_history_missing_only_after_pairing(now, connected_at, wait):
+  match connected_at:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def Laws.restored_session_no_history_error():
   {==}

@@ -189,8 +189,8 @@ fn collect_sync_phases(
     binary: &Path,
     data_dir: &Path,
     env: &[(&str, &str)],
-    want: SyncPhase,
-    timeout: Duration,
+    until: Option<SyncPhase>,
+    window: Duration,
 ) -> Result<Vec<SyncPhase>, Box<dyn Error>> {
     fs::create_dir_all(data_dir)?;
     let (event_tx, mut event_rx) = mpsc::channel::<ProviderEvent>(256);
@@ -205,7 +205,7 @@ fn collect_sync_phases(
     let provider = spawn(config, event_tx, Arc::new(|| {}))?;
     provider.start(data_dir)?;
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + window;
     let mut phases = Vec::new();
     let mut seen = false;
     while Instant::now() < deadline {
@@ -217,7 +217,7 @@ fn collect_sync_phases(
             } = event
             {
                 phases.push(phase);
-                if phase == want {
+                if until.is_some_and(|target| phase == target) {
                     seen = true;
                 }
             }
@@ -232,7 +232,9 @@ fn collect_sync_phases(
     while Instant::now() < deadline && provider.phase() != SidecarPhase::Stopped {
         std::thread::sleep(Duration::from_millis(20));
     }
-    check(seen, &format!("sync watchdog never reached {want:?}"))?;
+    if let Some(want) = until {
+        check(seen, &format!("sync watchdog never reached {want:?}"))?;
+    }
     Ok(phases)
 }
 
@@ -527,7 +529,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ("CHATMUX_SYNC_QUIET_MS", "300"),
             ("CHATMUX_TEST_HISTORY_FIXTURE", partial_fixture_text),
         ],
-        SyncPhase::UpToDate,
+        Some(SyncPhase::UpToDate),
         Duration::from_secs(10),
     )?;
     check(
@@ -535,16 +537,37 @@ fn main() -> Result<(), Box<dyn Error>> {
         "partial history sync never emitted Syncing",
     )?;
 
-    // T-24 fix: a paired session that receives no history chunk reports Error
+    // T-24 fix: a restored session has no new history, so it goes straight to
+    // UpToDate and must never report the missing-history Error.
+    let restored_phases = collect_sync_phases(
+        &binary,
+        &temp.join("restored-data"),
+        &[
+            ("CHATMUX_TEST_FAKE_CONNECTED", "restored_session"),
+            ("CHATMUX_SYNC_HISTORY_TIMEOUT_MS", "300"),
+        ],
+        None,
+        Duration::from_secs(2),
+    )?;
+    check(
+        restored_phases.contains(&SyncPhase::UpToDate),
+        "restored session did not report UpToDate",
+    )?;
+    check(
+        !restored_phases.contains(&SyncPhase::Error),
+        "restored session wrongly reported a missing-history Error",
+    )?;
+
+    // T-24 fix: a FRESH pairing that receives no history chunk reports Error
     // instead of pretending it is still syncing forever.
     let error_phases = collect_sync_phases(
         &binary,
         &temp.join("error-data"),
         &[
-            ("CHATMUX_TEST_FAKE_CONNECTED", "1"),
+            ("CHATMUX_TEST_FAKE_CONNECTED", "pair_success"),
             ("CHATMUX_SYNC_HISTORY_TIMEOUT_MS", "300"),
         ],
-        SyncPhase::Error,
+        Some(SyncPhase::Error),
         Duration::from_secs(10),
     )?;
     check(

@@ -2953,13 +2953,17 @@ law sync_quiet_not_before_threshold:
 law sync_quiet_needs_a_chunk:
   {sync_quiet_completes(10n, 0n, 1n) == False{} : Bool}
 
-# A paired/restored WhatsApp session expects a history sync. If no chunk at
-# all arrives within the wait window, report an Error instead of sitting in
-# "Syncing" or pretending history arrived. A new Connected event resets the
-# window, so the user can retry. Rust counterpart:
-# provider_sidecar::sync_history_missing, called from spawn_sync_watchdog.
+# Only a FRESH pairing expects a history sync. A restored session (every app
+# restart with an existing link) gets no new HistorySync, so a missing chunk
+# there is normal and must never become an Error. If no chunk arrives within
+# the wait window after pair_success, report an Error instead of sitting in
+# "Syncing". A new Connected event resets the window, so the user can retry.
+# Rust counterpart: provider_sidecar::sync_history_missing, called from
+# spawn_sync_watchdog.
 
-def sync_history_missing(now: Nat, connected_at: Nat, wait: Nat, saw_history: Bool) -> Bool:
+def sync_history_missing(
+  now: Nat, connected_at: Nat, wait: Nat, saw_history: Bool, fresh_pairing: Bool
+) -> Bool:
   match connected_at:
     case 0n:
       False{}
@@ -2968,18 +2972,33 @@ def sync_history_missing(now: Nat, connected_at: Nat, wait: Nat, saw_history: Bo
         case True{}:
           False{}
         case False{}:
-          sync_due(now, 1n+p, wait)
+          match fresh_pairing:
+            case True{}:
+              sync_due(now, 1n+p, wait)
+            case False{}:
+              False{}
 
 law sync_history_missing_errors:
-  {sync_history_missing(10n, 5n, 3n, False{}) == True{} : Bool}
+  {sync_history_missing(10n, 5n, 3n, False{}, True{}) == True{} : Bool}
 
 law sync_history_present_no_error:
   for now: Nat
   for connected_at: Nat
   for wait: Nat
-  {sync_history_missing(now, connected_at, wait, True{}) == False{} : Bool}
+  for fresh_pairing: Bool
+  {sync_history_missing(now, connected_at, wait, True{}, fresh_pairing) == False{} : Bool}
 
 law sync_history_not_connected_no_error:
   for now: Nat
   for wait: Nat
-  {sync_history_missing(now, 0n, wait, False{}) == False{} : Bool}
+  for fresh_pairing: Bool
+  {sync_history_missing(now, 0n, wait, False{}, fresh_pairing) == False{} : Bool}
+
+law sync_history_missing_only_after_pairing:
+  for now: Nat
+  for connected_at: Nat
+  for wait: Nat
+  {sync_history_missing(now, connected_at, wait, False{}, False{}) == False{} : Bool}
+
+law restored_session_no_history_error:
+  {sync_history_missing(10n, 5n, 3n, False{}, False{}) == False{} : Bool}

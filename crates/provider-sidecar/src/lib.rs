@@ -486,20 +486,27 @@ pub fn sync_quiet_completes(now_ms: i64, last_chunk_ms: i64, quiet_ms: i64) -> b
     last_chunk_ms > 0 && now_ms >= last_chunk_ms.saturating_add(quiet_ms)
 }
 
-/// A connected session that has not seen a single history chunk within
-/// `wait_ms` is an error, not an endless "Syncing". Mirrors
+/// A FRESH pairing that has not seen a single history chunk within `wait_ms`
+/// is an error, not an endless "Syncing". A restored session never had new
+/// history to receive, so it must never report this error. Mirrors
 /// `sync_history_missing` in `spec/LAWS.bend`.
 ///
 /// LAW: sync_history_missing_errors
 /// LAW: sync_history_present_no_error
 /// LAW: sync_history_not_connected_no_error
+/// LAW: sync_history_missing_only_after_pairing
+/// LAW: restored_session_no_history_error
 pub fn sync_history_missing(
     now_ms: i64,
     connected_at_ms: i64,
     wait_ms: i64,
     saw_history: bool,
+    fresh_pairing: bool,
 ) -> bool {
-    !saw_history && connected_at_ms > 0 && now_ms >= connected_at_ms.saturating_add(wait_ms)
+    fresh_pairing
+        && !saw_history
+        && connected_at_ms > 0
+        && now_ms >= connected_at_ms.saturating_add(wait_ms)
 }
 
 /// Default quiet window before a non-100% history sync is treated as done.
@@ -534,6 +541,7 @@ struct SyncWatch {
     quiet_ms: i64,
     history_wait_ms: i64,
     connected_at: AtomicI64,
+    fresh_pairing: AtomicBool,
     last_chunk: AtomicI64,
     done: AtomicI64,
     total: AtomicI64,
@@ -551,6 +559,7 @@ impl SyncWatch {
                 SYNC_HISTORY_WAIT_MS,
             ),
             connected_at: AtomicI64::new(0),
+            fresh_pairing: AtomicBool::new(false),
             last_chunk: AtomicI64::new(0),
             done: AtomicI64::new(0),
             total: AtomicI64::new(-1),
@@ -559,8 +568,12 @@ impl SyncWatch {
         }
     }
 
-    fn connected(&self, now: i64) {
-        self.connected_at.store(now, Ordering::Relaxed);
+    fn connected(&self, now: i64, fresh_pairing: bool) {
+        // Only pair_success expects a new history sync.
+        self.fresh_pairing
+            .store(fresh_pairing, Ordering::Relaxed);
+        self.connected_at
+            .store(if fresh_pairing { now } else { 0 }, Ordering::Relaxed);
         self.last_chunk.store(0, Ordering::Relaxed);
         self.done.store(0, Ordering::Relaxed);
         self.total.store(-1, Ordering::Relaxed);
@@ -569,6 +582,7 @@ impl SyncWatch {
 
     fn disconnected(&self) {
         self.connected_at.store(0, Ordering::Relaxed);
+        self.fresh_pairing.store(false, Ordering::Relaxed);
         self.last_chunk.store(0, Ordering::Relaxed);
         self.finished.store(false, Ordering::Relaxed);
     }
@@ -649,6 +663,7 @@ fn spawn_sync_watchdog(
                     watch.connected_at.load(Ordering::Relaxed),
                     watch.history_wait_ms,
                     watch.saw_history(),
+                    watch.fresh_pairing.load(Ordering::Relaxed),
                 ) {
                     eprintln!("provider-sidecar: WhatsApp history sync not received");
                     let event = ProviderEvent::SyncProgress {
@@ -1546,9 +1561,13 @@ impl Supervisor {
             ProviderEvent::AuthChanged {
                 platform: Platform::WhatsApp,
                 state,
+                detail,
                 ..
             } => match state {
-                AuthState::Connected => watch.connected(now_ms()),
+                AuthState::Connected => {
+                    let fresh_pairing = detail.as_deref() == Some("pair_success");
+                    watch.connected(now_ms(), fresh_pairing);
+                }
                 AuthState::WaitingForQr
                 | AuthState::Disconnected
                 | AuthState::Error => watch.disconnected(),
