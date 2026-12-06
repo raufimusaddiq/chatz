@@ -78,6 +78,45 @@ pub fn next_sync_phase(current: SyncPhase, incoming: SyncPhase) -> SyncPhase {
     }
 }
 
+/// What the sidebar and chat header show for one platform. Derived state only;
+/// it is never stored, so two sources of truth cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformStatus {
+    SignedOut,
+    Connecting,
+    Syncing,
+    UpToDate,
+    Error,
+}
+
+/// The status shown for one platform. A pure function of the auth state and
+/// the latest reported sync phase: no counters, no clock, no provider. A
+/// connected platform with no sync report is `UpToDate` (no session running).
+/// Mirrors `platform_status` in `spec/LAWS.bend`.
+///
+/// LAW: status_signed_out_when_disconnected
+/// LAW: status_signed_out_ignores_sync
+/// LAW: status_waiting_is_signed_out
+/// LAW: status_auth_error_is_error
+/// LAW: status_error_ignores_sync
+/// LAW: status_connected_no_report_up_to_date
+/// LAW: status_connected_connecting
+/// LAW: status_connected_syncing
+/// LAW: status_connected_up_to_date
+/// LAW: status_connected_sync_error
+pub fn platform_status(auth: AuthState, sync: Option<SyncPhase>) -> PlatformStatus {
+    match auth {
+        AuthState::Connected => match sync {
+            None | Some(SyncPhase::UpToDate) => PlatformStatus::UpToDate,
+            Some(SyncPhase::Connecting) => PlatformStatus::Connecting,
+            Some(SyncPhase::Syncing) => PlatformStatus::Syncing,
+            Some(SyncPhase::Error) => PlatformStatus::Error,
+        },
+        AuthState::Error => PlatformStatus::Error,
+        _ => PlatformStatus::SignedOut,
+    }
+}
+
 /// Latest accepted history-sync status for one platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyncState {

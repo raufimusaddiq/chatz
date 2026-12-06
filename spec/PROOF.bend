@@ -1330,3 +1330,79 @@ def Laws.sync_phase_complete_up_to_date():
 
 def Laws.sync_phase_partial_syncing():
   {==}
+
+# T-26: per-platform connection/sync status.
+def Laws.status_signed_out_when_disconnected():
+  {==}
+
+def Laws.status_signed_out_ignores_sync(phase):
+  match phase:
+    case Laws.SyncConnecting{}:
+      {==}
+    case Laws.SyncSyncing{}:
+      {==}
+    case Laws.SyncUpToDate{}:
+      {==}
+    case Laws.SyncFailed{}:
+      {==}
+
+def Laws.status_waiting_is_signed_out():
+  {==}
+
+def Laws.status_auth_error_is_error():
+  {==}
+
+def Laws.status_error_ignores_sync(phase):
+  match phase:
+    case Laws.SyncConnecting{}:
+      {==}
+    case Laws.SyncSyncing{}:
+      {==}
+    case Laws.SyncUpToDate{}:
+      {==}
+    case Laws.SyncFailed{}:
+      {==}
+
+def Laws.status_connected_no_report_up_to_date():
+  {==}
+
+def Laws.status_connected_connecting():
+  {==}
+
+def Laws.status_connected_syncing():
+  {==}
+
+def Laws.status_connected_up_to_date():
+  {==}
+
+def Laws.status_connected_sync_error():
+  {==}
+
+# T-26: one-time release cleanup of demo seed rows.
+def Laws.seed_cleanup_clears_demo(r):
+  match r:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
+      {==}
+
+def Laws.seed_cleanup_keeps_real(r):
+  match r:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
+      {==}
+
+def Laws.seed_cleanup_keeps_same_id_other_platform(r):
+  match r:
+    case Laws.MkSeedRows{demo, real, same_id_other}:
+      {==}
+
+def Laws.seed_purge_runs_first_release():
+  {==}
+
+def Laws.seed_purge_skipped_when_done():
+  {==}
+
+def Laws.seed_purge_skipped_in_debug(demo_purged):
+  match demo_purged:
+    case True{}:
+      {==}
+    case False{}:
+      {==}

@@ -3170,3 +3170,141 @@ law sync_phase_complete_up_to_date:
 
 law sync_phase_partial_syncing:
   {sync_phase_for(False{}) == SyncSyncing{} : SyncPhase}
+
+# ---------------------------------------------------------------------------
+# T-26: per-platform connection/sync status
+# ---------------------------------------------------------------------------
+# The sidebar and the chat header show one status per platform. It is a pure
+# function of the auth state and the latest sync phase: it never reads message
+# counters, the clock or the provider. A connected platform that has not
+# reported a sync yet is Up to date, because no session is in progress.
+# Rust counterpart: chat_core::state::platform_status, called from
+# app_ui::platform_sidebar and app_ui::chat_area.
+
+type PlatformStatus is Data:
+  StatusSignedOut{}
+  StatusConnecting{}
+  StatusSyncing{}
+  StatusUpToDate{}
+  StatusError{}
+
+def platform_status(auth: AuthState, reported: Bool, phase: SyncPhase) -> PlatformStatus:
+  match auth:
+    case Connected{}:
+      match reported:
+        case False{}:
+          StatusUpToDate{}
+        case True{}:
+          match phase:
+            case SyncConnecting{}:
+              StatusConnecting{}
+            case SyncSyncing{}:
+              StatusSyncing{}
+            case SyncUpToDate{}:
+              StatusUpToDate{}
+            case SyncFailed{}:
+              StatusError{}
+    case Error{}:
+      StatusError{}
+    case _:
+      StatusSignedOut{}
+
+law status_signed_out_when_disconnected:
+  {platform_status(Disconnected{}, True{}, SyncSyncing{}) == StatusSignedOut{} : PlatformStatus}
+
+law status_signed_out_ignores_sync:
+  for phase: SyncPhase
+  {platform_status(Disconnected{}, True{}, phase) == StatusSignedOut{} : PlatformStatus}
+
+law status_waiting_is_signed_out:
+  {platform_status(WaitingForQr{}, False{}, SyncConnecting{}) == StatusSignedOut{} : PlatformStatus}
+
+law status_auth_error_is_error:
+  {platform_status(Error{}, False{}, SyncConnecting{}) == StatusError{} : PlatformStatus}
+
+law status_error_ignores_sync:
+  for phase: SyncPhase
+  {platform_status(Error{}, True{}, phase) == StatusError{} : PlatformStatus}
+
+law status_connected_no_report_up_to_date:
+  {platform_status(Connected{}, False{}, SyncConnecting{}) == StatusUpToDate{} : PlatformStatus}
+
+law status_connected_connecting:
+  {platform_status(Connected{}, True{}, SyncConnecting{}) == StatusConnecting{} : PlatformStatus}
+
+law status_connected_syncing:
+  {platform_status(Connected{}, True{}, SyncSyncing{}) == StatusSyncing{} : PlatformStatus}
+
+law status_connected_up_to_date:
+  {platform_status(Connected{}, True{}, SyncUpToDate{}) == StatusUpToDate{} : PlatformStatus}
+
+law status_connected_sync_error:
+  {platform_status(Connected{}, True{}, SyncFailed{}) == StatusError{} : PlatformStatus}
+
+# ---------------------------------------------------------------------------
+# T-26: one-time release cleanup of demo seed rows
+# ---------------------------------------------------------------------------
+# Cached rows are keyed by (platform, room id), so the same id can legitimately
+# exist on two networks (L5). A release start deletes only the exact
+# (platform, room id) PAIRS in DEMO_ROOMS, once: the `demo_purged` flag in
+# settings.json records success, and a debug build never purges its own
+# dataset. Rust counterparts: chat_core::store::Store::purge_demo_rows and
+# chat_core::settings::seed_purge_needed, both called from app_ui::init.
+
+type SeedRows is Data:
+  MkSeedRows{demo: Nat, real: Nat, same_id_other: Nat}
+
+def seed_cleanup(r: SeedRows) -> SeedRows:
+  match r:
+    case MkSeedRows{_, real, same_id_other}:
+      MkSeedRows{0n, real, same_id_other}
+
+def seed_demo_rows(r: SeedRows) -> Nat:
+  match r:
+    case MkSeedRows{demo, _, _}:
+      demo
+
+def seed_real_rows(r: SeedRows) -> Nat:
+  match r:
+    case MkSeedRows{_, real, _}:
+      real
+
+def seed_same_id_other(r: SeedRows) -> Nat:
+  match r:
+    case MkSeedRows{_, _, same_id_other}:
+      same_id_other
+
+law seed_cleanup_clears_demo:
+  for r: SeedRows
+  {seed_demo_rows(seed_cleanup(r)) == 0n : Nat}
+
+law seed_cleanup_keeps_real:
+  for r: SeedRows
+  {seed_real_rows(seed_cleanup(r)) == seed_real_rows(r) : Nat}
+
+law seed_cleanup_keeps_same_id_other_platform:
+  for r: SeedRows
+  {seed_same_id_other(seed_cleanup(r)) == seed_same_id_other(r) : Nat}
+
+# The purge runs exactly once per install: the flag skips later starts, and a
+# debug build never purges the dataset it is demonstrating.
+def seed_purge_needed(demo_purged: Bool, debug_build: Bool) -> Bool:
+  match demo_purged:
+    case True{}:
+      False{}
+    case False{}:
+      match debug_build:
+        case True{}:
+          False{}
+        case False{}:
+          True{}
+
+law seed_purge_runs_first_release:
+  {seed_purge_needed(False{}, False{}) == True{} : Bool}
+
+law seed_purge_skipped_when_done:
+  {seed_purge_needed(True{}, False{}) == False{} : Bool}
+
+law seed_purge_skipped_in_debug:
+  for demo_purged: Bool
+  {seed_purge_needed(demo_purged, True{}) == False{} : Bool}

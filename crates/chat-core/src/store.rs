@@ -137,6 +137,45 @@ LIMIT ?2 OFFSET ?3
 /// Largest page the search UI may request. Mirrors `50n` in spec/LAWS.bend.
 pub const SEARCH_PAGE_MAX: u32 = 50;
 
+/// Every (platform, room id) pair the debug-only demo seed has ever produced
+/// (T-26). Release builds delete exactly these cached rows once, so a
+/// demo/development install never turns into fake chats in a release build.
+/// Pairs, not bare ids: the same id on another platform is a different room
+/// (L5) and must survive. Real provider pairs (JIDs, numeric chat ids) are
+/// never in this list.
+pub const DEMO_ROOMS: &[(Platform, &str)] = &[
+    (Platform::Telegram, "tg-team"),
+    (Platform::Telegram, "tg-rust"),
+    (Platform::Telegram, "tg-mom"),
+    (Platform::Telegram, "tg-trip"),
+    (Platform::Telegram, "tg-design"),
+    (Platform::Telegram, "tg-alerts"),
+    (Platform::WhatsApp, "wa-family"),
+    (Platform::WhatsApp, "wa-plans"),
+    (Platform::WhatsApp, "wa-football"),
+    (Platform::WhatsApp, "wa-bookclub"),
+    (Platform::WhatsApp, "wa-neighbours"),
+    (Platform::WhatsApp, "wa-work"),
+    (Platform::Instagram, "ig-ana"),
+    (Platform::Instagram, "ig-leo"),
+    (Platform::Instagram, "ig-studio"),
+    (Platform::Instagram, "ig-climbing"),
+    (Platform::Instagram, "ig-coffee"),
+    (Platform::Instagram, "ig-tattoo"),
+    (Platform::Messenger, "msg-jordan"),
+    (Platform::Messenger, "msg-dnd"),
+    (Platform::Messenger, "msg-landlord"),
+    (Platform::Messenger, "msg-gym"),
+    (Platform::Messenger, "msg-music"),
+    (Platform::Messenger, "msg-hostel"),
+    (Platform::Slack, "sl-general"),
+    (Platform::Slack, "sl-incidents"),
+    (Platform::Slack, "sl-design"),
+    (Platform::Slack, "sl-backend"),
+    (Platform::Slack, "sl-random"),
+    (Platform::Slack, "sl-release"),
+];
+
 /// Clamp a requested search page size into `1..=SEARCH_PAGE_MAX`. Mirrors
 /// `search_page_size` in spec/LAWS.bend.
 ///
@@ -288,6 +327,30 @@ impl Store {
                 params![platform.as_str()],
             )
             .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(removed)
+    }
+
+    /// Deletes cached messages for the exact (platform, room id) demo pairs,
+    /// in one transaction (the delete trigger clears FTS too). A bare room id
+    /// never selects rows: the same id on another platform is a different room
+    /// (L5). Real provider pairs cannot match.
+    ///
+    /// LAW: seed_cleanup_clears_demo
+    /// LAW: seed_cleanup_keeps_real
+    /// LAW: seed_cleanup_keeps_same_id_other_platform
+    pub fn purge_demo_rows(&self) -> Result<usize, CoreError> {
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        let mut removed = 0_usize;
+        for (platform, room_id) in DEMO_ROOMS {
+            removed = removed.saturating_add(
+                tx.execute(
+                    "DELETE FROM messages WHERE platform = ?1 AND room_id = ?2",
+                    params![platform.as_str(), room_id],
+                )
+                .map_err(store_err)?,
+            );
+        }
         tx.commit().map_err(store_err)?;
         Ok(removed)
     }

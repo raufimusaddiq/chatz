@@ -19,6 +19,9 @@ pub struct Settings {
     pub start_minimized: bool,
     /// The user has passed the first-run Welcome screen (signed in or skipped).
     pub welcome_done: bool,
+    /// The release-only demo-row cleanup already ran. Set after a successful
+    /// purge so later starts skip it (T-26).
+    pub demo_purged: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +31,7 @@ impl Default for Settings {
             previews: true,
             start_minimized: false,
             welcome_done: false,
+            demo_purged: false,
         }
     }
 }
@@ -103,6 +107,21 @@ impl Settings {
             .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
         std::fs::rename(&temp, path)
             .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+    }
+}
+
+/// Whether the release-only demo-row cleanup should run now. Yes on the first
+/// release start; never after the flag records success, and never in a debug
+/// build (which is what the demo dataset exists for). Mirrors
+/// `seed_purge_needed` in `spec/LAWS.bend`.
+///
+/// LAW: seed_purge_runs_first_release
+/// LAW: seed_purge_skipped_when_done
+/// LAW: seed_purge_skipped_in_debug
+pub fn seed_purge_needed(demo_purged: bool, debug_build: bool) -> bool {
+    match demo_purged {
+        true => false,
+        false => !debug_build,
     }
 }
 

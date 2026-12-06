@@ -17,11 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
-    MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, Room, RoomId,
-    SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual, burst_summary,
-    exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, is_live_message,
-    notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
-    toast_body, toast_preview, window_capacity,
+    MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
+    RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
+    burst_summary, exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed,
+    is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
+    own_message_while_shifted, platform_status, seed_purge_needed, toast_body, toast_preview,
+    window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -39,6 +40,9 @@ use rune::{
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
+#[cfg(debug_assertions)]
+mod demo;
+
 /// Bounded provider -> UI channel (BLUEPRINT 7D: no unbounded channels).
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -55,17 +59,6 @@ static SIDECAR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wa-sidec
 
 /// Mock provider -> UI events, applied by `poll` on the UI thread.
 static WAKER: OnceLock<Waker> = OnceLock::new();
-
-#[derive(Debug)]
-enum UiCommand {
-    SendText {
-        platform: Platform,
-        room_id: RoomId,
-        text: String,
-    },
-    /// Ask the provider to publish a read receipt. The mock simply acks it.
-    MarkRead { platform: Platform, room_id: RoomId },
-}
 
 /// The screen drawn this frame. The Welcome screen opens when no account is
 /// connected; Settings is reachable from the sidebar and the welcome card.
@@ -101,7 +94,6 @@ pub struct Ui {
     meta_cooldown: BTreeMap<Platform, i64>,
     events: mpsc::Receiver<ProviderEvent>,
     events_tx: mpsc::Sender<ProviderEvent>,
-    commands: mpsc::Sender<UiCommand>,
     telegram: Option<TelegramProvider>,
     whatsapp: Option<WhatsAppProvider>,
     instagram: Option<InstagramProvider>,
@@ -127,6 +119,9 @@ pub struct Ui {
     search_error: Option<String>,
     /// Muted rooms are silent; the tray can flip this while the window is away.
     muted: bool,
+    /// Rooms the demo seed marks as muted. Empty outside the debug dataset;
+    /// only a glyph in the room row reads it.
+    muted_rooms: BTreeSet<(Platform, RoomId)>,
     /// Per-platform live watermark: app start or the latest connect. Messages
     /// at/after it are live; old sync/replay is backfill and never toasts.
     live_since: BTreeMap<Platform, i64>,
@@ -306,9 +301,20 @@ fn welcome_start(welcome_done: bool, connected: bool) -> bool {
 
 fn headless_init() -> Ui {
     let (events_tx, events) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
-    let (commands, _command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
-    let app = seed_state();
-    let selected = first_room(&app, Platform::Telegram);
+    let mut app = seed_state();
+    // Screenshots open the richest room, not whichever id sorts first.
+    let selected = app
+        .rooms()
+        .find(|room| room.platform == Platform::Telegram && room.id.as_str() == "tg-team")
+        .or_else(|| app.rooms().find(|room| room.platform == Platform::Telegram))
+        .map(|room| (room.platform, room.id.clone()));
+    if let Some((platform, room_id)) = selected.as_ref() {
+        // The open room is read, exactly like a click does.
+        app.reduce(AppAction::RoomOpened {
+            platform: *platform,
+            room_id: room_id.clone(),
+        });
+    }
     Ui {
         app,
         screen: Screen::Main,
@@ -325,7 +331,6 @@ fn headless_init() -> Ui {
         meta_cooldown: BTreeMap::new(),
         events,
         events_tx,
-        commands,
         telegram: None,
         whatsapp: None,
         instagram: None,
@@ -345,6 +350,7 @@ fn headless_init() -> Ui {
         search_done: true,
         search_error: None,
         muted: false,
+        muted_rooms: demo_muted_rooms(),
         live_since: BTreeMap::new(),
         window: None,
         tray: None,
@@ -681,17 +687,21 @@ fn notify_summary(count: usize) {
 
 fn init() -> Ui {
     let (event_tx, event_rx) = mpsc::channel::<ProviderEvent>(CHANNEL_CAPACITY);
-    let (command_tx, command_rx) = mpsc::channel::<UiCommand>(CHANNEL_CAPACITY);
-    spawn_mock(command_rx, event_tx.clone());
     let (telegram, auth_error) = spawn_telegram(event_tx.clone());
     let slack = spawn_slack(event_tx.clone());
-    let app = seed_state();
+    // No demo seed in the real app, debug or release: a platform that is not
+    // signed in shows its sign-in state. The demo dataset lives in `demo` and
+    // is reachable only through the headless smoke/screenshot path.
+    let app = AppState::default();
     let data_dir = app_data_dir();
     let sidecar_dir = sidecar_data_dir();
     let settings_path = data_dir.join("settings.json");
-    let settings = Settings::load(&settings_path);
+    let mut settings = Settings::load(&settings_path);
     let (store, store_error) = match open_store(&data_dir) {
-        Ok(store) => (Some(store), None),
+        Ok(store) => {
+            purge_demo_rows(&store, &mut settings, &settings_path);
+            (Some(store), None)
+        }
         Err(error) => {
             eprintln!("chatmux: {error}");
             (None, Some(error))
@@ -718,7 +728,6 @@ fn init() -> Ui {
         meta_cooldown: BTreeMap::new(),
         events: event_rx,
         events_tx: event_tx,
-        commands: command_tx,
         telegram,
         whatsapp: None,
         instagram: None,
@@ -738,6 +747,7 @@ fn init() -> Ui {
         search_done: true,
         search_error: None,
         muted: false,
+        muted_rooms: BTreeSet::new(),
         live_since: BTreeMap::new(),
         window: None,
         tray: None,
@@ -1062,8 +1072,8 @@ fn ensure_message_loaded(
     }
 }
 
-/// Opens a room. Every mutation goes through the reducer; the provider is only
-/// notified over the bounded command channel.
+/// Opens a room. Every mutation goes through the reducer; the provider hears
+/// about it only over its own bounded channel.
 fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::WhatsApp {
         ensure_whatsapp(s);
@@ -1096,92 +1106,7 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
         // store upsert, so Slack pages land in SQLite like every provider.
         let _ = slack.mark_read(room_id.clone());
         let _ = slack.fetch_history(room_id, None, 50);
-        return;
     }
-    // Best effort: a full channel only delays the provider's read receipt.
-    // ponytail: 256 deep is plenty ahead; add a retry queue only if it drops.
-    let _ = s
-        .commands
-        .try_send(UiCommand::MarkRead { platform, room_id });
-}
-
-fn spawn_mock(mut commands: mpsc::Receiver<UiCommand>, events: mpsc::Sender<ProviderEvent>) {
-    let _handle = std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
-        runtime.block_on(async move {
-            // Cold start: the provider owns the seed and streams it as owned events.
-            for event in seed_events() {
-                if !emit(&events, event).await {
-                    return;
-                }
-            }
-            let mut sequence: u64 = 0;
-            while let Some(command) = commands.recv().await {
-                match command {
-                    // Mock ack: the UI already cleared unread through reduce,
-                    // and there is no server-side read state to update here.
-                    UiCommand::MarkRead { platform, room_id } => {
-                        let _ = (platform, room_id);
-                    }
-                    UiCommand::SendText {
-                        platform,
-                        room_id,
-                        text,
-                    } => {
-                        sequence = sequence.saturating_add(1);
-                        let id = MessageId::new(format!("local-{}-{sequence}", platform.as_str()));
-                        let message = UnifiedMessage::new(
-                            platform,
-                            room_id.clone(),
-                            id.clone(),
-                            now_ms().saturating_add(sequence as i64),
-                            true,
-                            MessageContent::Text(text),
-                        );
-                        if !emit(&events, ProviderEvent::MessageReceived { message }).await {
-                            return;
-                        }
-                        let statuses = events.clone();
-                        tokio::spawn(async move {
-                            for (delay, status) in [
-                                (140u64, MessageStatus::Sent),
-                                (300, MessageStatus::Delivered),
-                                (600, MessageStatus::Read),
-                            ] {
-                                tokio::time::sleep(Duration::from_millis(delay)).await;
-                                let event = ProviderEvent::MessageStatusUpdated {
-                                    platform,
-                                    room_id: room_id.clone(),
-                                    message_id: id.clone(),
-                                    status,
-                                };
-                                if !emit(&statuses, event).await {
-                                    return;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
-    });
-}
-
-/// Sends one owned event over the bounded channel, then wakes the UI thread.
-async fn emit(events: &mpsc::Sender<ProviderEvent>, event: ProviderEvent) -> bool {
-    if events.send(event).await.is_err() {
-        return false;
-    }
-    if let Some(waker) = WAKER.get() {
-        waker();
-    }
-    true
 }
 
 /// Starts the Telegram worker. On a config or runtime error the failure is
@@ -1361,6 +1286,29 @@ fn sign_out_slack(s: &mut Ui) {
     s.slack_auth_detail = Some(String::from("Signed out."));
 }
 
+/// T-26: a release build deletes the demo seed's cached rows once, so an
+/// install that ever ran a demo build cannot show fake chats. The
+/// `demo_purged` flag records success, so later starts skip the work; debug
+/// builds keep their data so the smoke screenshots stay reproducible.
+fn purge_demo_rows(store: &Store, settings: &mut Settings, settings_path: &Path) {
+    if !seed_purge_needed(settings.demo_purged, cfg!(debug_assertions)) {
+        return;
+    }
+    match store.purge_demo_rows() {
+        Ok(removed) => {
+            settings.demo_purged = true;
+            if let Err(error) = settings.save(settings_path) {
+                // Not fatal: the purge is idempotent, so the next start retries.
+                eprintln!("chatmux: could not record demo cleanup: {error}");
+            }
+            if removed > 0 {
+                eprintln!("chatmux: removed {removed} demo rows");
+            }
+        }
+        Err(error) => eprintln!("chatmux: demo row cleanup failed: {error}"),
+    }
+}
+
 /// Opens the SQLite store. No silent in-memory fallback: a failure is returned
 /// so the UI can show it.
 fn open_store(dir: &Path) -> Result<Store, String> {
@@ -1395,236 +1343,32 @@ fn now_ms() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Mock seed: a few rooms/messages per platform, deterministic for snapshots
+// Demo seed: debug-only dataset for headless screenshots (see `demo.rs`)
 // ---------------------------------------------------------------------------
 
-struct SeedMessage {
-    id: &'static str,
-    body: &'static str,
-    from_me: bool,
-    status: MessageStatus,
-}
-
-struct SeedRoom {
-    platform: Platform,
-    id: &'static str,
-    name: &'static str,
-    messages: &'static [SeedMessage],
-}
-
-static SEED_ROOMS: &[SeedRoom] = &[
-    SeedRoom {
-        platform: Platform::Telegram,
-        id: "tg-team",
-        name: "Team Standup",
-        messages: &[
-            SeedMessage {
-                id: "tg-1",
-                body: "Morning all - standup in 10?",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "tg-2",
-                body: "On my way, coffee first.",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "tg-3",
-                body: "I will walk through the rune prototype.",
-                from_me: true,
-                status: MessageStatus::Read,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::Telegram,
-        id: "tg-rust",
-        name: "Rustacean Lounge",
-        messages: &[
-            SeedMessage {
-                id: "tg-4",
-                body: "Borrow checker finally happy.",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "tg-5",
-                body: "No Arc<Mutex> in sight.",
-                from_me: true,
-                status: MessageStatus::Delivered,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::WhatsApp,
-        id: "wa-family",
-        name: "Family",
-        messages: &[
-            SeedMessage {
-                id: "wa-1",
-                body: "Dinner at 7?",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "wa-2",
-                body: "I will bring dessert.",
-                from_me: true,
-                status: MessageStatus::Read,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::WhatsApp,
-        id: "wa-plans",
-        name: "Weekend Plans",
-        messages: &[SeedMessage {
-            id: "wa-3",
-            body: "Trail starts at 8, bring water.",
-            from_me: false,
-            status: MessageStatus::Read,
-        }],
-    },
-    SeedRoom {
-        platform: Platform::Instagram,
-        id: "ig-ana",
-        name: "Ana",
-        messages: &[
-            SeedMessage {
-                id: "ig-1",
-                body: "That UI screenshot looks clean.",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "ig-2",
-                body: "Thanks! Native GPU, no WebView.",
-                from_me: true,
-                status: MessageStatus::Delivered,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::Messenger,
-        id: "msg-jordan",
-        name: "Jordan",
-        messages: &[
-            SeedMessage {
-                id: "msg-1",
-                body: "Did the native build finish?",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "msg-2",
-                body: "Green gate, no WebView.",
-                from_me: true,
-                status: MessageStatus::Delivered,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::Slack,
-        id: "sl-general",
-        name: "#general",
-        messages: &[
-            SeedMessage {
-                id: "sl-1",
-                body: "Build is green on main.",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-            SeedMessage {
-                id: "sl-2",
-                body: "Store smoke passed too.",
-                from_me: false,
-                status: MessageStatus::Read,
-            },
-        ],
-    },
-    SeedRoom {
-        platform: Platform::Slack,
-        id: "sl-incidents",
-        name: "#incidents",
-        messages: &[SeedMessage {
-            id: "sl-3",
-            body: "Nothing on fire. Yet.",
-            from_me: false,
-            status: MessageStatus::Read,
-        }],
-    },
-];
-
-fn auth_for(platform: Platform) -> AuthState {
-    match platform {
-        Platform::Instagram | Platform::Messenger => AuthState::WaitingForUsername,
-        _ => AuthState::Connected,
-    }
-}
-
-fn seed_events() -> Vec<ProviderEvent> {
-    let mut events = Vec::new();
-    for platform in [
-        Platform::WhatsApp,
-        Platform::Instagram,
-        Platform::Messenger,
-        Platform::Slack,
-    ] {
-        events.push(ProviderEvent::AuthChanged {
-            platform,
-            state: auth_for(platform),
-            detail: None,
-            flow_id: None,
-        });
-    }
-    let mut index: i64 = 0;
-    let mut updates = Vec::new();
-    for room in SEED_ROOMS {
-        // Telegram is served by the real provider, not the mock.
-        if room.platform == Platform::Telegram {
-            continue;
-        }
-        events.push(ProviderEvent::RoomUpserted {
-            room: Room {
-                id: RoomId::new(room.id),
-                platform: room.platform,
-                name: room.name.to_owned(),
-            },
-        });
-        for seed in room.messages {
-            index = index.saturating_add(1);
-            let message = UnifiedMessage::new(
-                room.platform,
-                RoomId::new(room.id),
-                MessageId::new(seed.id),
-                1_700_000_000_000i64.saturating_add(index.saturating_mul(1_000)),
-                seed.from_me,
-                MessageContent::Text(seed.body.to_owned()),
-            );
-            events.push(ProviderEvent::MessageReceived { message });
-            // L1: seed statuses above Sending arrive as explicit progress events.
-            if seed.status != MessageStatus::Sending {
-                updates.push(ProviderEvent::MessageStatusUpdated {
-                    platform: room.platform,
-                    room_id: RoomId::new(room.id),
-                    message_id: MessageId::new(seed.id),
-                    status: seed.status,
-                });
-            }
-        }
-    }
-    events.append(&mut updates);
-    events
-}
-
+/// The state the headless smoke and screenshots render. Release builds get an
+/// empty state, because the demo dataset is compiled out (T-26).
 fn seed_state() -> AppState {
-    let mut app = AppState::default();
-    for event in seed_events() {
-        app.reduce(event);
+    #[cfg(debug_assertions)]
+    {
+        demo::seed_state()
     }
-    app
+    #[cfg(not(debug_assertions))]
+    {
+        AppState::default()
+    }
+}
+
+/// Muted demo rooms are a screenshot detail; production has none.
+fn demo_muted_rooms() -> BTreeSet<(Platform, RoomId)> {
+    #[cfg(debug_assertions)]
+    {
+        demo::muted_rooms()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        BTreeSet::new()
+    }
 }
 
 fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> {
@@ -2235,6 +1979,58 @@ fn sign_out_platform(s: &mut Ui, platform: Platform) {
     };
 }
 
+/// One press restores a platform whose sync or auth reported an error. Each
+/// provider is restarted through its own path; nothing is faked.
+fn retry_platform(s: &mut Ui, platform: Platform) {
+    s.auth_error = None;
+    s.slack_auth_detail = None;
+    match platform {
+        Platform::Telegram => {
+            // Dropping the handle closes the command channel: `run` sees
+            // `commands.recv()` return None, breaks its loop and disconnects,
+            // so a repeated Retry can never leave a second worker behind.
+            s.telegram = None;
+            let (telegram, error) = spawn_telegram(s.events_tx.clone());
+            s.telegram = telegram;
+            s.auth_error = error;
+        }
+        Platform::WhatsApp => {
+            if let Some(provider) = s.whatsapp.take() {
+                provider.stop();
+            }
+            ensure_whatsapp(s);
+        }
+        Platform::Instagram => {
+            if let Some(provider) = s.instagram.take() {
+                provider.stop();
+            }
+            ensure_instagram(s);
+        }
+        Platform::Messenger => {
+            if let Some(provider) = s.messenger.take() {
+                provider.stop();
+            }
+            ensure_messenger(s);
+        }
+        Platform::Slack => sign_in_slack(s),
+    }
+}
+
+fn retry_button(platform: Platform, t: Theme) -> El {
+    row()
+        .key("chat-retry")
+        .role("button")
+        .label("Retry")
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(radius::MD)
+        .fill(t.card)
+        .hover(t.hover)
+        .on_press(move |s: &mut Ui| retry_platform(s, platform))
+        .child(text("Retry").font(type_::LABEL).color(t.text))
+}
+
 fn any_connected(app: &AppState) -> bool {
     ALL_PLATFORMS
         .iter()
@@ -2402,14 +2198,18 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
         Platform::Slack,
     ] {
         let active = s.active == platform;
-        let state = s.app.auth_state(platform);
+        let sync = s.app.sync_state(platform);
+        let status = platform_status(s.app.auth_state(platform), sync.map(|sync| sync.phase()));
+        let tooltip = status_tooltip(platform, status, sync);
         sidebar = sidebar.child(
-            row()
+            col()
                 .key(format!("platform-{}", platform.as_str()))
-                .h(38.0)
+                .w_full()
+                // Hover tooltip plus its accessible description.
+                .help(tooltip)
                 .px(space::S2)
-                .gap(space::S2)
-                .center_y()
+                .py(5.0)
+                .gap(1.0)
                 .radius(radius::MD)
                 .fill(if active { t.hover } else { t.card.alpha(0.0) })
                 .hover(t.hover)
@@ -2430,11 +2230,32 @@ fn platform_sidebar(s: &Ui, t: Theme) -> El {
                         }
                     }
                 })
-                .child(el().size(8.0, 8.0).radius(4.0).fill(auth_color(state, t)))
                 .child(
-                    text(platform_label(platform))
-                        .font(type_::BODY)
-                        .color(if active { t.text } else { t.text_secondary }),
+                    row()
+                        .key(format!("platform-name-{}", platform.as_str()))
+                        .h(20.0)
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            el().size(8.0, 8.0)
+                                .radius(4.0)
+                                .fill(status_color(status, t)),
+                        )
+                        .child(
+                            text(platform_label(platform))
+                                .font(type_::BODY)
+                                .color(if active { t.text } else { t.text_secondary }),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("status-{}", platform.as_str()))
+                        .px(16.0)
+                        .child(
+                            text(status_text(status, sync))
+                                .font(TextStyle::new(9.5, 450.0))
+                                .color(status_color(status, t)),
+                        ),
                 ),
         );
     }
@@ -2489,7 +2310,13 @@ fn room_list(s: &Ui, t: Theme) -> El {
     let body = if !s.search_query.is_empty() {
         search_results(s, t)
     } else if rooms.is_empty() {
-        empty_hint("No rooms on this platform", t)
+        // A platform that is not signed in says so, instead of "no rooms" or,
+        // worse, demo chats (T-26).
+        if s.app.auth_state(s.active) == AuthState::Connected {
+            empty_hint("No rooms on this platform", t)
+        } else {
+            empty_hint(&format!("Sign in to {}", platform_label(s.active)), t)
+        }
     } else {
         let keys = rooms.clone();
         let rows = rooms;
@@ -2732,6 +2559,15 @@ fn room_row(s: &Ui, room: &Room, t: Theme) -> El {
                         .color(t.text_secondary)
                         .truncate(),
                 ),
+        )
+        .child(
+            if s.muted_rooms.contains(&(room.platform, room.id.clone())) {
+                text("muted")
+                    .font(TextStyle::new(9.0, 450.0))
+                    .color(t.text_secondary)
+            } else {
+                el()
+            },
         )
         .child(if unread > 0 {
             row()
@@ -3534,30 +3370,38 @@ fn chat_area(s: &Ui, t: Theme) -> El {
             .rooms()
             .find(|room| room.platform == *platform && room.id.as_str() == id.as_str())
     });
+    let selected_status = selected.map(|room| {
+        let sync = s.app.sync_state(room.platform);
+        (
+            platform_status(
+                s.app.auth_state(room.platform),
+                sync.map(|sync| sync.phase()),
+            ),
+            sync,
+        )
+    });
     let header = match selected {
-        Some(room) => row()
-            .key("chat-header")
-            .w_full()
-            .h(58.0)
-            .px(16.0)
-            .gap(space::S2)
-            .center_y()
-            .fill(t.card.alpha(0.4))
-            .child(
-                col()
-                    .key("chat-title")
-                    .grow(1.0)
-                    .shrink()
-                    .gap(1.0)
-                    .child(text(room.name.clone()).font(type_::TITLE).color(t.text))
-                    .child(
-                        text(platform_label(room.platform))
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    ),
-            )
-            .child(if room.platform == Platform::Slack {
-                row()
+        Some(room) => {
+            let (status, sync) = selected_status.unwrap_or((PlatformStatus::UpToDate, None));
+            // The header repeats the sidebar status when it is not Up to date;
+            // an error shows its detail and a Retry control instead of hiding
+            // it in the sidebar.
+            let subtitle = match status {
+                PlatformStatus::UpToDate => platform_label(room.platform).to_owned(),
+                PlatformStatus::Error => s
+                    .auth_error
+                    .clone()
+                    .unwrap_or_else(|| String::from("Sync stopped.")),
+                _ => status_text(status, sync),
+            };
+            let subtitle_color = if status == PlatformStatus::UpToDate {
+                t.text_secondary
+            } else {
+                status_color(status, t)
+            };
+            let trailing = match status {
+                PlatformStatus::Error => retry_button(room.platform, t),
+                _ if room.platform == Platform::Slack => row()
                     .key("slack-sign-out")
                     .role("button")
                     .label("Sign out")
@@ -3568,10 +3412,33 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                     .fill(t.card)
                     .hover(t.hover)
                     .on_press(sign_out_slack)
-                    .child(text("Sign out").font(type_::LABEL).color(t.text_secondary))
-            } else {
-                el()
-            }),
+                    .child(text("Sign out").font(type_::LABEL).color(t.text_secondary)),
+                _ => el(),
+            };
+            row()
+                .key("chat-header")
+                .w_full()
+                .h(58.0)
+                .px(16.0)
+                .gap(space::S2)
+                .center_y()
+                .fill(t.card.alpha(0.4))
+                .child(
+                    col()
+                        .key("chat-title")
+                        .grow(1.0)
+                        .shrink()
+                        .gap(1.0)
+                        .child(text(room.name.clone()).font(type_::TITLE).color(t.text))
+                        .child(
+                            text(subtitle)
+                                .font(type_::LABEL)
+                                .color(subtitle_color)
+                                .truncate(),
+                        ),
+                )
+                .child(trailing)
+        }
         None => row()
             .key("chat-header")
             .w_full()
@@ -3772,13 +3639,21 @@ fn message_row(message: &UnifiedMessage, highlighted: bool, t: Theme) -> El {
             } else {
                 t.card_border
             },
-        )
-        .child(
-            text(content_text(message.content()))
-                .font(type_::BODY)
-                .color(t.text)
-                .wrap(),
         );
+    // Groups mix several senders, so an incoming bubble names its sender.
+    if !from_me {
+        bubble = bubble.child(
+            text(message.sender_name().unwrap_or("Unknown").to_owned())
+                .font(TextStyle::new(10.5, 560.0))
+                .color(t.text_secondary),
+        );
+    }
+    bubble = bubble.child(
+        text(content_text(message.content()))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+    );
     // Delivery status belongs to outbound messages only; incoming bubbles show
     // none.
     if from_me {
@@ -3814,61 +3689,35 @@ fn send_from_composer(s: &mut Ui) {
     let Some((platform, room_id)) = s.selected.clone() else {
         return;
     };
-    let sent = if platform == Platform::Telegram {
-        let Some(telegram) = s.telegram.as_ref() else {
-            return;
-        };
-        // L4: obtain the capability from AppState; sending is impossible
-        // unless Telegram is currently Connected.
-        let Some(token) = s.app.connected::<TelegramMark>(Platform::Telegram) else {
-            return;
-        };
-        telegram.send_text(&token, &room_id, &body).is_ok()
-    } else if platform == Platform::WhatsApp {
-        let Some(whatsapp) = s.whatsapp.as_ref() else {
-            return;
-        };
-        // L4: the same ConnectedToken gate covers the sidecar provider.
-        let Some(token) = s.app.connected::<WhatsAppMark>(Platform::WhatsApp) else {
-            return;
-        };
-        whatsapp.send_text(&token, &room_id, &body).is_ok()
-    } else if platform == Platform::Instagram {
-        let Some(instagram) = s.instagram.as_ref() else {
-            return;
-        };
-        // L4: Instagram sends through the same capability token.
-        let Some(token) = s.app.connected::<InstagramMark>(Platform::Instagram) else {
-            return;
-        };
-        instagram.send_text(&token, &room_id, &body).is_ok()
-    } else if platform == Platform::Messenger {
-        let Some(messenger) = s.messenger.as_ref() else {
-            return;
-        };
-        // L4: Messenger sends through the same capability token.
-        let Some(token) = s.app.connected::<MessengerMark>(Platform::Messenger) else {
-            return;
-        };
-        messenger.send_text(&token, &room_id, &body).is_ok()
-    } else if platform == Platform::Slack
-        && let Some(slack) = s.slack.as_ref()
-    {
-        // L4: Slack sends through the same capability token.
-        let Some(token) = s.app.connected::<SlackMark>(Platform::Slack) else {
-            return;
-        };
-        slack.send_text(&token, &room_id, &body).is_ok()
-    } else {
-        let command = UiCommand::SendText {
-            platform,
-            room_id,
-            text: body,
-        };
-        // Bounded channel full: drop the keystroke rather than block the UI thread.
-        // ponytail: 256 deep is already plenty ahead; add a retry queue only if
-        // users can outrun the provider.
-        s.commands.try_send(command).is_ok()
+    // L4: every send takes its capability token from AppState, so no platform
+    // can send while it is not Connected. There is no mock fallback in any
+    // build; an unconnected platform keeps the text in the composer.
+    let sent = match platform {
+        Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
+            s.app
+                .connected::<TelegramMark>(Platform::Telegram)
+                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+        }),
+        Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
+            s.app
+                .connected::<WhatsAppMark>(Platform::WhatsApp)
+                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+        }),
+        Platform::Instagram => s.instagram.as_ref().is_some_and(|provider| {
+            s.app
+                .connected::<InstagramMark>(Platform::Instagram)
+                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+        }),
+        Platform::Messenger => s.messenger.as_ref().is_some_and(|provider| {
+            s.app
+                .connected::<MessengerMark>(Platform::Messenger)
+                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+        }),
+        Platform::Slack => s.slack.as_ref().is_some_and(|provider| {
+            s.app
+                .connected::<SlackMark>(Platform::Slack)
+                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+        }),
     };
     if sent {
         s.composer.text.clear();
@@ -3994,18 +3843,64 @@ fn platform_label(platform: Platform) -> &'static str {
     }
 }
 
-fn auth_color(state: AuthState, t: Theme) -> rune::Color {
-    match state {
-        AuthState::Connected => tok::accent(4, true),
-        AuthState::WaitingForQr
-        | AuthState::WaitingForPhone
-        | AuthState::WaitingForUsername
-        | AuthState::WaitingForCode
-        | AuthState::WaitingForPassword
-        | AuthState::WaitingForCookies
-        | AuthState::Submitting => tok::accent(3, true),
-        AuthState::Error => tok::accent(2, true),
-        AuthState::Disconnected => t.control_off,
+/// Colour of a platform status. Purely derived from the status value.
+fn status_color(status: PlatformStatus, t: Theme) -> rune::Color {
+    match status {
+        PlatformStatus::UpToDate => tok::accent(4, true),
+        PlatformStatus::Connecting | PlatformStatus::Syncing => tok::accent(3, true),
+        PlatformStatus::Error => tok::accent(2, true),
+        PlatformStatus::SignedOut => t.control_off,
+    }
+}
+
+/// The label shown under a platform name and in the chat header when it is not
+/// up to date. The phase decides the words; the counters only fill the percent.
+fn status_text(status: PlatformStatus, sync: Option<chat_core::SyncState>) -> String {
+    match status {
+        PlatformStatus::SignedOut => String::from("Signed out"),
+        PlatformStatus::Connecting => String::from("Connecting…"),
+        PlatformStatus::Syncing => sync_percent(sync).map_or_else(
+            || String::from("Syncing…"),
+            |percent| format!("Syncing {percent}%"),
+        ),
+        PlatformStatus::UpToDate => String::from("Up to date"),
+        PlatformStatus::Error => String::from("Error"),
+    }
+}
+
+/// Percent of a sync, when the provider reported a usable total. Never above
+/// 100, even if a provider over-reports.
+fn sync_percent(sync: Option<chat_core::SyncState>) -> Option<u32> {
+    let sync = sync?;
+    let total = sync.total().filter(|total| *total > 0)?;
+    let percent = u64::from(sync.done()).saturating_mul(100) / u64::from(total);
+    Some(u32::try_from(percent).unwrap_or(100).min(100))
+}
+
+/// One line that explains the status when the user hovers it.
+fn status_tooltip(
+    platform: Platform,
+    status: PlatformStatus,
+    sync: Option<chat_core::SyncState>,
+) -> String {
+    let name = platform_label(platform);
+    match status {
+        PlatformStatus::SignedOut => format!("{name}: signed out. Sign in to load chats."),
+        PlatformStatus::Connecting => format!("{name}: connecting to the server."),
+        PlatformStatus::Syncing => {
+            let progress = match sync {
+                Some(sync) => match sync.total().filter(|total| *total > 0) {
+                    Some(total) => format!("{} of {total}", sync.done()),
+                    None => String::from("history"),
+                },
+                None => String::from("history"),
+            };
+            format!("{name}: syncing {progress}. New messages keep arriving.")
+        }
+        PlatformStatus::UpToDate => format!("{name}: connected, everything is up to date."),
+        PlatformStatus::Error => {
+            format!("{name}: stopped with an error. Click Retry to reconnect.")
+        }
     }
 }
 
