@@ -1888,3 +1888,32 @@ def Laws.text_zoom_band():
 
 def Laws.text_zoom_cap():
   {==}
+
+# T-36: batched writer, frame budget, persisted rooms.
+
+def Laws.store_batch_preserves_order():
+  {==}
+
+def Laws.store_flush_on_shutdown():
+  {==}
+
+def Laws.store_purge_after_queue():
+  {==}
+
+def Laws.upsert_newer_ts_wins():
+  {==}
+
+def Laws.ui_event_budget():
+  {==}
+
+def Laws.ui_event_budget_no_drop():
+  {==}
+
+def Laws.rooms_restored_before_connect():
+  {==}
+
+def Laws.rooms_merge_provider_wins_newer():
+  {==}
+
+def Laws.rooms_backfill_from_messages():
+  {==}

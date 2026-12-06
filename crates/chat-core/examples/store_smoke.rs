@@ -718,6 +718,66 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(String::from("purge disconnected another platform").into());
     }
 
+    // T-36 FIX: the upsert's newness guard — an older redelivery keeps the
+    // newer stored ts/body; a newer one replaces them. The RAM reducer uses
+    // the same rule (newer_ts_wins).
+    let guard_store = Store::open_in_memory()?;
+    let guard_room = RoomId::new("t36-guard");
+    let guard_id = MessageId::new("t36-1");
+    guard_store.upsert_message(&message(
+        Platform::Telegram,
+        &guard_room,
+        &guard_id,
+        100,
+        "newer body",
+    ))?;
+    guard_store.upsert_message(&message(
+        Platform::Telegram,
+        &guard_room,
+        &guard_id,
+        90,
+        "older body",
+    ))?;
+    let guarded = guard_store.page_before(Platform::Telegram, &guard_room, None, 10)?;
+    let stored = guarded.first().ok_or("guard room has no rows")?;
+    if stored.timestamp() != 100
+        || stored.content() != &MessageContent::Text(String::from("newer body"))
+    {
+        return Err("older redelivery rolled the row back".into());
+    }
+    guard_store.upsert_message(&message(
+        Platform::Telegram,
+        &guard_room,
+        &guard_id,
+        110,
+        "newest body",
+    ))?;
+    let newest = guard_store.page_before(Platform::Telegram, &guard_room, None, 10)?;
+    if newest.first().map(UnifiedMessage::timestamp) != Some(110) {
+        return Err("newer redelivery did not replace the row".into());
+    }
+    let mut guard_state = AppState::default();
+    guard_state.reduce(ProviderEvent::MessageReceived {
+        message: message(Platform::Telegram, &guard_room, &guard_id, 100, "ram newer"),
+    });
+    guard_state.reduce(ProviderEvent::MessageReceived {
+        message: message(Platform::Telegram, &guard_room, &guard_id, 90, "ram older"),
+    });
+    let ram_stored = guard_state
+        .room(Platform::Telegram, &guard_room)
+        .and_then(|state| {
+            state
+                .messages()
+                .find(|stored| stored.id() == &guard_id)
+                .cloned()
+        })
+        .ok_or("RAM lost the guarded message")?;
+    if ram_stored.timestamp() != 100
+        || ram_stored.content() != &MessageContent::Text(String::from("ram newer"))
+    {
+        return Err("RAM moved the row back on an older redelivery".into());
+    }
+
     println!("store_smoke: OK");
     Ok(())
 }

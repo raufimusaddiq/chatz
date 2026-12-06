@@ -20,15 +20,16 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, CoreError, Drafts, EchoDecision,
     EchoHolds, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus, Platform,
-    PlatformStatus, ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage,
-    WindowState, burst_individual, burst_summary, compact_badge_label, date_separator,
-    echo_matches_otid, exhausted_after_fetch, fetch_history_settles, fetch_history_throttled,
-    group_continues, history_fetch_allowed, inbox_cmp, is_live_message, local_id,
-    local_send_message,
-    notifications_allowed, notify_decision, notify_on_new_row, own_message_while_shifted,
-    platform_status, relink_clears_local, relink_next_auth, relink_notifies_removal,
-    row_badge_label, seed_purge_needed, send_timeout_settle, toast_body, toast_preview,
-    typing_emits, whatsapp_history_missing, window_capacity,
+    PlatformStatus, ProviderEvent, Room, RoomId, RoomRecord, SEARCH_PAGE_MAX, Settings, Store,
+    StoreJob, StoreWriter, SyncPhase, UnifiedMessage, WindowState, burst_individual,
+    burst_summary, compact_badge_label, date_separator, echo_matches_otid,
+    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
+    history_fetch_allowed, inbox_cmp, is_live_message, local_id, local_send_message,
+    notifications_allowed, notify_decision, notify_on_new_row, open_writer,
+    own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
+    relink_notifies_removal, room_record, row_badge_label, seed_purge_needed,
+    send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_history_missing,
+    window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -93,6 +94,90 @@ const EMOJI: [&str; 32] = [
     "😐", "😴", "😪", "😷", "🤑", "😎", "🥳", "😭",
     "😤", "😱", "🤯", "👍", "👎", "👏", "🙏", "💪",
 ];
+/// T-36: a poll frame applies at most this many provider events. The rest
+/// waits for later frames; none are dropped.
+pub const UI_FRAME_EVENT_BUDGET: usize = 128;
+
+/// T-36: a poll frame spends at most this long draining events, so painting
+/// and input keep happening during a large import.
+pub const UI_FRAME_BUDGET: Duration = Duration::from_millis(8);
+
+/// T-36: during bulk sync the tray/taskbar total and the room list refresh at
+/// most this often (coalescing, not per message).
+const UNREAD_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a frame may take one more event: both the event cap and the ~8 ms
+/// wall-clock budget hold. Events left over are processed in later frames;
+/// none are dropped. Mirrors `frame_takes` in spec/LAWS.bend.
+///
+/// LAW: ui_event_budget
+/// LAW: ui_event_budget_no_drop
+pub fn frame_may_take(applied: usize, elapsed: Duration) -> bool {
+    applied < UI_FRAME_EVENT_BUDGET && elapsed < UI_FRAME_BUDGET
+}
+
+/// T-36 FIX: bounded UI-side overflow buffer for writer jobs the queue could
+/// not take. Jobs are retried FIFO at the top of each frame; beyond the cap
+/// they settle synchronously (the old degradation path), never blocking.
+const PENDING_CAPACITY: usize = 128;
+
+/// T-36 FIX: writer jobs held while the queue is full. Retried in FIFO order
+/// at the top of each frame; the UI never blocks and nothing is dropped.
+enum PendingJob {
+    /// A message not yet queued; reduced once the writer takes it.
+    Message(UnifiedMessage),
+    /// A room record whose queue push failed; queued on retry.
+    Room(RoomRecord),
+    /// A status update whose queue push failed.
+    Status(Platform, RoomId, MessageId, MessageStatus),
+    /// A platform purge whose queue push failed.
+    Purge(Platform),
+}
+
+/// The outcome of handing a writer job to the queue.
+enum JobPlaced {
+    /// The queue took it.
+    Queued,
+    /// Queue full, worker alive, overflow buffer has room: held for the next
+    /// frame.
+    Held,
+    /// Worker gone or overflow buffer full: the caller settles it now with
+    /// its own synchronous write.
+    SyncNow,
+}
+
+impl PendingJob {
+    /// The writer job this held entry stands for (quit drain path).
+    fn into_store_job(self) -> StoreJob {
+        match self {
+            PendingJob::Message(message) => StoreJob::Message(message),
+            PendingJob::Room(record) => StoreJob::Room(record),
+            PendingJob::Status(platform, room_id, message_id, status) => StoreJob::Status {
+                platform,
+                room_id,
+                message_id,
+                status,
+            },
+            PendingJob::Purge(platform) => StoreJob::Purge(platform),
+        }
+    }
+}
+
+/// T-36 FIX: queue one writer job with bounded degradation: queued -> held
+/// for the next frame -> settled by the caller. Never blocks.
+fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
+    if s.store_writer.as_ref().is_some_and(|writer| writer.push(build())) {
+        return JobPlaced::Queued;
+    }
+    let writer_gone = s
+        .store_writer
+        .as_ref()
+        .is_none_or(|writer| !writer.alive());
+    if !writer_gone && s.pending_jobs.len() < PENDING_CAPACITY {
+        return JobPlaced::Held;
+    }
+    JobPlaced::SyncNow
+}
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
 /// one thing (T-16, BLUEPRINT 8C.4). `provider-sidecar` extracts and
@@ -212,6 +297,21 @@ pub struct Ui {
     /// A real HistorySync chunk was seen this session.
     wa_saw_history: bool,
     store: Option<Store>,
+    /// T-36: the batched store writer (its own thread + connection). Bulk
+    /// rows and room records go here; the UI never blocks on it.
+    store_writer: Option<StoreWriter>,
+    /// T-36: bounded-freshness inbox snapshot, used during bulk sync.
+    inbox_cache: Option<InboxCache>,
+    /// T-36: earliest time the tray/taskbar total may be recomputed during
+    /// bulk sync (coalescing, not per message).
+    unread_publish_due: Option<Instant>,
+    /// T-36 FIX: writer jobs held while the queue is full. Retried FIFO at
+    /// the top of each frame: nothing is dropped, the UI never blocks.
+    pending_jobs: VecDeque<PendingJob>,
+    /// T-36 FIX (round 3): provider events pruned out of the bounded channel
+    /// buffer (purge path). Poll consumes them before fresh events, counted
+    /// against the frame budget; other platforms' events are never dropped.
+    deferred_events: VecDeque<ProviderEvent>,
     /// Last persistence failure, rendered as a visible notice.
     store_error: Option<String>,
     /// Last auth failure text from the provider, shown in the auth panel.
@@ -339,6 +439,33 @@ fn flush_drafts(s: &mut Ui, _tx: &mut Tx) {
     }
 }
 
+/// T-36: quit hook — flush the batched writer before the process ends, so no
+/// accepted job is lost (store_flush_on_shutdown). Rune's fast exit does not
+/// drop state, so the flush cannot live in `Drop` alone. Held jobs are drained
+/// into the writer first: `push_all` blocks for capacity while the worker
+/// keeps committing, so the wait is bounded by the drain.
+fn shutdown_writer(s: &mut Ui, _tx: &mut Tx) {
+    let held: Vec<StoreJob> = s
+        .pending_jobs
+        .drain(..)
+        .map(PendingJob::into_store_job)
+        .collect();
+    if let Some(writer) = s.store_writer.as_ref() {
+        writer.push_all(held);
+    }
+    if let Some(writer) = s.store_writer.take() {
+        drop(writer);
+    }
+}
+
+/// T-29 + T-36: the single quit hook — the draft book is written first, then
+/// the batched writer flushes with held jobs drained: nothing accepted is
+/// lost at quit.
+fn quit_flush(s: &mut Ui, _tx: &mut Tx) {
+    flush_drafts(s, _tx);
+    shutdown_writer(s, _tx);
+}
+
 /// Runs the real app on this machine's window server.
 ///
 /// Closing the window keeps the process alive and hides to the tray; Quit from
@@ -347,14 +474,14 @@ fn flush_drafts(s: &mut Ui, _tx: &mut Tx) {
 pub fn run() {
     let app = rune::App::new(app_spec())
         .keep_running()
+        // T-29 + T-36: quitting writes the composer's draft book, then
+        // flushes the batched writer with held jobs drained.
+        .on_quit(quit_flush)
         .on_close(|s: &mut Ui, _tx| {
             if let Some(window) = s.window.as_ref() {
                 window.hide();
             }
-        })
-        // T-29: quitting flushes the composer into the draft book and
-        // persists it, so a restart restores every room's draft.
-        .on_quit(flush_drafts);
+        });
     let app_handle = app.handle();
     let ready = app_handle.clone();
     let app = app.on_ready(move |window: &WindowHandle| {
@@ -711,6 +838,11 @@ fn headless_init() -> Ui {
         wa_history_deadline: None,
         wa_saw_history: false,
         store: None,
+        store_writer: None,
+        inbox_cache: None,
+        unread_publish_due: None,
+        pending_jobs: VecDeque::new(),
+        deferred_events: VecDeque::new(),
         store_error: None,
         auth_error: None,
         slack_auth_detail: None,
@@ -769,6 +901,12 @@ fn setup(_s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     sync_auth_context(s);
     let mut changed = false;
+    // T-36: writer failures stay visible.
+    if let Some(writer) = s.store_writer.as_mut() {
+        for error in writer.drain_errors() {
+            s.store_error = Some(error);
+        }
+    }
     // T-33: a linked WhatsApp device whose one-time history was missed cannot
     // become "Up to date" by reconnecting. Decide once per connect from local
     // rows, then show the Re-link action instead.
@@ -848,7 +986,106 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    while let Ok(mut event) = s.events.try_recv() {
+    // T-36: a frame applies at most UI_FRAME_EVENT_BUDGET events within
+    // UI_FRAME_BUDGET; the rest waits for the next frame, none dropped.
+    let frame_started = Instant::now();
+    let mut applied = 0usize;
+    while frame_may_take(applied, frame_started.elapsed()) {
+        // T-36 FIX: held writer jobs retry first (FIFO). Messages re-enter
+        // the normal flow (queued below); room/status/purge jobs retry
+        // directly. A full queue ends the frame (the provider reader blocks
+        // on the bounded events channel); a gone worker settles the job
+        // synchronously. The UI never blocks.
+        let mut event: Option<ProviderEvent> = None;
+        let mut frame_done = false;
+        if let Some(job) = s.pending_jobs.pop_front() {
+            match job {
+                PendingJob::Message(message) => {
+                    event = Some(ProviderEvent::MessageReceived { message });
+                }
+                PendingJob::Room(record) => {
+                    match queue_job(s, || StoreJob::Room(record.clone())) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Room(record));
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) = store.upsert_room(&record)
+                            {
+                                let text = format!("store room write failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Status(platform, room_id, message_id, status) => {
+                    match queue_job(s, || StoreJob::Status {
+                        platform,
+                        room_id: room_id.clone(),
+                        message_id: message_id.clone(),
+                        status,
+                    }) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Status(
+                                platform,
+                                room_id,
+                                message_id,
+                                status,
+                            ));
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) = store
+                                    .advance_status(platform, &room_id, &message_id, status)
+                            {
+                                let text = format!("store status update failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Purge(platform) => {
+                    match queue_job(s, || StoreJob::Purge(platform)) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Purge(platform));
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) = store.purge_platform(platform)
+                            {
+                                let text = format!("store purge failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // T-36 FIX (round 3): the deferred deque (pruned channel events)
+            // drains before fresh events; both count against the budget.
+            match s.deferred_events.pop_front().or_else(|| s.events.try_recv().ok()) {
+                Some(received) => event = Some(received),
+                None => frame_done = true,
+            }
+        }
+        if frame_done {
+            break;
+        }
+        let Some(mut event) = event else {
+            // A settled non-message job: keep the frame going.
+            continue;
+        };
+        // Every event counts against the frame's event cap.
+        applied = applied.saturating_add(1);
         // T-29: a status event for a request id routes to its local row, and
         // the failure clears the pending marker.
         if let ProviderEvent::MessageStatusUpdated { message_id, .. } = &event
@@ -984,23 +1221,34 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                 continue;
             }
         }
-        // Real-time provider events are persisted before the reducer sees them,
-        // so SQLite and RAM apply the same idempotent upsert. SQLite reports
-        // whether the row was new; only that answer may bump unread or toast.
-        // A failure must be visible: never discard it and never log bodies.
-        let mut inserted: Option<bool> = None;
+        // T-36 FIX: every message goes to the batched writer — the UI thread
+        // never writes SQLite. Newness is decided by the reducer (the RAM
+        // window and its eviction watermark answer "was this row new"). A
+        // full queue holds the event (bounded overflow buffer, retried next
+        // frame); a gone worker or a full buffer settles it synchronously.
+        let mut hold = false;
         if let ProviderEvent::MessageReceived { message } = &event
-            && let Some(store) = s.store.as_ref()
+            && s.store.is_some()
         {
-            match store.upsert_message(message) {
-                Ok(is_new_row) => inserted = Some(is_new_row),
-                Err(error) => {
-                    let text = format!("store upsert failed: {error}");
-                    eprintln!("chatmux: {text}");
-                    s.store_error = Some(text);
-                    inserted = Some(false);
+            match queue_job(s, || StoreJob::Message(message.clone())) {
+                JobPlaced::Queued => {}
+                JobPlaced::Held => {
+                    s.pending_jobs.push_back(PendingJob::Message(message.clone()));
+                    hold = true;
+                }
+                JobPlaced::SyncNow => {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) = store.upsert_message(message)
+                    {
+                        let text = format!("store upsert failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
                 }
             }
+        }
+        if hold {
+            break;
         }
         // Provider history arrives as MessageReceived at/behind the live
         // watermark. It goes to SQLite only and is paged in from there, so it
@@ -1042,19 +1290,39 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             s.store_error = Some(text.clone());
         }
         // A status event for a row outside the RAM window still advances it in
-        // SQLite through the same L1 transition.
+        // SQLite: a writer job, ordered behind the message jobs on the same
+        // queue. A full queue holds it; a gone worker settles it synchronously.
         if let ProviderEvent::MessageStatusUpdated {
             platform,
             room_id,
             message_id,
             status,
         } = &event
-            && let Some(store) = s.store.as_ref()
-            && let Err(error) = store.advance_status(*platform, room_id, message_id, *status)
         {
-            let text = format!("store status update failed: {error}");
-            eprintln!("chatmux: {text}");
-            s.store_error = Some(text);
+            let (platform, room_id, message_id, status) =
+                (*platform, room_id.clone(), message_id.clone(), *status);
+            match queue_job(s, || StoreJob::Status {
+                platform,
+                room_id: room_id.clone(),
+                message_id: message_id.clone(),
+                status,
+            }) {
+                JobPlaced::Queued => {}
+                JobPlaced::Held => {
+                    s.pending_jobs
+                        .push_back(PendingJob::Status(platform, room_id, message_id, status));
+                }
+                JobPlaced::SyncNow => {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) =
+                            store.advance_status(platform, &room_id, &message_id, status)
+                    {
+                        let text = format!("store status update failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
+                }
+            }
         }
         // A settled provider fetch always releases the older guard.
         if let ProviderEvent::HistoryFetchDone {
@@ -1203,17 +1471,34 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         if let ProviderEvent::SidecarCrashed { platform } = &event {
             fail_platform_pending(s, *platform);
         }
+        // T-36: rooms persist through the same batched writer: every
+        // room-upsert, dialog-upsert and contact-name update writes the rooms
+        // table. A full queue falls back to a synchronous write.
+        let room_key = match &event {
+            ProviderEvent::RoomUpserted { room } => Some((room.platform, room.id.clone())),
+            ProviderEvent::DialogUpserted { platform, room_id, .. } => {
+                Some((*platform, room_id.clone()))
+            }
+            ProviderEvent::DialogMuted { platform, room_id, .. } => {
+                Some((*platform, room_id.clone()))
+            }
+            ProviderEvent::ContactUpserted { platform, room_id, .. } => {
+                Some((*platform, room_id.clone()))
+            }
+            _ => None,
+        };
         // `reduce` reports whether this message was a first delivery. A
-        // redelivery/upsert therefore cannot toast again (notify_once_per_message).
-        let is_new = if history_row {
-            // Persisted above; history enters the window only via SQLite paging.
-            false
-        } else if let ProviderEvent::MessageReceived { message } = &event
-            && let Some(is_new_row) = inserted
+        // redelivery/upsert therefore cannot toast again
+        // (notify_once_per_message). History rows take the history path
+        // (is_new_row=false): they enter the window for previews but never
+        // count as new, so a large import leaves unread and pending_new
+        // untouched.
+        let is_new = if let ProviderEvent::MessageReceived { message } = &event
+            && history_row
         {
             s.app.reduce(AppAction::MessageArrived {
                 message: message.clone(),
-                is_new_row,
+                is_new_row: false,
             })
         } else {
             s.app.reduce(event)
@@ -1221,6 +1506,23 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         if own_jump {
             // Own send while scrolled up: reload the newest page so it shows.
             jump_to_latest(s);
+        }
+        if let Some((platform, room_id)) = room_key
+            && let Some(record) = room_record(&s.app, platform, &room_id)
+        {
+            match queue_job(s, || StoreJob::Room(record.clone())) {
+                JobPlaced::Queued => {}
+                JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Room(record)),
+                JobPlaced::SyncNow => {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) = store.upsert_room(&record)
+                    {
+                        let text = format!("store room write failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
+                }
+            }
         }
         if let Some((active, live, message)) = incoming
             && notify_on_new_row(
@@ -1243,6 +1545,12 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             eligible.push(message);
         }
         changed = true;
+    }
+    if !s.events.is_empty() || !s.deferred_events.is_empty() || !s.pending_jobs.is_empty() {
+        // More work than one frame's budget: ask for the next frame so
+        // painting and input keep happening during imports. 1 ms paces a
+        // held frame (the writer commits within ~15 ms) instead of spinning.
+        tx.wake_after(Duration::from_millis(1));
     }
     // SQLite paging runs here, between frames, never inside `view`.
     if let Some((platform, room_id)) = s.history_wanted.take() {
@@ -1267,7 +1575,35 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_millis(u64::try_from(delta).unwrap_or(60_000)));
         }
     }
-    publish_unread(s);
+    // T-36: during bulk sync the tray/taskbar total and the room list are
+    // recomputed a few times per second, not per message; outside sync both
+    // stay as fresh as before.
+    let syncing = ALL_PLATFORMS.iter().any(|platform| {
+        s.app
+            .sync_state(*platform)
+            .is_some_and(|state| state.phase() == SyncPhase::Syncing)
+    });
+    if syncing {
+        if s.unread_publish_due.is_none_or(|due| Instant::now() >= due) {
+            publish_unread(s);
+            s.unread_publish_due = Some(Instant::now() + UNREAD_PUBLISH_INTERVAL);
+        }
+        if s
+            .inbox_cache
+            .as_ref()
+            .is_none_or(|cache| Instant::now() >= cache.due)
+        {
+            s.inbox_cache = Some(InboxCache {
+                filter: s.filter,
+                due: Instant::now() + UNREAD_PUBLISH_INTERVAL,
+                entries: inbox_entries(s),
+            });
+        }
+    } else {
+        publish_unread(s);
+        s.unread_publish_due = None;
+        s.inbox_cache = None;
+    }
     changed
 }
 
@@ -1491,6 +1827,23 @@ fn init() -> Ui {
         .and_then(|store| store.stored_file_paths().ok())
         .map_or_else(BTreeSet::new, |paths| paths.into_iter().collect());
     sweep_pastes(&data_dir, &referenced);
+    // T-36: the batched store writer owns its own connection; the UI keeps
+    // the reader (WAL allows concurrent reads). A spawn failure degrades to
+    // the synchronous write path — never a lost message.
+    let store_path = data_dir.join("chatmux.sqlite");
+    let store_writer = store.as_ref().and_then(|_| match open_writer(&store_path) {
+        Ok(conn) => match StoreWriter::spawn(conn) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                eprintln!("chatmux: store writer unavailable: {error}");
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("chatmux: store writer unavailable: {error}");
+            None
+        }
+    });
 
     let mut ui = Ui {
         app,
@@ -1526,6 +1879,11 @@ fn init() -> Ui {
         wa_history_deadline: None,
         wa_saw_history: false,
         store,
+        store_writer,
+        inbox_cache: None,
+        unread_publish_due: None,
+        pending_jobs: VecDeque::new(),
+        deferred_events: VecDeque::new(),
         store_error,
         auth_error,
         slack_auth_detail: None,
@@ -1575,14 +1933,23 @@ fn init() -> Ui {
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
-    for platform in [
-        Platform::Telegram,
-        Platform::WhatsApp,
-        Platform::Instagram,
-        Platform::Messenger,
-        Platform::Slack,
-    ] {
+    for platform in ALL_PLATFORMS {
         ui.live_since.insert(platform, started);
+    }
+    // T-36: rooms come back from disk before any provider connects. A legacy
+    // database (messages but no rooms) is backfilled once from its messages,
+    // so the user's existing chats reappear without re-linking.
+    if let Some(store) = ui.store.as_ref() {
+        match store.backfill_rooms().and_then(|_| store.load_rooms()) {
+            Ok(rooms) => {
+                ui.app.reduce(AppAction::RoomsRestored { rooms });
+            }
+            Err(error) => {
+                let text = format!("room restore failed: {error}");
+                eprintln!("chatmux: {text}");
+                ui.store_error = Some(text);
+            }
+        }
     }
     // The initially shown room counts as opened: clear its badge through reduce.
     if let Some((platform, room_id)) = first_room(&ui.app, Platform::Telegram) {
@@ -2954,12 +3321,28 @@ fn any_connected(app: &AppState) -> bool {
 /// Settings > Remove data: purge that platform's SQLite rows (transaction, FTS
 /// included), sign it out, then clear its rooms/messages/unread in the model.
 fn remove_platform_data(s: &mut Ui, platform: Platform) {
-    if let Some(store) = s.store.as_ref()
-        && let Err(error) = store.purge_platform(platform)
-    {
-        s.store_error = Some(format!("remove data failed: {error}"));
-        s.purge_confirm = None;
-        return;
+    // T-36 FIX (round 2): purge end to end — drop this platform's held jobs
+    // and buffered provider events first, so nothing re-inserts rows after
+    // the purge job (store_purge_after_queue covers queued, held and
+    // buffered work).
+    s.pending_jobs
+        .retain(|job| held_job_platform(job) != platform);
+    prune_buffered_events(s, platform);
+    // The purge is a writer job, ordered behind every job queued before it:
+    // nothing of that platform survives. A gone worker or a full overflow
+    // buffer settles it synchronously.
+    match queue_job(s, || StoreJob::Purge(platform)) {
+        JobPlaced::Queued => {}
+        JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Purge(platform)),
+        JobPlaced::SyncNow => {
+            if let Some(store) = s.store.as_ref()
+                && let Err(error) = store.purge_platform(platform)
+            {
+                s.store_error = Some(format!("remove data failed: {error}"));
+                s.purge_confirm = None;
+                return;
+            }
+        }
     }
     sign_out_platform(s, platform);
     s.app.reduce(AppAction::PlatformPurged { platform });
@@ -2968,6 +3351,51 @@ fn remove_platform_data(s: &mut Ui, platform: Platform) {
     }
     s.purge_confirm = None;
     s.screen = Screen::Settings;
+}
+
+/// The platform a held writer job belongs to.
+fn held_job_platform(job: &PendingJob) -> Platform {
+    match job {
+        PendingJob::Message(message) => message.platform(),
+        PendingJob::Room(record) => record.platform,
+        PendingJob::Status(platform, ..) => *platform,
+        PendingJob::Purge(platform) => *platform,
+    }
+}
+
+/// T-36 FIX (round 2): prune one platform's buffered work — held jobs,
+/// deferred events and channel events — before the purge job is queued, so
+/// nothing re-inserts rows after it.
+fn prune_buffered_events(s: &mut Ui, platform: Platform) {
+    prune_channel_into(&mut s.deferred_events, &mut s.events, platform, CHANNEL_CAPACITY);
+}
+
+/// T-36 FIX (round 3): prune one platform's buffered events without a
+/// channel round-trip: move at most `limit` events from the bounded channel
+/// into the deferred deque, dropping only the purged platform's. The
+/// deferred deque is filtered first (its purged events go too). Other
+/// platforms' events are never dropped and order is preserved. Returns how
+/// many channel events were moved (purged ones count toward `limit`).
+pub fn prune_channel_into(
+    deferred: &mut VecDeque<ProviderEvent>,
+    channel: &mut mpsc::Receiver<ProviderEvent>,
+    platform: Platform,
+    limit: usize,
+) -> usize {
+    deferred.retain(|event| event.platform() != platform);
+    let mut moved = 0usize;
+    while moved < limit {
+        match channel.try_recv() {
+            Ok(event) => {
+                moved += 1;
+                if event.platform() != platform {
+                    deferred.push_back(event);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    moved
 }
 
 fn remove_file(path: &Path) {
@@ -3256,6 +3684,7 @@ fn platform_unread(app: &AppState, platform: Platform, now: i64) -> u32 {
 }
 
 /// One inbox row, already resolved to everything the row draws.
+#[derive(Clone)]
 struct InboxEntry {
     room: Room,
     last_ts: i64,
@@ -3265,16 +3694,23 @@ struct InboxEntry {
     muted: bool,
 }
 
+/// T-36: a bounded-freshness inbox snapshot. During bulk sync the room list
+/// is re-sorted at most once per [`UNREAD_PUBLISH_INTERVAL`] instead of per
+/// message; the view clones the cached entries and repaints as usual.
+struct InboxCache {
+    filter: Option<Platform>,
+    due: Instant,
+    entries: Vec<InboxEntry>,
+}
+
 fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
     let mut entries: Vec<InboxEntry> = s
         .app
         .rooms()
         .filter(|room| s.filter.is_none_or(|platform| room.platform == platform))
         .map(|room| {
-            let last = s
-                .app
-                .room(room.platform, &room.id)
-                .and_then(|state| state.messages().last());
+            let room_state = s.app.room(room.platform, &room.id);
+            let last = room_state.and_then(|state| state.messages().last());
             let (last_ts, preview) = match last {
                 Some(message) => (message.timestamp(), room_preview(message)),
                 None => (i64::MIN, String::from("No messages yet")),
@@ -3283,12 +3719,11 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
                 room: room.clone(),
                 last_ts,
                 preview,
-                unread: s.app.unread_count(room.platform, &room.id),
-                pinned: s.pinned_rooms.contains(&(room.platform, room.id.clone())),
-                muted: s
-                    .app
-                    .room(room.platform, &room.id)
-                    .is_some_and(|state| state.is_muted(now_ms())),
+                unread: room_state.map_or(0, |state| state.unread_count()),
+                // T-36: a room restored as pinned sorts pinned-first too.
+                pinned: s.pinned_rooms.contains(&(room.platform, room.id.clone()))
+                    || room_state.is_some_and(|state| state.is_pinned()),
+                muted: room_state.is_some_and(|state| state.is_muted(now_ms())),
             }
         })
         .collect();
@@ -3309,7 +3744,13 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
 }
 
 fn room_list(s: &Ui, t: Theme) -> El {
-    let entries = inbox_entries(s);
+    // T-36: during bulk sync the sorted list is a bounded-freshness cache;
+    // otherwise it is computed exactly as before.
+    let entries = s
+        .inbox_cache
+        .as_ref()
+        .filter(|cache| cache.filter == s.filter && Instant::now() < cache.due)
+        .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
     let title = s.filter.map_or("All chats", platform_label);
     let mut list = col()
         .key("rooms")

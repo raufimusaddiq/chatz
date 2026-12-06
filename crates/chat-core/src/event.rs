@@ -7,6 +7,7 @@ use std::fmt;
 
 use crate::media::{MediaRef, MediaVariant};
 use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
+use crate::store::RestoredRoom;
 
 /// Which way a loaded page moves the RAM window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +303,12 @@ pub enum AppAction {
     /// (L5). The caller also purges the matching SQLite rows.
     PlatformPurged {
         platform: Platform,
+    },
+    /// T-36: startup hydration — every room stored in the rooms table, with
+    /// its newest message, restored through the reducer before providers
+    /// connect. Provider events applied afterwards merge over it.
+    RoomsRestored {
+        rooms: Vec<RestoredRoom>,
     },
 }
 
