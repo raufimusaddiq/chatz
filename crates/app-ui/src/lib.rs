@@ -21,10 +21,12 @@ use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, compact_badge_label, date_separator, exhausted_after_fetch, fetch_clears_guard,
-    group_continues, history_fetch_allowed, inbox_cmp, is_live_message, notifications_allowed,
-    notify_decision, notify_on_new_row, own_message_while_shifted, platform_status,
-    row_badge_label, seed_purge_needed, toast_body, toast_preview, window_capacity,
+    burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
+    fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
+    inbox_cmp, is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
+    own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
+    relink_notifies_removal, row_badge_label, seed_purge_needed, toast_body, toast_preview,
+    whatsapp_history_missing, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -129,6 +131,13 @@ pub struct Ui {
     slack: Option<SlackProvider>,
     /// Latest QR payload from the WhatsApp sidecar (AuthChanged detail).
     wa_qr: Option<String>,
+    /// T-33: the device is linked but the one-time HistorySync was missed.
+    /// Derived from local WhatsApp rows; never "Up to date" in this state.
+    wa_history_missing: bool,
+    /// Deadline after a WhatsApp connect before missing-history is decided.
+    wa_history_deadline: Option<Instant>,
+    /// A real HistorySync chunk was seen this session.
+    wa_saw_history: bool,
     store: Option<Store>,
     /// Last persistence failure, rendered as a visible notice.
     store_error: Option<String>,
@@ -181,6 +190,10 @@ pub struct Ui {
     history_newer_in_flight: BTreeSet<(Platform, RoomId)>,
     /// Backstop deadline for an older provider fetch that never answers.
     history_fetch_deadline: BTreeMap<(Platform, RoomId), Instant>,
+    /// T-33: on-demand history throttle. Per-room last request and a rolling
+    /// minute of request timestamps.
+    history_fetch_requested: BTreeMap<(Platform, RoomId), i64>,
+    history_fetch_window: Vec<i64>,
     /// Rooms whose SQLite history is exhausted; provider fallback may run.
     history_exhausted: BTreeSet<(Platform, RoomId)>,
     /// Oldest id already requested from the provider, so an unchanged top does
@@ -522,6 +535,9 @@ fn headless_init() -> Ui {
         messenger: None,
         slack: None,
         wa_qr: None,
+        wa_history_missing: false,
+        wa_history_deadline: None,
+        wa_saw_history: false,
         store: None,
         store_error: None,
         auth_error: None,
@@ -551,6 +567,8 @@ fn headless_init() -> Ui {
         history_older_in_flight: BTreeSet::new(),
         history_newer_in_flight: BTreeSet::new(),
         history_fetch_deadline: BTreeMap::new(),
+        history_fetch_requested: BTreeMap::new(),
+        history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     }
@@ -565,6 +583,30 @@ fn setup(_s: &mut Ui, waker: Waker) {
 fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     sync_auth_context(s);
     let mut changed = false;
+    // T-33: a linked WhatsApp device whose one-time history was missed cannot
+    // become "Up to date" by reconnecting. Decide once per connect from local
+    // rows, then show the Re-link action instead.
+    if let Some(due) = s.wa_history_deadline {
+        if Instant::now() >= due {
+            s.wa_history_deadline = None;
+            let rows = s
+                .store
+                .as_ref()
+                .and_then(|store| store.count_messages(Platform::WhatsApp).ok())
+                .unwrap_or(0);
+            let missing = whatsapp_history_missing(
+                s.app.auth_state(Platform::WhatsApp) == AuthState::Connected,
+                s.wa_saw_history,
+                rows,
+            );
+            if missing != s.wa_history_missing {
+                s.wa_history_missing = missing;
+                changed = true;
+            }
+        } else {
+            changed = true;
+        }
+    }
     let mut eligible: Vec<UnifiedMessage> = Vec::new();
     // Backstop: a provider that never answers settles as a timeout.
     let deadline = Instant::now();
@@ -641,6 +683,11 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             let live = is_live_message(message.timestamp(), watermark, false);
             incoming = Some((active, live, message.clone()));
         }
+        // T-33: a sidecar notice (e.g. logout did not reach WhatsApp) is shown
+        // as a visible banner.
+        if let ProviderEvent::Notice { text, .. } = &event {
+            s.store_error = Some(text.clone());
+        }
         // A status event for a row outside the RAM window still advances it in
         // SQLite through the same L1 transition.
         if let ProviderEvent::MessageStatusUpdated {
@@ -682,6 +729,21 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         } = &event
         {
             s.live_since.insert(*platform, now_ms());
+            if *platform == Platform::WhatsApp {
+                s.wa_history_deadline = Some(Instant::now() + Duration::from_secs(12));
+                s.wa_saw_history = false;
+            }
+        }
+        // A real HistorySync chunk clears the missed-history state.
+        if let ProviderEvent::SyncProgress {
+            platform: Platform::WhatsApp,
+            phase: chat_core::SyncPhase::Syncing,
+            ..
+        } = &event
+        {
+            s.wa_saw_history = true;
+            s.wa_history_missing = false;
+            s.wa_history_deadline = None;
         }
         if let ProviderEvent::AuthChanged { state, detail, .. } = &event {
             match state {
@@ -1036,6 +1098,9 @@ fn init() -> Ui {
         messenger: None,
         slack,
         wa_qr: None,
+        wa_history_missing: false,
+        wa_history_deadline: None,
+        wa_saw_history: false,
         store,
         store_error,
         auth_error,
@@ -1065,6 +1130,8 @@ fn init() -> Ui {
         history_older_in_flight: BTreeSet::new(),
         history_newer_in_flight: BTreeSet::new(),
         history_fetch_deadline: BTreeMap::new(),
+        history_fetch_requested: BTreeMap::new(),
+        history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
     };
@@ -1196,14 +1263,6 @@ fn load_older(s: &mut Ui, platform: Platform, room_id: RoomId) {
         if let Some(id) = oldest {
             s.history_fetch_cursor.insert(key, id);
         }
-        // WhatsApp's sidecar fetch is a no-op: resolve it immediately with 0.
-        if platform == Platform::WhatsApp {
-            let _ = s.events_tx.try_send(ProviderEvent::HistoryFetchDone {
-                platform,
-                room_id,
-                rows: 0,
-            });
-        }
     }
 }
 
@@ -1215,7 +1274,7 @@ fn resolve_older_fetch(
     outcome: FetchOutcome,
     rows: u32,
 ) -> bool {
-    if !fetch_clears_guard(outcome) {
+    if !fetch_history_settles(false, outcome) {
         return false;
     }
     s.history_older_in_flight.remove(key);
@@ -1303,11 +1362,27 @@ fn jump_to_latest(s: &mut Ui) {
 
 /// Sends one `fetch_history` over the provider's own bounded channel.
 fn request_provider_history(
-    s: &Ui,
+    s: &mut Ui,
     platform: Platform,
     room_id: &RoomId,
     before: Option<MessageId>,
 ) -> bool {
+    // T-33: on-demand history asks the user's phone, so throttle it: one
+    // request per room per 5 s and at most 20 per rolling minute. A throttled
+    // request sends nothing, so the caller never marks it in flight.
+    if platform == Platform::WhatsApp {
+        let now = now_ms();
+        let key = (platform, room_id.clone());
+        let last = s.history_fetch_requested.get(&key).copied().unwrap_or(0);
+        s.history_fetch_window
+            .retain(|requested| now.saturating_sub(*requested) < 60_000);
+        let recent = u32::try_from(s.history_fetch_window.len()).unwrap_or(u32::MAX);
+        if fetch_history_throttled(last, now, 5_000, recent, 20) {
+            return false;
+        }
+        s.history_fetch_requested.insert(key, now);
+        s.history_fetch_window.push(now);
+    }
     match platform {
         Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
             provider
@@ -2101,6 +2176,13 @@ fn settings_view(s: &Ui, t: Theme) -> El {
                 &s.sidecar_dir,
                 t,
                 open_sidecar_folder,
+            ))
+            .child(data_path_row(
+                "settings-open-logs-folder",
+                "Logs (sidecar + provider/sync events)",
+                &s.sidecar_dir.join("logs"),
+                t,
+                open_logs_folder,
             )),
     );
 
@@ -2357,6 +2439,58 @@ fn retry_button(platform: Platform, t: Theme) -> El {
         .child(text("Retry").font(type_::LABEL).color(t.text))
 }
 
+/// T-33: one press logs the WhatsApp device out cleanly, deletes the local
+/// session and shows a fresh QR. WhatsApp only sends history right after
+/// linking, so this is the only way to import it after a missed sync.
+fn relink_whatsapp(s: &mut Ui) {
+    let had_device = s.app.auth_state(Platform::WhatsApp) == AuthState::Connected;
+    if let Some(provider) = s.whatsapp.as_ref() {
+        let _ = provider.relink();
+    } else {
+        ensure_whatsapp(s);
+    }
+    // The local session is always cleared; a network logout failure arrives
+    // later as a Notice from the sidecar. `logout_ok` is unknown at request
+    // time, so the immediate plan assumes success.
+    if relink_clears_local(had_device, true) {
+        s.wa_history_missing = false;
+        s.wa_history_deadline = None;
+        s.wa_saw_history = false;
+        s.wa_qr = None;
+        s.active = Platform::WhatsApp;
+        s.selected = None;
+    }
+    if relink_notifies_removal(true) {
+        s.store_error = Some(String::from(
+            "Couldn't sign out this device from WhatsApp. On your phone open Linked devices and remove ChatMux.",
+        ));
+    }
+    s.app.reduce(ProviderEvent::AuthChanged {
+        platform: Platform::WhatsApp,
+        state: relink_next_auth(had_device, true),
+        detail: None,
+        flow_id: None,
+    });
+}
+
+fn relink_button(t: Theme) -> El {
+    row()
+        .key("wa-relink")
+        .role("button")
+        .label("Re-link to import history")
+        .h(20.0)
+        .px(6.0)
+        .center()
+        .radius(radius::MD)
+        .fill(tok::accent(1, true).alpha(0.25))
+        .on_press(relink_whatsapp)
+        .child(
+            text("Re-link")
+                .font(TextStyle::new(9.5, 600.0))
+                .color(t.text),
+        )
+}
+
 fn any_connected(app: &AppState) -> bool {
     ALL_PLATFORMS
         .iter()
@@ -2430,6 +2564,15 @@ fn open_data_folder(s: &mut Ui) {
 
 fn open_sidecar_folder(s: &mut Ui) {
     let path = s.sidecar_dir.clone();
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        s.store_error = Some(format!("cannot create {}: {error}", path.display()));
+        return;
+    }
+    let _ = open_path(&path);
+}
+
+fn open_logs_folder(s: &mut Ui) {
+    let path = s.sidecar_dir.join("logs");
     if let Err(error) = std::fs::create_dir_all(&path) {
         s.store_error = Some(format!("cannot create {}: {error}", path.display()));
         return;
@@ -2563,11 +2706,27 @@ fn all_chats_filter(s: &Ui, t: Theme) -> El {
         .child(unread_badge(unread, t, false, true))
 }
 
+/// T-33: full name (absent on the Rust side; delivered as the room name) beats
+/// a push name, which beats the JID fallback. Mirrors `app_state_name`.
+fn room_title(s: &Ui, room: &Room) -> String {
+    s.app.room_title(room)
+}
+
+/// T-33: the missed-history state overrides the derived phase, so a linked
+/// WhatsApp device with almost no rows never reads "Up to date".
+fn displayed_platform_status(s: &Ui, platform: Platform) -> PlatformStatus {
+    if platform == Platform::WhatsApp && s.wa_history_missing {
+        return PlatformStatus::HistoryMissing;
+    }
+    let sync = s.app.sync_state(platform);
+    platform_status(s.app.auth_state(platform), sync.map(|state| state.phase()))
+}
+
 /// One platform filter: name, unread count and the T-26 status line.
 fn platform_filter(s: &Ui, t: Theme, platform: Platform) -> El {
     let active = s.filter == Some(platform);
     let sync = s.app.sync_state(platform);
-    let status = platform_status(s.app.auth_state(platform), sync.map(|sync| sync.phase()));
+    let status = displayed_platform_status(s, platform);
     let tooltip = status_tooltip(platform, status, sync);
     let unread = platform_unread(&s.app, platform, now_ms());
     col()
@@ -2604,11 +2763,18 @@ fn platform_filter(s: &Ui, t: Theme, platform: Platform) -> El {
             row()
                 .key(format!("status-{}", platform.as_str()))
                 .px(16.0)
+                .gap(space::S2)
+                .center_y()
                 .child(
                     text(status_text(status, sync))
                         .font(TextStyle::new(9.5, 450.0))
                         .color(status_color(status, t)),
-                ),
+                )
+                .child(if platform == Platform::WhatsApp && s.wa_history_missing {
+                    relink_button(t)
+                } else {
+                    el()
+                }),
         )
 }
 
@@ -3044,7 +3210,7 @@ fn room_row(s: &Ui, entry: &InboxEntry, t: Theme, now: i64) -> El {
                         .gap(space::S2)
                         .center_y()
                         .child(
-                            text(room.name.clone())
+                            text(room_title(s, room))
                                 .font(TextStyle::new(13.0, name_weight))
                                 .color(t.text)
                                 .truncate()
@@ -3335,7 +3501,19 @@ fn ensure_whatsapp(s: &mut Ui) {
     });
     match provider_sidecar::spawn(config, s.events_tx.clone(), wake) {
         Ok(provider) => {
-            if let Err(error) = provider.start(&data_dir) {
+            // T-33: seed the chat list from app-state contacts only when the
+            // local store is (almost) empty; never flood a full account.
+            let seed_contacts = s
+                .store
+                .as_ref()
+                .and_then(|store| store.count_messages(Platform::WhatsApp).ok())
+                .is_none_or(|rows| rows < 100);
+            let started = if seed_contacts {
+                provider.start_seeding_contacts(&data_dir)
+            } else {
+                provider.start(&data_dir)
+            };
+            if let Err(error) = started {
                 report_whatsapp_error(s, &format!("whatsapp sidecar start: {error}"));
             }
             s.whatsapp = Some(provider);
@@ -4504,13 +4682,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
     });
     let selected_status = selected.map(|room| {
         let sync = s.app.sync_state(room.platform);
-        (
-            platform_status(
-                s.app.auth_state(room.platform),
-                sync.map(|sync| sync.phase()),
-            ),
-            sync,
-        )
+        (displayed_platform_status(s, room.platform), sync)
     });
     // Group subtitle: distinct named senders plus our own presence.
     let member_count = selected
@@ -4551,6 +4723,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
             };
             let trailing = match status {
                 PlatformStatus::Error => retry_button(room.platform, t),
+                PlatformStatus::HistoryMissing => relink_button(t),
                 _ if room.platform == Platform::Slack => row()
                     .key("slack-sign-out")
                     .role("button")
@@ -4624,7 +4797,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                                 .shrink()
                                 .min_w(0.0)
                                 .child(
-                                    text(room.name.clone())
+                                    text(room_title(s, room))
                                         .font(type_::TITLE)
                                         .color(t.text)
                                         .truncate()
@@ -5235,6 +5408,7 @@ fn status_color(status: PlatformStatus, t: Theme) -> rune::Color {
     match status {
         PlatformStatus::UpToDate => tok::accent(4, true),
         PlatformStatus::Connecting | PlatformStatus::Syncing => tok::accent(3, true),
+        PlatformStatus::HistoryMissing => tok::accent(1, true),
         PlatformStatus::Error => tok::accent(2, true),
         // T-27: text_secondary is a readable grey (>4.5:1 on the sidebar);
         // `control_off` (8.5% white) was effectively invisible.
@@ -5253,6 +5427,7 @@ fn status_text(status: PlatformStatus, sync: Option<chat_core::SyncState>) -> St
             |percent| format!("Syncing {percent}%"),
         ),
         PlatformStatus::UpToDate => String::from("Up to date"),
+        PlatformStatus::HistoryMissing => String::from("History not imported"),
         PlatformStatus::Error => String::from("Error"),
     }
 }
@@ -5287,6 +5462,9 @@ fn status_tooltip(
             format!("{name}: syncing {progress}. New messages keep arriving.")
         }
         PlatformStatus::UpToDate => format!("{name}: connected, everything is up to date."),
+        PlatformStatus::HistoryMissing => format!(
+            "{name}: linked, but the one-time history import was missed. Re-link to import history."
+        ),
         PlatformStatus::Error => {
             format!("{name}: stopped with an error. Click Retry to reconnect.")
         }

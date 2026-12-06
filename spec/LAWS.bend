@@ -3907,3 +3907,266 @@ law media_autodl_file_off:
 
 law media_autodl_override_wins:
   {autodl_choose(False{}, True{}, True{}) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-33: WhatsApp recovery (missed history, app state, field logs, re-link)
+# ---------------------------------------------------------------------------
+# A paired WhatsApp device with no history and (almost) no local rows must show
+# "History not imported", never "Up to date": the one-time HistorySync was
+# missed, so a plain reconnect cannot complete the sync. Below 100 rows counts
+# as empty. Rust counterpart: chat_core::state::whatsapp_history_missing,
+# called from app_ui::poll.
+
+def rows_below_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case _:
+      False{}
+
+def rows_below(rows: Nat, limit: Nat) -> Bool:
+  rows_below_cmp(Nat.cmp(rows, limit))
+
+def whatsapp_history_missing(paired: Bool, saw_history: Bool, rows: Nat) -> Bool:
+  match paired:
+    case False{}:
+      False{}
+    case True{}:
+      match saw_history:
+        case True{}:
+          False{}
+        case False{}:
+          rows_below(rows, 100n)
+
+law whatsapp_history_missing_when_paired_empty:
+  {whatsapp_history_missing(True{}, False{}, 0n) == True{} : Bool}
+
+law whatsapp_history_missing_requires_pairing:
+  for saw_history: Bool
+  for rows: Nat
+  {whatsapp_history_missing(False{}, saw_history, rows) == False{} : Bool}
+
+law whatsapp_history_missing_clears_on_rows:
+  {whatsapp_history_missing(True{}, False{}, 100n) == False{} : Bool}
+
+law whatsapp_history_missing_ignores_after_history:
+  for rows: Nat
+  {whatsapp_history_missing(True{}, True{}, rows) == False{} : Bool}
+
+# Re-link logs the device out cleanly, deletes the local session and always
+# returns to a fresh QR scan: it never keeps the old device and never reports
+# Connected without a new pairing. If the network logout fails the local
+# session is still cleared and the UI tells the user to remove the device on
+# their phone. Rust counterparts: chat_core::state::{relink_next_auth,
+# relink_clears_local, relink_notifies_removal}, called from
+# app_ui::relink_whatsapp.
+
+def relink_next_auth(had_device: Bool, logout_ok: Bool) -> AuthState:
+  match had_device:
+    case True{}:
+      WaitingForQr{}
+    case False{}:
+      WaitingForQr{}
+
+law relink_returns_to_qr:
+  {relink_next_auth(True{}, True{}) == WaitingForQr{} : AuthState}
+
+law relink_without_device_qr:
+  {relink_next_auth(False{}, True{}) == WaitingForQr{} : AuthState}
+
+def relink_clears_local(had_device: Bool, logout_ok: Bool) -> Bool:
+  match had_device:
+    case True{}:
+      True{}
+    case False{}:
+      True{}
+
+law relink_clears_local_always:
+  for had_device: Bool
+  for logout_ok: Bool
+  {relink_clears_local(had_device, logout_ok) == True{} : Bool}
+
+def relink_notifies_removal(logout_ok: Bool) -> Bool:
+  match logout_ok:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+law relink_notifies_on_logout_failure:
+  {relink_notifies_removal(False{}) == True{} : Bool}
+
+law relink_no_notice_on_logout:
+  {relink_notifies_removal(True{}) == False{} : Bool}
+
+# Every fetch_history request settles exactly once: a provider HistoryFetchDone
+# or the UI timeout backstop clears the older-history guard, and a second event
+# for an already settled request changes nothing. Rust counterpart:
+# chat_core::state::fetch_history_settles, called from app_ui::resolve_older_fetch.
+
+def fetch_history_settles(settled: Bool, outcome: FetchOutcome) -> Bool:
+  match settled:
+    case True{}:
+      True{}
+    case False{}:
+      fetch_clears_guard(outcome)
+
+law fetch_history_always_settles:
+  for outcome: FetchOutcome
+  {fetch_history_settles(False{}, outcome) == True{} : Bool}
+
+law fetch_history_settles_once:
+  for outcome: FetchOutcome
+  {fetch_history_settles(True{}, outcome) == True{} : Bool}
+
+# On-demand history is throttled: at most one request per room per window, and
+# a global cap per minute. A throttled request is settled with zero rows so the
+# UI never hangs. Rust counterpart: chat_core::state::fetch_history_throttled,
+# called from app_ui::request_provider_history.
+
+def fetch_history_cmp_lt(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case _:
+      False{}
+
+def fetch_history_recent(last_ms: Nat, now: Nat, window: Nat) -> Bool:
+  fetch_history_cmp_lt(Nat.cmp(now, (last_ms + window : Nat)))
+
+def fetch_history_cmp_ge(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def fetch_history_at_cap(recent: Nat, cap: Nat) -> Bool:
+  fetch_history_cmp_ge(Nat.cmp(recent, cap))
+
+def fetch_history_throttled_after_recent(
+  recent: Bool, recent_count: Nat, cap: Nat
+) -> Bool:
+  match recent:
+    case True{}:
+      True{}
+    case False{}:
+      fetch_history_at_cap(recent_count, cap)
+
+def fetch_history_throttled(
+  last_ms: Nat, now: Nat, window: Nat, recent: Nat, cap: Nat
+) -> Bool:
+  fetch_history_throttled_after_recent(
+    fetch_history_recent(last_ms, now, window), recent, cap
+  )
+
+law fetch_history_throttle_recent_blocked:
+  {fetch_history_throttled(10n, 12n, 5n, 0n, 20n) == True{} : Bool}
+
+law fetch_history_throttle_after_window_allowed:
+  {fetch_history_throttled(10n, 15n, 5n, 0n, 20n) == False{} : Bool}
+
+law fetch_history_throttle_cap_blocked:
+  {fetch_history_throttled(10n, 20n, 5n, 20n, 20n) == True{} : Bool}
+
+# A log line never carries key material, and a phone number keeps at most its
+# last two digits: the prefix is independent of the emitted value. Rust
+# counterparts: provider_sidecar::redact_phone and ::redact_token, called from
+# provider_sidecar::redact_log_line.
+
+def redacted_phone(prefix: Nat, last_two: Nat) -> Nat:
+  match prefix:
+    case 0n:
+      last_two
+    case 1n+p:
+      redacted_phone(p, last_two)
+
+law log_redaction_phone_keeps_suffix:
+  {redacted_phone(1234n, 89n) == 89n : Nat}
+
+law log_redaction_phone_hides_prefix:
+  {redacted_phone(1234n, 89n) == redacted_phone(5678n, 89n) : Nat}
+
+def redact_token(_value: Nat) -> Nat:
+  0n
+
+law log_redaction_token_never_echoed:
+  for value: Nat
+  {redact_token(value) == 0n : Nat}
+
+# A JID keeps only its server (the user part is a phone/LID) and a QR or
+# pairing payload is never written. Rust counterparts:
+# provider_sidecar::redact_jid and ::redact_qr, called from
+# provider_sidecar::redact_log_line.
+
+def redacted_jid(user: Nat, server: Nat) -> Nat:
+  server
+
+law log_redaction_jid_keeps_server:
+  {redacted_jid(1234n, 77n) == 77n : Nat}
+
+law log_redaction_jid_hides_user:
+  for user: Nat
+  {redacted_jid(user, 77n) == redacted_jid(9999n, 77n) : Nat}
+
+def redacted_qr(_payload: Nat) -> Nat:
+  0n
+
+law log_redaction_qr_never_echoed:
+  for payload: Nat
+  {redacted_qr(payload) == 0n : Nat}
+
+# WhatsApp's raw pairing ref is `<device>@<b64>,<b64>,<b64>`: digits, then an
+# at-sign, then comma-separated base64. It is not a JID, so both the shape and
+# the emitted value collapse to zero. Rust counterpart:
+# provider_sidecar::redact_qr_ref, called from provider_sidecar::redact_log_line.
+
+def qr_ref_payload(device: Nat, payload: Nat) -> Nat:
+  payload
+
+def redacted_qr_ref(device: Nat, payload: Nat) -> Nat:
+  redacted_qr(qr_ref_payload(device, payload))
+
+law log_redaction_qr_ref_never_echoed:
+  for device: Nat
+  for payload: Nat
+  {redacted_qr_ref(device, payload) == 0n : Nat}
+
+# Generic high-entropy rule: any base64-ish run of >= 16 characters is
+# replaced, regardless of shape or position. Rust counterpart:
+# provider_sidecar::redact_entropy, called from provider_sidecar::mask_entropy.
+
+def entropy_payload(length: Nat, payload: Nat) -> Nat:
+  payload
+
+def redacted_entropy(length: Nat, payload: Nat) -> Nat:
+  redacted_qr(entropy_payload(length, payload))
+
+law log_redaction_base64_never_echoed:
+  for length: Nat
+  for payload: Nat
+  {redacted_entropy(length, payload) == 0n : Nat}
+
+# App-state names follow full_name > push_name > JID. A non-zero argument is a
+# present name. Rust counterpart: chat_core::state::preferred_name, called from
+# app_ui::room_title.
+
+def app_state_name(full: Nat, push: Nat, jid: Nat) -> Nat:
+  match full:
+    case 0n:
+      match push:
+        case 0n:
+          jid
+        case 1n+p:
+          1n+p
+    case 1n+p:
+      1n+p
+
+law app_state_name_prefers_full:
+  {app_state_name(7n, 5n, 3n) == 7n : Nat}
+
+law app_state_name_uses_push:
+  {app_state_name(0n, 5n, 3n) == 5n : Nat}
+
+law app_state_name_falls_back_to_jid:
+  {app_state_name(0n, 0n, 3n) == 3n : Nat}

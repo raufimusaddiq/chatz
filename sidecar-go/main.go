@@ -111,6 +111,9 @@ type sidecarCommand struct {
 	FileSHA256    string  `json:"file_sha256,omitempty"`
 	FileLength    uint64  `json:"file_length,omitempty"`
 	MediaType     string  `json:"media_type,omitempty"`
+	// T-33: seed the chat list from app-state contacts when the local store is
+	// (almost) empty.
+	SeedContacts bool `json:"seed_contacts,omitempty"`
 }
 
 type providerEvent struct {
@@ -130,6 +133,9 @@ type providerEvent struct {
 	Phase     string   `json:"phase,omitempty"`
 	Done      uint32   `json:"done,omitempty"`
 	Total     *uint32  `json:"total,omitempty"`
+	Text      *string  `json:"text,omitempty"`
+	FullName  *string  `json:"full_name,omitempty"`
+	PushName  *string  `json:"push_name,omitempty"`
 }
 
 type room struct {
@@ -186,6 +192,13 @@ type mediaSource struct {
 
 type stderrLogger struct {
 	module string
+	debug  bool
+}
+
+// personName keeps the two name sources apart.
+type personName struct {
+	full string
+	push string
 }
 
 func (l stderrLogger) outputf(level, msg string, args ...any) {
@@ -195,12 +208,20 @@ func (l stderrLogger) outputf(level, msg string, args ...any) {
 func (l stderrLogger) Errorf(msg string, args ...any) { l.outputf("ERROR", msg, args...) }
 func (l stderrLogger) Warnf(msg string, args ...any)  { l.outputf("WARN", msg, args...) }
 func (l stderrLogger) Infof(msg string, args ...any)  { l.outputf("INFO", msg, args...) }
-func (l stderrLogger) Debugf(msg string, args ...any) { l.outputf("DEBUG", msg, args...) }
+func (l stderrLogger) Debugf(msg string, args ...any) {
+	// Release builds are Info; debugging is explicit and opt-in.
+	if l.debug {
+		l.outputf("DEBUG", msg, args...)
+	}
+}
 func (l stderrLogger) Sub(module string) waLog.Logger {
-	return stderrLogger{module: l.module + "/" + module}
+	return stderrLogger{module: l.module + "/" + module, debug: l.debug}
 }
 
-var logger = stderrLogger{module: "wa-sidecar"}
+var logger = stderrLogger{
+	module: "wa-sidecar",
+	debug:  os.Getenv("CHATMUX_WA_DEBUG") == "1",
+}
 
 // messagix takes a zerolog logger. It writes to stderr only, so the app can
 // never log cookie values or message bodies to the NDJSON stdout channel.
@@ -296,15 +317,28 @@ type sidecarServer struct {
 	// The in-progress password/2FA flow for this Meta process.
 	meta *metaFlow
 
-	// Human-readable names learned from history sync, push names and group
-	// metadata, keyed by JID. The UI always renders these, never a raw JID.
-	names map[string]string
+	// Human-readable names learned from app-state contacts, history pushes and
+	// group metadata, keyed by JID. Full and push stay separate so a later push
+	// never overwrites a full name; the UI resolves full > push > JID.
+	names map[string]personName
 	// History sync types already processed in this session. INITIAL_BOOTSTRAP
 	// plus RECENT is the recent window; no later 100% progress is required.
 	historyTypes map[waHistorySync.HistorySync_HistorySyncType]bool
 	// True when this process started with an existing link. Only then is a
 	// Connected a restore with no new history; a fresh pair still expects one.
 	restoredAtStart bool
+	// T-33: on-demand history requests, pending fetch settlements, rooms already
+	// emitted and whether any HistorySync has ever been seen this session.
+	lastInfo     map[string]types.MessageInfo
+	pending      map[string]*historyFetch
+	rooms        map[string]bool
+	sawHistory   bool
+	dataDir      string
+	seedContacts bool
+	appStateAt   time.Time
+	lastFetch    map[string]time.Time
+	fetchTimes   []time.Time
+	fetchOnce    sync.Once
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -348,6 +382,8 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "chatmux-wa")
 	}
+	s.dataDir = dataDir
+	s.seedContacts = cmd.SeedContacts
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		s.mu.Unlock()
 		logger.Errorf("create data dir: %v", err)
@@ -421,6 +457,7 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 	s.container = container
 	s.cancel = cancel
 	s.started = true
+	s.startFetchWatchdog()
 	s.mu.Unlock()
 
 	emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
@@ -428,6 +465,9 @@ func (s *sidecarServer) startWhatsApp(cmd sidecarCommand) {
 		logger.Errorf("connect: %v", err)
 		emitAuth("error", stringPtr("WhatsApp connect failed: "+err.Error()))
 		emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+	}
+	if restored {
+		go s.afterConnect()
 	}
 }
 
@@ -629,7 +669,7 @@ func (s *sidecarServer) sendInstagramText(cmd sidecarCommand) {
 	}
 	threadID, err := strconv.ParseInt(cmd.RoomID, 10, 64)
 	if err != nil {
-		logger.Warnf("%s send_text bad room %q", platform, cmd.RoomID)
+		logger.Warnf("%s send_text bad room %q", platform, redactLog(cmd.RoomID))
 		return
 	}
 	sequence := s.igSequence.Add(1)
@@ -711,11 +751,25 @@ func (s *sidecarServer) handleEvent(raw any) {
 			total := uint32(100)
 			emitSyncProgress(platformWhatsApp, syncUpToDate, total, &total)
 		}
+		if paired {
+			go s.afterConnect()
+		}
 	case *events.PairSuccess:
 		emitAuth("connected", stringPtr(pairSignal))
 		emitSyncProgress(platformWhatsApp, syncConnecting, 0, nil)
+		go s.afterConnect()
 	case *events.HistorySync:
 		s.handleHistorySync(evt)
+	case *events.AppStateSyncComplete:
+		s.handleAppStateSyncComplete(evt)
+	case *events.Contact:
+		s.handleContact(evt)
+	case *events.Pin:
+		s.handlePin(evt)
+	case *events.Mute:
+		s.handleMute(evt)
+	case *events.Archive:
+		s.handleArchive(evt)
 	case *events.PushName:
 		s.rememberPushName(evt)
 	case *events.GroupInfo:
@@ -741,7 +795,12 @@ func (s *sidecarServer) handleEvent(raw any) {
 }
 
 func (s *sidecarServer) handleMessage(evt *events.Message) {
+	if evt.Message.GetProtocolMessage().GetAppStateSyncKeyShare() != nil {
+		// T-33: new app-state keys arrived; retry a still-zero app state.
+		go s.afterConnect()
+	}
 	chat := evt.Info.Chat.String()
+	s.markRoom(chat)
 	content := contentOf(evt.Message)
 	// A room upsert is idempotent on the Rust side; send it so the first
 	// message from a new chat creates the room.
@@ -757,6 +816,7 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 	if evt.Info.IsFromMe {
 		status = "delivered"
 	}
+	s.rememberInfo(evt.Info)
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
@@ -1022,8 +1082,8 @@ func (s *sidecarServer) handleReceipt(evt *events.Receipt) {
 // History sync: rooms, human names, sender labels, progress
 // ---------------------------------------------------------------------------
 
-// rememberName caches a human name for a JID. Empty values are ignored so a
-// missing push name never erases a good contact or group name.
+// rememberName records a push-style name (group subject, history push name).
+// Full app-state names use rememberFullName. Empty values are ignored.
 func (s *sidecarServer) rememberName(jid, name string) {
 	jid = strings.TrimSpace(jid)
 	name = strings.TrimSpace(name)
@@ -1032,24 +1092,46 @@ func (s *sidecarServer) rememberName(jid, name string) {
 	}
 	s.mu.Lock()
 	if s.names == nil {
-		s.names = make(map[string]string)
+		s.names = make(map[string]personName)
 	}
-	s.names[jid] = name
+	entry := s.names[jid]
+	// A newer push name replaces the previous push name; the full name is a
+	// separate field and stays intact (full > push at read time).
+	entry.push = name
+	s.names[jid] = entry
+	s.mu.Unlock()
+}
+
+// rememberFullName records a contact full name from app state. It never
+// erases an existing full name with an empty value.
+func (s *sidecarServer) rememberFullName(jid, name string) {
+	jid = strings.TrimSpace(jid)
+	name = strings.TrimSpace(name)
+	if jid == "" || name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.names == nil {
+		s.names = make(map[string]personName)
+	}
+	entry := s.names[jid]
+	entry.full = name
+	s.names[jid] = entry
 	s.mu.Unlock()
 }
 
 // cachedName returns a previously learned name, then falls back to whatsmeow's
-// contact store. The result is cached so each JID costs one lookup.
+// contact store. full > push > JID is resolved at read time.
 func (s *sidecarServer) cachedName(jid types.JID) string {
 	if jid.IsEmpty() {
 		return ""
 	}
 	s.mu.Lock()
-	name := s.names[jid.String()]
+	entry := s.names[jid.String()]
 	client := s.client
 	s.mu.Unlock()
-	if name != "" {
-		return name
+	if entry.full != "" || entry.push != "" {
+		return preferredName(entry.full, entry.push, "")
 	}
 	if client == nil || client.Store == nil || client.Store.Contacts == nil {
 		return ""
@@ -1060,13 +1142,15 @@ func (s *sidecarServer) cachedName(jid types.JID) string {
 	if err != nil || !info.Found {
 		return ""
 	}
-	for _, candidate := range []string{info.FullName, info.FirstName, info.BusinessName, info.PushName} {
-		if strings.TrimSpace(candidate) != "" {
-			s.rememberName(jid.String(), candidate)
-			return candidate
-		}
+	full := firstNonEmpty(info.FullName, info.BusinessName)
+	push := firstNonEmpty(info.FirstName, info.PushName)
+	if full != "" {
+		s.rememberFullName(jid.String(), full)
 	}
-	return ""
+	if push != "" {
+		s.rememberName(jid.String(), push)
+	}
+	return preferredName(full, push, "")
 }
 
 // formatJIDName is the last-resort label. It never returns a raw JID.
@@ -1199,6 +1283,9 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 		return
 	}
 	data := evt.Data
+	s.mu.Lock()
+	s.sawHistory = true
+	s.mu.Unlock()
 	// Learn names first so both room titles and sender labels are human.
 	for _, push := range data.GetPushnames() {
 		name := strings.TrimSpace(push.GetPushname())
@@ -1209,13 +1296,21 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 		s.persistPushName(push.GetID(), name)
 	}
 	for _, contact := range data.GetInlineContacts() {
-		name := firstNonEmpty(contact.GetFullName(), contact.GetFirstName(), contact.GetUsername())
-		if name == "" {
+		full := strings.TrimSpace(contact.GetFullName())
+		push := firstNonEmpty(contact.GetFirstName(), contact.GetUsername())
+		if full == "" && push == "" {
 			continue
 		}
-		s.rememberName(contact.GetPnJID(), name)
-		s.rememberName(contact.GetLidJID(), name)
-		s.persistContactName(contact.GetPnJID(), contact.GetFirstName(), contact.GetFullName())
+		if full != "" {
+			s.rememberFullName(contact.GetPnJID(), full)
+			s.rememberFullName(contact.GetLidJID(), full)
+		}
+		if push != "" {
+			s.rememberName(contact.GetPnJID(), push)
+			s.rememberName(contact.GetLidJID(), push)
+		}
+		s.persistContactName(contact.GetPnJID(), contact.GetFirstName(), full)
+		s.emitContact(contact.GetPnJID(), full, push)
 	}
 
 	done := data.GetProgress()
@@ -1226,6 +1321,9 @@ func (s *sidecarServer) handleHistorySync(evt *events.HistorySync) {
 	emitSyncProgress(platformWhatsApp, syncSyncing, done, &total)
 	for _, conv := range data.GetConversations() {
 		s.handleHistoryConversation(conv)
+	}
+	if data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+		s.settleOnDemand(data)
 	}
 	s.markHistoryType(data.GetSyncType())
 	if done >= total || s.historyComplete() {
@@ -1258,16 +1356,7 @@ func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversati
 	if conv == nil {
 		return
 	}
-	chatJID, err := types.ParseJID(conv.GetID())
-	if err != nil {
-		// Older chunks may carry only one of the alternate JIDs.
-		for _, alt := range []string{conv.GetNewJID(), conv.GetOldJID(), conv.GetPnJID(), conv.GetLidJID()} {
-			if parsed, parseErr := types.ParseJID(alt); parseErr == nil {
-				chatJID, err = parsed, nil
-				break
-			}
-		}
-	}
+	chatJID, err := conversationJID(conv)
 	if err != nil {
 		logger.Warnf("history conversation has no usable JID")
 		return
@@ -1278,6 +1367,7 @@ func (s *sidecarServer) handleHistoryConversation(conv *waHistorySync.Conversati
 		s.rememberName(conv.GetPnJID(), name)
 		s.rememberName(conv.GetLidJID(), name)
 	}
+	s.markRoom(chatJID.String())
 	emit(providerEvent{
 		Type: "room_upserted",
 		Room: &room{ID: chatJID.String(), Platform: platformWhatsApp, Name: s.roomName(chatJID)},
@@ -1306,6 +1396,7 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 		logger.Debugf("history message skipped: %v", err)
 		return
 	}
+	s.rememberInfo(evt.Info)
 	status := "read"
 	if evt.Info.IsFromMe {
 		status = "delivered"
@@ -1330,6 +1421,30 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 // the sidecar without dialing, and CHATMUX_TEST_HISTORY_FIXTURE feeds a real
 // HistorySync proto through the production handler.
 func (s *sidecarServer) runHistoryFixture() {
+	if path := os.Getenv("CHATMUX_TEST_ON_DEMAND_FIXTURE"); path != "" {
+		data, err := loadHistoryFixture(path)
+		if err != nil {
+			logger.Errorf("load on-demand fixture: %v", err)
+			emitSyncProgress(platformWhatsApp, syncError, 0, nil)
+			return
+		}
+		// Pre-seed one pending fetch for the fixture's first chat so the
+		// production ON_DEMAND handler settles it exactly once.
+		if convs := data.GetConversations(); len(convs) > 0 {
+			if jid, jidErr := conversationJID(convs[0]); jidErr == nil {
+				s.mu.Lock()
+				if s.pending == nil {
+					s.pending = make(map[string]*historyFetch)
+				}
+				s.pending[jid.String()] = &historyFetch{
+					room:     jid.String(),
+					deadline: time.Now().Add(historyFetchTimeout),
+				}
+				s.mu.Unlock()
+			}
+		}
+		s.handleHistorySync(&events.HistorySync{Data: data})
+	}
 	path := os.Getenv("CHATMUX_TEST_HISTORY_FIXTURE")
 	if path == "" {
 		return
@@ -1492,7 +1607,7 @@ func (s *sidecarServer) sendText(cmd sidecarCommand) {
 	}
 	chat, err := types.ParseJID(cmd.RoomID)
 	if err != nil {
-		logger.Warnf("send_text bad room %q: %v", cmd.RoomID, err)
+		logger.Warnf("send_text bad room %q: %v", redactLog(cmd.RoomID), err)
 		return
 	}
 	response, err := client.SendMessage(context.Background(), chat, &waE2E.Message{
@@ -1525,7 +1640,7 @@ func (s *sidecarServer) markRead(cmd sidecarCommand) {
 	}
 	chat, err := types.ParseJID(cmd.RoomID)
 	if err != nil {
-		logger.Warnf("mark_read bad room %q: %v", cmd.RoomID, err)
+		logger.Warnf("mark_read bad room %q: %v", redactLog(cmd.RoomID), err)
 		return
 	}
 	err = client.MarkRead(
@@ -1664,10 +1779,13 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 				Rows:     0,
 			})
 		} else {
-			// whatsmeow does not expose a server-side history fetch primitive;
-			// history arrives through events.HistorySync after pairing.
-			logger.Infof("fetch_history: served from embedded history sync events")
+			// T-33: ask our own phone for older messages. The result arrives as
+			// an ON_DEMAND HistorySync; settle every request exactly once.
+			server.requestOnDemand(cmd)
 		}
+	case "relink":
+		server.relinkWhatsApp()
+		return false
 	case "stop":
 		server.shutdown()
 		return false

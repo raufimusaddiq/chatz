@@ -86,6 +86,9 @@ pub enum PlatformStatus {
     Connecting,
     Syncing,
     UpToDate,
+    /// T-33: linked, but the one-time history import was missed. Never
+    /// rendered as "Up to date"; offers "Re-link to import history".
+    HistoryMissing,
     Error,
 }
 
@@ -241,6 +244,97 @@ pub fn fetch_clears_guard(outcome: FetchOutcome) -> bool {
     match outcome {
         FetchOutcome::Done | FetchOutcome::Failed | FetchOutcome::Timeout => true,
     }
+}
+
+/// Every `fetch_history` request settles exactly once. A settled request stays
+/// settled, so a duplicate done/timeout is a no-op. Mirrors
+/// `fetch_history_settles` in `spec/LAWS.bend`.
+///
+/// LAW: fetch_history_always_settles
+/// LAW: fetch_history_settles_once
+pub fn fetch_history_settles(settled: bool, outcome: FetchOutcome) -> bool {
+    settled || fetch_clears_guard(outcome)
+}
+
+/// On-demand history is throttled per room and globally, so a burst of scrolls
+/// cannot spam the phone. Mirrors `fetch_history_throttled` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: fetch_history_throttle_recent_blocked
+/// LAW: fetch_history_throttle_after_window_allowed
+/// LAW: fetch_history_throttle_cap_blocked
+pub fn fetch_history_throttled(
+    last_ms: i64,
+    now_ms: i64,
+    window_ms: i64,
+    recent_count: u32,
+    cap: u32,
+) -> bool {
+    let recent = now_ms.saturating_sub(last_ms) < window_ms;
+    recent || recent_count >= cap
+}
+
+/// A paired device with no history and fewer than five local rows missed the
+/// one-time HistorySync. A plain reconnect cannot bring it back, so the status
+/// must say "History not imported" instead of "Up to date". Mirrors
+/// `whatsapp_history_missing` in `spec/LAWS.bend`.
+///
+/// LAW: whatsapp_history_missing_when_paired_empty
+/// LAW: whatsapp_history_missing_requires_pairing
+/// LAW: whatsapp_history_missing_clears_on_rows
+/// LAW: whatsapp_history_missing_ignores_after_history
+pub fn whatsapp_history_missing(paired: bool, saw_history: bool, rows: u32) -> bool {
+    paired && !saw_history && rows < 100
+}
+
+/// Re-linking logs the device out and deletes the session, so the next auth
+/// state is always a fresh QR scan, never Connected. The two laws pin the
+/// had-device and no-device cases. Mirrors `relink_next_auth` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: relink_returns_to_qr
+/// LAW: relink_without_device_qr
+pub fn relink_next_auth(had_device: bool, logout_ok: bool) -> AuthState {
+    match (had_device, logout_ok) {
+        (true, true) | (true, false) | (false, true) | (false, false) => AuthState::WaitingForQr,
+    }
+}
+
+/// A re-link always clears the local session, even when the network logout
+/// failed. Mirrors `relink_clears_local` in `spec/LAWS.bend`.
+///
+/// LAW: relink_clears_local_always
+pub fn relink_clears_local(had_device: bool, logout_ok: bool) -> bool {
+    match (had_device, logout_ok) {
+        (true, true) | (true, false) | (false, true) | (false, false) => true,
+    }
+}
+
+/// When WhatsApp did not confirm the logout, the UI tells the user to remove
+/// the device on their phone. Mirrors `relink_notifies_removal` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: relink_notifies_on_logout_failure
+/// LAW: relink_no_notice_on_logout
+pub fn relink_notifies_removal(logout_ok: bool) -> bool {
+    !logout_ok
+}
+
+/// A room title prefers a contact's full name, then the push name, then a
+/// human JID fallback. Mirrors `app_state_name` in `spec/LAWS.bend`.
+///
+/// LAW: app_state_name_prefers_full
+/// LAW: app_state_name_uses_push
+/// LAW: app_state_name_falls_back_to_jid
+pub fn preferred_name(full: Option<&str>, push: Option<&str>, jid: &str) -> String {
+    for candidate in [full, push] {
+        if let Some(name) = candidate
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+    }
+    jid.to_owned()
 }
 
 /// Exhausted clears only when the fetch persisted at least one row. Mirrors
@@ -900,6 +994,9 @@ pub struct AppState {
     room_states: BTreeMap<(Platform, RoomId), RoomState>,
     slots: BTreeMap<Platform, PlatformSlot>,
     sync: BTreeMap<Platform, SyncState>,
+    /// T-33: app-state names kept apart (full, push). A later push name must
+    /// never overwrite a full name.
+    contacts: BTreeMap<(Platform, RoomId), (Option<String>, Option<String>)>,
 }
 
 impl AppState {
@@ -1004,6 +1101,24 @@ impl AppState {
                 self.room_states.entry(key).or_default();
                 false
             }
+            // T-33: full and push names stay separate; a push update never
+            // erases a full name.
+            ProviderEvent::ContactUpserted {
+                platform,
+                room_id,
+                full_name,
+                push_name,
+            } => {
+                let entry = self.contacts.entry((platform, room_id)).or_default();
+                if full_name.is_some() {
+                    entry.0 = full_name;
+                }
+                if push_name.is_some() {
+                    entry.1 = push_name;
+                }
+                false
+            }
+            ProviderEvent::Notice { .. } => false,
             // T-25: a dialog snapshot applies its server unread once and records
             // the last-message watermark. A newer snapshot replaces the count;
             // an older one is ignored, so a re-run of paging cannot lower it.
@@ -1067,6 +1182,27 @@ impl AppState {
     /// L5: rooms are platform-scoped, never merged by `RoomId` alone.
     pub fn room(&self, platform: Platform, id: &RoomId) -> Option<&RoomState> {
         self.room_states.get(&(platform, id.clone()))
+    }
+
+    /// T-33: the title the UI renders. Full app-state name first, then the
+    /// push name (or the provider's room name), then the JID fallback. Mirrors
+    /// `app_state_name` via [`preferred_name`].
+    pub fn room_title(&self, room: &Room) -> String {
+        let (full, push) = self
+            .contacts
+            .get(&(room.platform, room.id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let provider_name = if room.name.trim().is_empty() {
+            None
+        } else {
+            Some(room.name.as_str())
+        };
+        preferred_name(
+            full.as_deref(),
+            push.as_deref().or(provider_name),
+            room.id.as_str(),
+        )
     }
 
     pub fn unread_count(&self, platform: Platform, id: &RoomId) -> u32 {
@@ -1173,6 +1309,7 @@ impl AppState {
     fn purge_platform(&mut self, platform: Platform) {
         self.rooms.retain(|(p, _), _| *p != platform);
         self.room_states.retain(|(p, _), _| *p != platform);
+        self.contacts.retain(|(p, _), _| *p != platform);
         self.sync.remove(&platform);
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }

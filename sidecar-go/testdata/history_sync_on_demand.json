@@ -1,0 +1,38 @@
+{
+  "syncType": "ON_DEMAND",
+  "chunkOrder": 0,
+  "progress": 100,
+  "conversations": [
+    {
+      "ID": "15550003333@s.whatsapp.net",
+      "messages": [
+        {
+          "message": {
+            "key": {
+              "remoteJID": "15550003333@s.whatsapp.net",
+              "fromMe": false,
+              "ID": "ondemand-dm-1"
+            },
+            "messageTimestamp": "1690000000",
+            "pushName": "Carol",
+            "message": {"conversation": "Older on-demand message one"}
+          }
+        },
+        {
+          "message": {
+            "key": {
+              "remoteJID": "15550003333@s.whatsapp.net",
+              "fromMe": true,
+              "ID": "ondemand-dm-2"
+            },
+            "messageTimestamp": "1690000100",
+            "message": {"conversation": "Older on-demand message two"}
+          }
+        }
+      ]
+    }
+  ],
+  "inlineContacts": [
+    {"pnJID": "15550003333@s.whatsapp.net", "fullName": "Carol Clark", "firstName": "Carol"}
+  ]
+}

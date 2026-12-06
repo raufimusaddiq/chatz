@@ -134,6 +134,7 @@ pub enum ProviderEvent {
     HistoryFetchDone {
         platform: Platform,
         room_id: RoomId,
+        #[serde(default)]
         rows: u32,
     },
     /// The password login produced a fresh cookie set. The supervisor persists
@@ -160,6 +161,23 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<u32>,
     },
+    /// T-33: app-state contact names. Full and push are kept apart so a later
+    /// push name never overwrites a full name; the UI resolves
+    /// full > push > JID at read time via `preferred_name`.
+    ContactUpserted {
+        platform: Platform,
+        room_id: RoomId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_name: Option<String>,
+    },
+    /// T-33: a one-line user-visible notice (e.g. a logout that did not reach
+    /// WhatsApp). Never carries message bodies or key material.
+    Notice {
+        platform: Platform,
+        text: String,
+    },
 }
 
 impl ProviderEvent {
@@ -175,7 +193,9 @@ impl ProviderEvent {
             | Self::DialogMuted { platform, .. }
             | Self::SessionCookies { platform, .. }
             | Self::SidecarCrashed { platform }
-            | Self::SyncProgress { platform, .. } => *platform,
+            | Self::SyncProgress { platform, .. }
+            | Self::ContactUpserted { platform, .. }
+            | Self::Notice { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
             Self::MediaUpserted { media } => media.platform,
@@ -304,6 +324,10 @@ pub enum SidecarCommand {
         /// stray log line can never print them; serialized as a plain string.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cookies: Option<CookieJar>,
+        /// T-33: seed WhatsApp's chat list from app-state contacts when the
+        /// local message store is (almost) empty.
+        #[serde(default)]
+        seed_contacts: bool,
     },
     /// Start a native username/password login. The password is used once by
     /// the sidecar and never persisted; successful login emits
@@ -357,5 +381,8 @@ pub enum SidecarCommand {
         file_length: u64,
         media_type: String,
     },
+    /// T-33: log the linked WhatsApp device out cleanly, delete the local
+    /// session and return to a fresh QR. No other platform accepts it.
+    Relink,
     Stop,
 }
