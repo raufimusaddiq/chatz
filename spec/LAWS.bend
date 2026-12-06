@@ -4170,3 +4170,37 @@ law app_state_name_uses_push:
 
 law app_state_name_falls_back_to_jid:
   {app_state_name(0n, 0n, 3n) == 3n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-37: theme preference precedence
+# ---------------------------------------------------------------------------
+# The settings file stores an explicit user choice (Light/Dark) or System. An
+# explicit choice ignores the OS theme; System equals the OS theme, which Rune
+# keeps live (winit ThemeChanged -> Runtime::set_system_dark). Rust counterpart:
+# app_ui::design::theme::theme_dark, called from app_ui::design::gallery.
+
+type ThemePref is Data:
+  PrefSystem{}
+  PrefLight{}
+  PrefDark{}
+
+def theme_dark(p: ThemePref, sys: Bool) -> Bool:
+  match p:
+    case PrefSystem{}:
+      sys
+    case PrefLight{}:
+      False{}
+    case PrefDark{}:
+      True{}
+
+law theme_preference_precedence:
+  for sys: Bool
+  {theme_dark(PrefLight{}, sys) == False{} : Bool}
+
+law theme_preference_dark_precedence:
+  for sys: Bool
+  {theme_dark(PrefDark{}, sys) == True{} : Bool}
+
+law theme_preference_system_follows_os:
+  for sys: Bool
+  {theme_dark(PrefSystem{}, sys) == sys : Bool}

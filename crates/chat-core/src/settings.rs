@@ -7,6 +7,16 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Which appearance the app draws (T-37). Persisted with the other settings;
+/// `System` follows the OS theme, which Rune keeps live.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// A tiny TOML-compatible JSON document written atomically to the app data dir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +32,8 @@ pub struct Settings {
     /// The release-only demo-row cleanup already ran. Set after a successful
     /// purge so later starts skip it (T-26).
     pub demo_purged: bool,
+    /// The appearance the user chose (T-37); `System` follows the OS.
+    pub theme: ThemePreference,
 }
 
 impl Default for Settings {
@@ -32,6 +44,7 @@ impl Default for Settings {
             start_minimized: false,
             welcome_done: false,
             demo_purged: false,
+            theme: ThemePreference::System,
         }
     }
 }

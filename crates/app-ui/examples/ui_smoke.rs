@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use app_ui::{Screen, SnapScreen, headless_spec_for, headless_spec_for_snap};
-use chat_core::Settings;
+use chat_core::{Settings, ThemePreference};
 use rune::{App, Env};
 
 fn main() -> ExitCode {
@@ -46,6 +46,7 @@ fn settings_roundtrip() -> Result<(), String> {
         start_minimized: true,
         welcome_done: true,
         demo_purged: true,
+        theme: ThemePreference::Dark,
     };
     saved.save(&path)?;
     let loaded = Settings::load(&path);
