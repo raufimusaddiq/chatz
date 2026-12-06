@@ -3,6 +3,7 @@
 //! these later.
 
 pub mod avatar;
+pub mod controls;
 pub mod gallery;
 pub mod icons;
 pub mod motion;
