@@ -3793,6 +3793,16 @@ def media_inside(p: MediaPath) -> Bool:
             case False{}:
               True{}
 
+# The naive model would turn the remote name into path segments; a hostile
+# name has a parent segment and escapes.
+def remote_shape(hostile: Bool) -> MediaPath:
+  match hostile:
+    case True{}:
+      MkMediaPath{7n, 2n, True{}}
+    case False{}:
+      MkMediaPath{7n, 1n, False{}}
+
+# Only the hash contributes a segment; the remote name is consumed and dropped.
 def path_from_remote(hostile: Bool) -> MediaPath:
   match hostile:
     case True{}:
@@ -3806,6 +3816,9 @@ law media_path_inside_root:
 law media_path_filename_ignored:
   for hostile: Bool
   {media_inside(path_from_remote(hostile)) == True{} : Bool}
+
+law media_path_naive_would_escape:
+  {media_inside(remote_shape(True{})) == False{} : Bool}
 
 # Only an extension from the allowlist may be opened. Unknown -> .bin -> refuse.
 def open_allowed(known: Bool) -> Bool:

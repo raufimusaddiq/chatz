@@ -2,14 +2,17 @@
 //!
 //! WhatsApp/Instagram/Messenger media is decrypted by the Go sidecar's protocol
 //! library. This adapter asks the sidecar to write one file to the cache's
-//! `.part` path and waits for the atomic rename, so no key material or bearer
-//! token ever crosses the IPC boundary.
+//! `.tmp` path and waits for the atomic rename. The WhatsApp media key/hashes
+//! ride in the command (never logged) so a download works after a restart and
+//! without a live message object.
 
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chat_core::{MediaError, MediaFetcher, MediaRef, MediaVariant, SidecarCommand};
+use chat_core::{
+    MediaError, MediaFetcher, MediaRef, MediaSource, MediaVariant, SidecarCommand,
+};
 use tokio::sync::mpsc;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -48,6 +51,23 @@ impl MediaFetcher for SidecarFetcher {
         if cancelled() {
             return Err(MediaError::Failed(String::from("cancelled")));
         }
+        let cap = media.kind.max_download_bytes();
+        if media.size_bytes.is_some_and(|size| size > cap) {
+            return Err(MediaError::TooLarge { kind: media.kind });
+        }
+        let MediaSource::WhatsApp {
+            direct_path,
+            media_key,
+            file_enc_sha256,
+            file_sha256,
+            file_length,
+            media_type,
+        } = &media.source
+        else {
+            return Err(MediaError::Failed(String::from(
+                "sidecar media has no WhatsApp download fields",
+            )));
+        };
         let command = SidecarCommand::DownloadMedia {
             platform: media.platform,
             message_id: media.message_id.clone(),
@@ -58,13 +78,18 @@ impl MediaFetcher for SidecarFetcher {
                 .and_then(|parent| parent.to_str())
                 .unwrap_or_default()
                 .to_owned(),
-            max_bytes: media.kind.max_download_bytes(),
+            max_bytes: cap,
+            direct_path: direct_path.clone(),
+            media_key: media_key.clone(),
+            file_enc_sha256: file_enc_sha256.clone(),
+            file_sha256: file_sha256.clone(),
+            file_length: *file_length,
+            media_type: media_type.clone(),
         };
         self.commands.blocking_send(command).map_err(|_| {
             MediaError::Failed(String::from("sidecar command queue is closed"))
         })?;
 
-        let cap = media.kind.max_download_bytes();
         let start = Instant::now();
         loop {
             if cancelled() {

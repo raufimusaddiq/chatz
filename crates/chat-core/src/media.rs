@@ -102,16 +102,52 @@ impl MediaKey {
     }
 }
 
-/// Where the bytes come from. A remote filename never appears here; only the
-/// opaque locator or URL the provider resolved. Secrets (Slack's token) are
-/// never stored in a `MediaSource`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where the bytes come from. A remote filename never appears here. Slack's
+/// bearer token is never stored; WhatsApp's media key/hashes are stored because
+/// decryption must work after a restart, and `Debug` redacts them so they never
+/// reach a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
     /// A URL a provider can fetch with its own credentials.
     Url { url: String },
-    /// A provider-private locator (grammers media id, sidecar key, ...).
+    /// A provider-private locator (grammers media id, ...).
     Handle { locator: String },
+    /// WhatsApp's downloadable fields, captured from the message so a download
+    /// does not depend on in-memory state or a live message object.
+    WhatsApp {
+        direct_path: String,
+        /// Base64 media key. Secret: redacted by `Debug`, never logged.
+        media_key: String,
+        file_enc_sha256: String,
+        file_sha256: String,
+        file_length: u64,
+        media_type: String,
+    },
+}
+
+impl fmt::Debug for MediaSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url { url } => f.debug_struct("Url").field("url", url).finish(),
+            Self::Handle { locator } => {
+                f.debug_struct("Handle").field("locator", locator).finish()
+            }
+            Self::WhatsApp {
+                direct_path,
+                file_length,
+                media_type,
+                ..
+            } => f
+                .debug_struct("WhatsApp")
+                .field("direct_path", direct_path)
+                .field("file_length", file_length)
+                .field("media_type", media_type)
+                .field("media_key", &"<redacted>")
+                .field("hashes", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Metadata for one attachment. `thumbnail` is the inline preview bytes the
@@ -389,9 +425,12 @@ fn mime_extension(mime: &str) -> Option<&'static str> {
 }
 
 /// Whether `candidate` is inside `root`. Both should already be canonical.
-/// Mirrors `path_inside` in `spec/LAWS.bend`.
+/// The naive model (remote name contributes segments) is refused, which is why
+/// the check exists.
+/// Mirrors `media_inside` in `spec/LAWS.bend`.
 ///
 /// LAW: media_path_inside_root
+/// LAW: media_path_naive_would_escape
 pub fn path_is_contained(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
 }
@@ -792,6 +831,7 @@ struct Shared {
 pub struct MediaService {
     senders: Vec<mpsc::Sender<Work>>,
     events: mpsc::Receiver<MediaEvent>,
+    event_tx: mpsc::Sender<MediaEvent>,
     shared: Arc<Mutex<Shared>>,
     handles: Vec<JoinHandle<()>>,
     round_robin: AtomicUsize,
@@ -837,6 +877,7 @@ impl MediaService {
         Ok(Self {
             senders,
             events: event_rx,
+            event_tx,
             shared,
             handles,
             round_robin: AtomicUsize::new(0),
@@ -882,6 +923,16 @@ impl MediaService {
         }
         {
             let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
+            // A restart restores the index, so a cached key is already Ready.
+            // Do not queue a second download.
+            if let Some(path) = shared.cache.touch(&key) {
+                shared.states.insert(key.clone(), DownloadState::Ready);
+                let _ = self.event_tx.try_send(MediaEvent::Ready {
+                    key: key.clone(),
+                    path,
+                });
+                return Ok(key);
+            }
             let previous = shared
                 .states
                 .get(&key)

@@ -41,7 +41,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "width": 800,
                 "height": 600,
                 "thumbnail": "/9j/2Q==",
-                "source": {"kind": "handle", "locator": "whats_app:ABC123"}
+                "source": {
+                    "kind": "whats_app",
+                    "direct_path": "/x/ABC123",
+                    "media_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "file_enc_sha256": "",
+                    "file_sha256": "",
+                    "file_length": 1234,
+                    "media_type": "image"
+                }
             }
         }
     }"#;
@@ -55,8 +63,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(media.size_bytes == Some(1234), "size")?;
     check(media.thumbnail.as_deref() == Some(&[0xff, 0xd8, 0xff, 0xd9][..]), "thumbnail base64")?;
     check(
-        matches!(&media.source, MediaSource::Handle { locator } if locator == "whats_app:ABC123"),
-        "source locator",
+        matches!(
+            &media.source,
+            MediaSource::WhatsApp { direct_path, .. } if direct_path == "/x/ABC123"
+        ),
+        "WhatsApp source fields",
     )?;
 
     // The adapter sends download_media and waits for the atomic write.

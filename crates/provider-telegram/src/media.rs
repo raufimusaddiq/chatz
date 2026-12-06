@@ -1,8 +1,8 @@
-//! Telegram `MediaRef` extraction from grammers messages.
+//! Telegram media: pure `MediaRef` extraction plus the live download adapter.
 //!
-//! Pure: no network, no session. `message_event` calls [`media_ref`] and emits
-//! `ProviderEvent::MediaUpserted`, so the store can persist previews before any
-//! bytes are downloaded.
+//! Extraction is pure (no network, no session); `message_event` attaches the
+//! result with `UnifiedMessage::set_media`. `TelegramFetcher` streams bytes
+//! later through grammers, capped by the media kind.
 
 use chat_core::{MediaKind, MediaRef, MediaSource, MessageId, Platform, RoomId};
 use grammers_client::media::{Document, Media, PhotoSize};

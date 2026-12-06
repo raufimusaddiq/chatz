@@ -177,6 +177,15 @@ fn service_checks(root: &Path) -> Result<(), BoxError> {
         "two requests started more than one download",
     )?;
     check(service.cached_path(&key).is_some(), "ready file is not cached")?;
+    let cached_again = service.request(&duplicate, MediaVariant::Full)?;
+    check(
+        service.state(&cached_again) == DownloadState::Ready,
+        "a cached request must return Ready",
+    )?;
+    check(
+        starts.load(Ordering::Relaxed) == 1,
+        "a cached request started another download",
+    )?;
 
     // Above the per-kind cap fails before any queueing.
     let huge = media("huge", MediaKind::Image, Some(MAX_IMAGE_BYTES + 1));
@@ -201,6 +210,30 @@ fn service_checks(root: &Path) -> Result<(), BoxError> {
     check(cancelled, "cancelled download did not return to NotDownloaded")?;
 
     service.shutdown();
+
+    // A restart restores the index, so requesting the same key is Ready and
+    // starts no download.
+    let restarted_cache = DiskCache::new(root.join("cache-service"), 1024 * 1024)?;
+    let restarts = Arc::new(AtomicUsize::new(0));
+    let mut restarted_fetchers: BTreeMap<Platform, Arc<dyn MediaFetcher>> = BTreeMap::new();
+    restarted_fetchers.insert(
+        Platform::Telegram,
+        Arc::new(FakeFetcher {
+            starts: restarts.clone(),
+            bytes: vec![7_u8; 100],
+        }),
+    );
+    let restarted = MediaService::spawn(restarted_cache, restarted_fetchers, 1)?;
+    let restarted_key = restarted.request(&duplicate, MediaVariant::Full)?;
+    check(
+        restarted.state(&restarted_key) == DownloadState::Ready,
+        "restart did not report the cached key as Ready",
+    )?;
+    check(
+        restarts.load(Ordering::Relaxed) == 0,
+        "restart downloaded a key that was already cached",
+    )?;
+    restarted.shutdown();
     Ok(())
 }
 

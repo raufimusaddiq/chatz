@@ -349,6 +349,13 @@ pub enum SidecarCommand {
         root: String,
         /// Per-kind byte cap; the sidecar aborts past it.
         max_bytes: u64,
+        /// WhatsApp downloadable fields (persisted with the media ref).
+        direct_path: String,
+        media_key: String,
+        file_enc_sha256: String,
+        file_sha256: String,
+        file_length: u64,
+        media_type: String,
     },
     Stop,
 }

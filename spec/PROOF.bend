@@ -1544,6 +1544,9 @@ def Laws.media_path_filename_ignored(hostile):
     case False{}:
       {==}
 
+def Laws.media_path_naive_would_escape():
+  {==}
+
 def Laws.media_open_allowlisted_opens():
   {==}
 
