@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use chat_core::{MediaKind, MediaSource, MessageId, Platform, RoomId};
-use provider_slack::media::media_ref;
+use provider_slack::media::{media_ref, slack_url_allowed};
 use slack_morphism::prelude::*;
 use url::Url;
 
@@ -62,6 +62,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     let video_media = media_ref(Platform::Slack, &room, &id, Some(&[video]))
         .ok_or("video not extracted")?;
     check(video_media.kind == MediaKind::Video, "video kind")?;
+
+    // The Authorization header is only added for an allowlisted https host;
+    // an evil host or an evil redirect target is refused before any header.
+    check(
+        slack_url_allowed("https://files.slack.com/files-pri/T-F/x.png"),
+        "Slack file host must be allowed",
+    )?;
+    check(
+        slack_url_allowed("https://team.slack.com/files/x"),
+        "workspace subdomain must be allowed",
+    )?;
+    check(
+        slack_url_allowed("https://files.slack-edge.com/x"),
+        "Slack edge host must be allowed",
+    )?;
+    check(!slack_url_allowed("https://evil.example/x.png"), "evil host must be refused")?;
+    check(
+        !slack_url_allowed("https://files.slack.com.evil.example/x.png"),
+        "suffix spoof must be refused",
+    )?;
+    check(
+        !slack_url_allowed("http://files.slack.com/x.png"),
+        "plain http must be refused",
+    )?;
+    check(
+        !slack_url_allowed("https://slack.com.evil.example/x"),
+        "an evil redirect target must be refused",
+    )?;
 
     println!("slack media_smoke: OK");
     Ok(())

@@ -53,6 +53,12 @@ impl MediaFetcher for SidecarFetcher {
             message_id: media.message_id.clone(),
             variant,
             dest: destination.display().to_string(),
+            root: destination
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .unwrap_or_default()
+                .to_owned(),
+            max_bytes: media.kind.max_download_bytes(),
         };
         self.commands.blocking_send(command).map_err(|_| {
             MediaError::Failed(String::from("sidecar command queue is closed"))

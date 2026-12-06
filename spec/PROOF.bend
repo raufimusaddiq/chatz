@@ -1537,13 +1537,23 @@ def Laws.media_cache_lru_oldest():
 def Laws.media_path_inside_root():
   {==}
 
-def Laws.media_path_filename_ignored():
+def Laws.media_path_filename_ignored(hostile):
+  match hostile:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.media_open_allowlisted_opens():
   {==}
 
-def Laws.media_open_refuses_scripts():
+def Laws.media_open_unknown_refused():
   {==}
 
-def Laws.media_open_safe_types():
+def Laws.slack_token_host_allowlist():
+  {==}
+
+def Laws.slack_token_host_allowed():
   {==}
 
 def Laws.media_autodl_images_on():

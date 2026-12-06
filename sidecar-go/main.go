@@ -103,6 +103,8 @@ type sidecarCommand struct {
 	Limit     uint32  `json:"limit,omitempty"`
 	Variant   string  `json:"variant,omitempty"`
 	Dest      string  `json:"dest,omitempty"`
+	Root      string  `json:"root,omitempty"`
+	MaxBytes  uint64  `json:"max_bytes,omitempty"`
 }
 
 type providerEvent struct {
@@ -805,12 +807,87 @@ func (s *sidecarServer) rememberMedia(id string, msg whatsmeow.DownloadableMessa
 	}
 }
 
-// downloadMedia asks whatsmeow to decrypt and download one message into the
-// cache's .part path. The write is atomic (tmp + rename), so the Rust poller
-// only sees a complete file.
+var errMediaCap = errors.New("media exceeds the size cap")
+
+// cappedFile streams whatsmeow output to disk and stops at the per-kind cap.
+type cappedFile struct {
+	*os.File
+	limit    int64
+	written  int64
+	exceeded bool
+}
+
+func (f *cappedFile) Write(p []byte) (int, error) {
+	if f.written+int64(len(p)) > f.limit {
+		f.exceeded = true
+		return 0, errMediaCap
+	}
+	n, err := f.File.Write(p)
+	f.written += int64(n)
+	return n, err
+}
+
+func advertisedSize(msg whatsmeow.DownloadableMessage) uint64 {
+	switch m := msg.(type) {
+	case *waE2E.ImageMessage:
+		return m.GetFileLength()
+	case *waE2E.VideoMessage:
+		return m.GetFileLength()
+	case *waE2E.AudioMessage:
+		return m.GetFileLength()
+	case *waE2E.StickerMessage:
+		return m.GetFileLength()
+	case *waE2E.DocumentMessage:
+		return m.GetFileLength()
+	default:
+		return 0
+	}
+}
+
+// resolveCacheDest canonicalizes the cache root and refuses any destination
+// whose real parent is outside it. A simple filename is required, so `..` and
+// separators cannot reach a sibling directory.
+func resolveCacheDest(root, dest string) (string, error) {
+	if root == "" || dest == "" {
+		return "", errors.New("empty cache root or destination")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", err
+	}
+	destAbs, err := filepath.Abs(dest)
+	if err != nil {
+		return "", err
+	}
+	dirReal, err := filepath.EvalSymlinks(filepath.Dir(destAbs))
+	if err != nil {
+		return "", err
+	}
+	if dirReal != rootReal && !strings.HasPrefix(dirReal, rootReal+string(os.PathSeparator)) {
+		return "", errors.New("destination escapes the cache root")
+	}
+	name := filepath.Base(destAbs)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", errors.New("invalid cache filename")
+	}
+	return filepath.Join(dirReal, name), nil
+}
+
+// downloadMedia asks whatsmeow to decrypt and stream one message into the
+// cache's temp path. The write is atomic (tmp + rename), so the Rust poller
+// only sees a complete file and a cap failure never publishes a partial file.
 func (s *sidecarServer) downloadMedia(cmd sidecarCommand) {
-	if cmd.Dest == "" || cmd.MessageID == "" {
-		logger.Warnf("download_media missing dest or message id")
+	if cmd.MessageID == "" || cmd.MaxBytes == 0 {
+		logger.Warnf("download_media missing message id or byte cap")
+		return
+	}
+	dest, err := resolveCacheDest(cmd.Root, cmd.Dest)
+	if err != nil {
+		logger.Warnf("download_media rejected: %v", err)
 		return
 	}
 	s.mu.Lock()
@@ -821,17 +898,27 @@ func (s *sidecarServer) downloadMedia(cmd sidecarCommand) {
 		logger.Warnf("download_media: message %q is no longer in memory", cmd.MessageID)
 		return
 	}
-	data, err := client.Download(context.Background(), msg)
+	if advertised := advertisedSize(msg); advertised > cmd.MaxBytes {
+		logger.Warnf("download_media: advertised size %d exceeds cap %d", advertised, cmd.MaxBytes)
+		return
+	}
+	tmp := dest + ".go-tmp"
+	_ = os.Remove(tmp)
+	_ = os.Remove(dest)
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		logger.Warnf("download_media: %v", err)
+		logger.Warnf("download_media create: %v", err)
 		return
 	}
-	tmp := cmd.Dest + ".go-tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		logger.Warnf("download_media write: %v", err)
+	capped := &cappedFile{File: file, limit: int64(cmd.MaxBytes)}
+	downloadErr := client.DownloadToFile(context.Background(), msg, capped)
+	closeErr := file.Close()
+	if downloadErr != nil || capped.exceeded || closeErr != nil {
+		_ = os.Remove(tmp)
+		logger.Warnf("download_media: %v (exceeded=%t)", downloadErr, capped.exceeded)
 		return
 	}
-	if err := os.Rename(tmp, cmd.Dest); err != nil {
+	if err := os.Rename(tmp, dest); err != nil {
 		_ = os.Remove(tmp)
 		logger.Warnf("download_media rename: %v", err)
 	}

@@ -26,10 +26,11 @@ pub use model::{
 pub use media::{
     DiskCache, DownloadEvent, DownloadState, MAX_AUDIO_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES,
     MAX_STICKER_BYTES, MAX_VIDEO_BYTES, MAX_VOICE_BYTES, MediaError, MediaEvent, MediaFetcher,
-    MediaKey, MediaKind, MediaRef, MediaService, MediaSettings, MediaSource, MediaVariant, auto_download_allowed,
-    cache_entry_evictable, cache_file_name, cache_fits, default_auto_download, format_file_size,
-    harmful_extension, is_openable, lru_victim, open_with_default_app, path_is_contained,
-    reveal_in_folder, transition_download,
+    MediaKey, MediaKind, MediaRef, MediaService, MediaSettings, MediaSource, MediaVariant,
+    SAFE_OPEN_EXTENSIONS, auto_download_allowed, cache_entry_evictable, cache_file_name,
+    cache_file_name_with_extension, cache_fits, default_auto_download, format_file_size,
+    harmful_extension, is_openable, is_revealable, lru_victim, open_with_default_app,
+    path_is_contained, reveal_in_folder, safe_extension, transition_download,
 };
 pub use notify::{
     INDIVIDUAL_TOASTS, TOAST_BUDGET, TOAST_PREVIEW_CHARS, burst_individual, burst_summary,

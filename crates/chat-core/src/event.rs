@@ -345,6 +345,10 @@ pub enum SidecarCommand {
         message_id: MessageId,
         variant: MediaVariant,
         dest: String,
+        /// The cache root; the sidecar refuses a `dest` outside it.
+        root: String,
+        /// Per-kind byte cap; the sidecar aborts past it.
+        max_bytes: u64,
     },
     Stop,
 }

@@ -202,19 +202,45 @@ impl chat_core::MediaFetcher for TelegramFetcher {
             .ok_or_else(|| {
                 MediaError::Failed(String::from("Telegram media is no longer in the live registry"))
             })?;
-        let total = media.size_bytes.unwrap_or(0);
-        progress(0, total);
-        self.handle
-            .block_on(self.client.download_media(&media_object, destination))
-            .map_err(|error| MediaError::Failed(error.to_string()))?;
-        let size = std::fs::metadata(destination)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-        if size > media.kind.max_download_bytes() {
-            let _ = std::fs::remove_file(destination);
+        let cap = media.kind.max_download_bytes();
+        if media.size_bytes.is_some_and(|size| size > cap) {
             return Err(MediaError::TooLarge { kind: media.kind });
         }
-        progress(size, total.max(size));
-        Ok(size)
+        let total = media.size_bytes.unwrap_or(0);
+        progress(0, total);
+        let mut file =
+            std::fs::File::create(destination).map_err(|error| MediaError::Io(error.to_string()))?;
+        let mut download = self.client.iter_download(&media_object);
+        let mut written = 0_u64;
+        let result: Result<(), chat_core::MediaError> = self.handle.block_on(async {
+            loop {
+                if cancelled() {
+                    return Err(MediaError::Failed(String::from("cancelled")));
+                }
+                let chunk = download
+                    .next()
+                    .await
+                    .map_err(|error| MediaError::Failed(error.to_string()))?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                written = written.saturating_add(chunk.len() as u64);
+                if written > cap {
+                    return Err(MediaError::TooLarge { kind: media.kind });
+                }
+                std::io::Write::write_all(&mut file, &chunk)
+                    .map_err(|error| MediaError::Io(error.to_string()))?;
+                progress(written, total.max(written));
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            drop(file);
+            let _ = std::fs::remove_file(destination);
+            return Err(error);
+        }
+        drop(file);
+        progress(written, total.max(written));
+        Ok(written)
     }
 }

@@ -11,7 +11,30 @@ use chat_core::{
 use slack_morphism::prelude::*;
 
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
+
+/// Hosts that may ever receive Slack's bearer token. Private file URLs live on
+/// `files.slack.com` (or a workspace subdomain) and Slack may redirect to
+/// `*.slack-edge.com`; nothing else is allowed.
+///
+/// LAW: slack_token_host_allowlist
+/// LAW: slack_token_host_allowed
+pub fn slack_url_allowed(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "files.slack.com"
+        || host.ends_with(".slack.com")
+        || host.ends_with(".slack-edge.com")
+}
 
 /// Picks the first downloadable file of a message. Slack allows several, but a
 /// `MediaRef` is one attachment per message.
@@ -110,9 +133,22 @@ impl MediaFetcher for SlackFetcher {
                 "Slack media has no private URL",
             )));
         };
+        // The header is only added after the URL passes the host allowlist.
+        if !slack_url_allowed(url) {
+            return Err(MediaError::Failed(String::from(
+                "Slack URL host is not allowlisted",
+            )));
+        }
         let cap = media.kind.max_download_bytes();
+        if media.size_bytes.is_some_and(|size| size > cap) {
+            return Err(MediaError::TooLarge { kind: media.kind });
+        }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(120)))
+            // Never follow a redirect: a hop could leave the allowlist with the
+            // Authorization header attached. A 3xx is treated as failure.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .build()
             .into();
         let response = agent
@@ -120,20 +156,47 @@ impl MediaFetcher for SlackFetcher {
             .header("Authorization", format!("Bearer {}", self.token))
             .call()
             .map_err(|error| MediaError::Failed(describe(error)))?;
-        let mut body = response.into_body();
-        let bytes = body
-            .with_config()
-            .limit(cap.saturating_add(1))
-            .read_to_vec()
-            .map_err(|error| MediaError::Failed(describe(error)))?;
-        let size = bytes.len() as u64;
-        if size > cap {
-            return Err(MediaError::TooLarge { kind: media.kind });
+        if !response.status().is_success() {
+            return Err(MediaError::Failed(format!(
+                "Slack media HTTP {}",
+                response.status().as_u16()
+            )));
         }
-        progress(0, size);
-        std::fs::write(destination, &bytes).map_err(|error| MediaError::Io(error.to_string()))?;
-        progress(size, size);
-        Ok(size)
+        let mut reader = response.into_body().into_reader();
+        let mut file = std::fs::File::create(destination)
+            .map_err(|error| MediaError::Io(error.to_string()))?;
+        let mut total = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            if cancelled() {
+                drop(file);
+                let _ = std::fs::remove_file(destination);
+                return Err(MediaError::Failed(String::from("cancelled")));
+            }
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|error| MediaError::Failed(format!("Slack media read: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > cap {
+                drop(file);
+                let _ = std::fs::remove_file(destination);
+                return Err(MediaError::TooLarge { kind: media.kind });
+            }
+            let Some(chunk) = buffer.get(..read) else {
+                drop(file);
+                let _ = std::fs::remove_file(destination);
+                return Err(MediaError::Failed(String::from("Slack media read")));
+            };
+            std::io::Write::write_all(&mut file, chunk)
+                .map_err(|error| MediaError::Io(error.to_string()))?;
+            progress(total, media.size_bytes.unwrap_or(total).max(total));
+        }
+        drop(file);
+        progress(total, media.size_bytes.unwrap_or(total).max(total));
+        Ok(total)
     }
 }
 

@@ -308,8 +308,8 @@ pub fn cache_fits(total: u64, cap: u64) -> bool {
 }
 
 /// Deterministic hex name for a key. The remote filename is never an input, so
-/// a hostile `..\..\x.exe` can never become a path component. Mirrors
-/// `path_inside`/`path_inside` in `spec/LAWS.bend`.
+/// a hostile `..\..\x.exe` can never become a path component. Mirrors the
+/// `media_inside` model in `spec/LAWS.bend`.
 ///
 /// LAW: media_path_filename_ignored
 pub fn cache_file_name(key: &MediaKey) -> String {
@@ -325,8 +325,67 @@ pub fn cache_file_name(key: &MediaKey) -> String {
         use std::fmt::Write as _;
         let _ = write!(name, "{byte:02x}");
     }
-    name.push_str(".bin");
     name
+}
+
+/// Final cache name: the hash plus an allowlisted extension. An unknown type
+/// stays `.bin`, which [`is_openable`] refuses (the UI can still Save as).
+pub fn cache_file_name_with_extension(key: &MediaKey, extension: Option<&str>) -> String {
+    let name = cache_file_name(key);
+    match extension {
+        Some(ext) if SAFE_OPEN_EXTENSIONS.contains(&ext) => format!("{name}.{ext}"),
+        _ => format!("{name}.bin"),
+    }
+}
+
+/// Extensions the UI may open. Everything else, including `.bin`, is refused.
+pub const SAFE_OPEN_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "mp4", "mov", "webm", "mp3", "m4a", "ogg",
+    "opus", "wav", "pdf", "txt", "docx", "xlsx", "pptx", "odt", "zip",
+];
+
+/// Safe cache extension for one attachment. MIME wins; a missing MIME falls
+/// back to the kind, except for `File`, which stays `.bin` unless the MIME is
+/// allowlisted. The remote filename is never consulted.
+pub fn safe_extension(kind: MediaKind, mime: Option<&str>) -> Option<&'static str> {
+    if let Some(ext) = mime.and_then(mime_extension) {
+        return Some(ext);
+    }
+    match kind {
+        MediaKind::Image => Some("jpg"),
+        MediaKind::Sticker => Some("webp"),
+        MediaKind::Video => Some("mp4"),
+        MediaKind::Voice | MediaKind::Audio => Some("ogg"),
+        MediaKind::File => None,
+    }
+}
+
+fn mime_extension(mime: &str) -> Option<&'static str> {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/heic" | "image/heif" => Some("heic"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" | "audio/vorbis" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "application/pdf" => Some("pdf"),
+        "text/plain" => Some("txt"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some("pptx")
+        }
+        "application/vnd.oasis.opendocument.text" => Some("odt"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        _ => None,
+    }
 }
 
 /// Whether `candidate` is inside `root`. Both should already be canonical.
@@ -342,12 +401,26 @@ struct CacheEntry {
     size_bytes: u64,
     last_used: u64,
     pins: u32,
+    file_name: String,
 }
 
-/// LRU disk cache rooted in the app data dir.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IndexRecord {
+    key: MediaKey,
+    file_name: String,
+    size_bytes: u64,
+    last_used: u64,
+}
+
+const INDEX_FILE: &str = "index.json";
+
+/// LRU disk cache rooted in the app data dir. The index is persisted so a
+/// restart keeps sizes and mtime-based LRU order; only stale `.tmp`/`.part`
+/// leftovers are removed on startup.
 #[derive(Debug)]
 pub struct DiskCache {
     root: PathBuf,
+    index_path: PathBuf,
     cap_bytes: u64,
     used_bytes: u64,
     clock: u64,
@@ -356,30 +429,139 @@ pub struct DiskCache {
 }
 
 impl DiskCache {
-    /// Creates (or opens) the cache directory and canonicalizes it, so every
-    /// later containment check compares canonical paths.
+    /// Creates (or opens) the cache directory, restores the on-disk index,
+    /// deletes stale temp files, then enforces the cap.
     pub fn new(root: PathBuf, cap_bytes: u64) -> Result<Self, MediaError> {
         std::fs::create_dir_all(&root).map_err(|error| MediaError::Io(error.to_string()))?;
         let root = std::fs::canonicalize(&root).map_err(|error| MediaError::Io(error.to_string()))?;
-        // ponytail: the LRU index is in memory, so a restart starts cold. Sweep
-        // leftovers instead of leaking bytes the cap cannot account for; an
-        // on-disk index is the upgrade path if warm starts matter.
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        Ok(Self {
+        let index_path = root.join(INDEX_FILE);
+        let mut cache = Self {
             root,
+            index_path,
             cap_bytes,
             used_bytes: 0,
             clock: 0,
             entries: BTreeMap::new(),
             active: BTreeSet::new(),
-        })
+        };
+        cache.load_index()?;
+        cache.remove_stale_tmp();
+        cache.enforce_cap();
+        cache.save_index()?;
+        Ok(cache)
+    }
+
+    fn load_index(&mut self) -> Result<(), MediaError> {
+        let Ok(raw) = std::fs::read_to_string(&self.index_path) else {
+            return Ok(());
+        };
+        let Ok(records) = serde_json::from_str::<Vec<IndexRecord>>(&raw) else {
+            return Ok(());
+        };
+        for record in records {
+            if record.file_name.contains(['/', '\\']) || record.file_name == INDEX_FILE {
+                continue;
+            }
+            let path = self.root.join(&record.file_name);
+            if !path_is_contained(&self.root, &path) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let size = metadata.len();
+            let last_used = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(record.last_used.max(1));
+            self.clock = self.clock.max(last_used);
+            self.used_bytes = self.used_bytes.saturating_add(size);
+            self.entries.insert(
+                record.key,
+                CacheEntry {
+                    size_bytes: size,
+                    last_used,
+                    pins: 0,
+                    file_name: record.file_name,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_stale_tmp(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_temp = matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("tmp" | "part")
+            );
+            if is_temp {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn save_index(&self) -> Result<(), MediaError> {
+        let records: Vec<IndexRecord> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| IndexRecord {
+                key: key.clone(),
+                file_name: entry.file_name.clone(),
+                size_bytes: entry.size_bytes,
+                last_used: entry.last_used,
+            })
+            .collect();
+        let body =
+            serde_json::to_vec(&records).map_err(|error| MediaError::Io(error.to_string()))?;
+        // `.json.tmp` has the `tmp` extension so a crash cannot leave a
+        // half-written index in place.
+        let temp = self.root.join(format!("{INDEX_FILE}.tmp"));
+        std::fs::write(&temp, body).map_err(|error| MediaError::Io(error.to_string()))?;
+        std::fs::rename(&temp, &self.index_path)
+            .map_err(|error| MediaError::Io(error.to_string()))
+    }
+
+    fn candidates(&self) -> Vec<(MediaKey, u64, bool)> {
+        self.entries
+            .iter()
+            .map(|(entry_key, entry)| {
+                (
+                    entry_key.clone(),
+                    entry.last_used,
+                    cache_entry_evictable(entry.pins, self.active.contains(entry_key)),
+                )
+            })
+            .collect()
+    }
+
+    /// Evicts LRU entries until the cap holds or nothing is evictable. Callers
+    /// that inserted an entry must check the invariant themselves afterwards.
+    fn enforce_cap(&mut self) {
+        while !cache_fits(self.used_bytes, self.cap_bytes) {
+            let Some(victim) = lru_victim(&self.candidates()) else {
+                return;
+            };
+            self.remove_entry(&victim);
+        }
+    }
+
+    fn remove_entry(&mut self, key: &MediaKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            let path = self.root.join(&entry.file_name);
+            let _ = std::fs::remove_file(path);
+            self.used_bytes = self.used_bytes.saturating_sub(entry.size_bytes);
+        }
+        self.active.remove(key);
     }
 
     pub fn root(&self) -> &Path {
@@ -402,24 +584,39 @@ impl DiskCache {
         self.entries.is_empty()
     }
 
-    /// Final path for a published key. Always inside `root`.
-    pub fn path_for(&self, key: &MediaKey) -> Result<PathBuf, MediaError> {
-        let path = self.root.join(cache_file_name(key));
+    fn checked_path(&self, name: &str) -> Result<PathBuf, MediaError> {
+        if name.contains(['/', '\\']) {
+            return Err(MediaError::EscapedCache);
+        }
+        let path = self.root.join(name);
         if !path_is_contained(&self.root, &path) {
             return Err(MediaError::EscapedCache);
         }
         Ok(path)
     }
 
-    /// Temporary `.part` path for an in-flight download.
+    /// Final path for a published key. Always inside `root`.
+    pub fn path_for(&self, key: &MediaKey) -> Result<PathBuf, MediaError> {
+        let name = self
+            .entries
+            .get(key)
+            .map(|entry| entry.file_name.clone())
+            .unwrap_or_else(|| cache_file_name_with_extension(key, None));
+        self.checked_path(&name)
+    }
+
+    /// Final path for a new publish, using the allowlisted extension.
+    pub fn path_for_media(
+        &self,
+        key: &MediaKey,
+        extension: Option<&str>,
+    ) -> Result<PathBuf, MediaError> {
+        self.checked_path(&cache_file_name_with_extension(key, extension))
+    }
+
+    /// Temporary `.tmp` path for an in-flight download.
     pub fn temp_path_for(&self, key: &MediaKey) -> Result<PathBuf, MediaError> {
-        let path = self
-            .root
-            .join(format!("{}.part", cache_file_name(key)));
-        if !path_is_contained(&self.root, &path) {
-            return Err(MediaError::EscapedCache);
-        }
-        Ok(path)
+        self.checked_path(&format!("{}.tmp", cache_file_name(key)))
     }
 
     pub fn begin(&mut self, key: MediaKey) {
@@ -433,18 +630,27 @@ impl DiskCache {
 
     /// Atomic publish: rename `temp` over the final name, then enforce the cap.
     /// A file that cannot fit (even after evicting every evictable entry) is
-    /// rolled back, so the invariant `used <= cap` always holds after return.
+    /// rolled back, so the invariant `used <= cap` always holds after Ok.
     pub fn publish(
         &mut self,
         key: MediaKey,
         temp: &Path,
         size_bytes: u64,
+        extension: Option<&str>,
     ) -> Result<PathBuf, MediaError> {
-        let final_path = self.path_for(&key)?;
+        let final_path = self.path_for_media(&key, extension)?;
         if size_bytes > self.cap_bytes {
             let _ = std::fs::remove_file(temp);
             self.active.remove(&key);
             return Err(MediaError::CacheFull);
+        }
+        let previous = self.entries.remove(&key);
+        if let Some(previous) = &previous {
+            self.used_bytes = self.used_bytes.saturating_sub(previous.size_bytes);
+            let old_path = self.root.join(&previous.file_name);
+            if old_path != final_path {
+                let _ = std::fs::remove_file(old_path);
+            }
         }
         // Windows rename refuses to replace, so clear a stale file first.
         let _ = std::fs::remove_file(&final_path);
@@ -454,9 +660,14 @@ impl DiskCache {
         })?;
         self.active.remove(&key);
 
-        if let Some(previous) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(previous.size_bytes);
-        }
+        let Some(file_name) = final_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(MediaError::EscapedCache);
+        };
         self.clock = self.clock.saturating_add(1);
         self.entries.insert(
             key.clone(),
@@ -464,52 +675,30 @@ impl DiskCache {
                 size_bytes,
                 last_used: self.clock,
                 pins: 0,
+                file_name,
             },
         );
         self.used_bytes = self.used_bytes.saturating_add(size_bytes);
 
-        while !cache_fits(self.used_bytes, self.cap_bytes) {
-            let candidates: Vec<(MediaKey, u64, bool)> = self
-                .entries
-                .iter()
-                .map(|(entry_key, entry)| {
-                    (
-                        entry_key.clone(),
-                        entry.last_used,
-                        cache_entry_evictable(entry.pins, self.active.contains(entry_key)),
-                    )
-                })
-                .collect();
-            let Some(victim) = lru_victim(&candidates) else {
-                // Nothing evictable: roll back the new entry and fail closed.
-                if let Some(rolled) = self.entries.remove(&key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(rolled.size_bytes);
-                }
-                let _ = std::fs::remove_file(&final_path);
-                return Err(MediaError::CacheFull);
-            };
-            if victim == key {
-                if let Some(rolled) = self.entries.remove(&key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(rolled.size_bytes);
-                }
-                let _ = std::fs::remove_file(&final_path);
-                return Err(MediaError::CacheFull);
-            }
-            if let Ok(path) = self.path_for(&victim) {
-                let _ = std::fs::remove_file(path);
-            }
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
-            }
+        self.enforce_cap();
+        if !self.entries.contains_key(&key)
+            || !cache_fits(self.used_bytes, self.cap_bytes)
+        {
+            self.remove_entry(&key);
+            let _ = std::fs::remove_file(&final_path);
+            let _ = self.save_index();
+            return Err(MediaError::CacheFull);
         }
+        self.save_index()?;
         Ok(final_path)
     }
 
     /// Records a read and returns the cached path.
     pub fn touch(&mut self, key: &MediaKey) -> Option<PathBuf> {
-        let entry = self.entries.get_mut(key)?;
         self.clock = self.clock.saturating_add(1);
-        entry.last_used = self.clock;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clock;
         self.path_for(key).ok()
     }
 
@@ -531,25 +720,23 @@ impl DiskCache {
 
     /// Removes every cached file (pinned or not) and reports how many went.
     pub fn clear(&mut self) -> Result<usize, MediaError> {
-        let mut removed = 0_usize;
-        for key in self.entries.keys() {
-            if let Ok(path) = self.path_for(key)
-                && std::fs::remove_file(path).is_ok()
-            {
-                removed = removed.saturating_add(1);
-            }
+        let removed = self.entries.len();
+        for entry in self.entries.values() {
+            let path = self.root.join(&entry.file_name);
+            let _ = std::fs::remove_file(path);
         }
-        for entry in std::fs::read_dir(&self.root).map_err(|error| MediaError::Io(error.to_string()))? {
-            let entry = entry.map_err(|error| MediaError::Io(error.to_string()))?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("part") {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        self.remove_stale_tmp();
+        let _ = std::fs::remove_file(&self.index_path);
         self.entries.clear();
         self.active.clear();
         self.used_bytes = 0;
         Ok(removed)
+    }
+}
+
+impl Drop for DiskCache {
+    fn drop(&mut self) {
+        let _ = self.save_index();
     }
 }
 
@@ -902,8 +1089,11 @@ fn run_work(work: Work, shared: &Arc<Mutex<Shared>>, events: &mpsc::Sender<Media
 
     match result {
         Ok(size) => {
+            let extension = safe_extension(work.media.kind, work.media.mime.as_deref());
             let published = match shared.lock() {
-                Ok(mut shared) => shared.cache.publish(key.clone(), &temp, size),
+                Ok(mut shared) => shared
+                    .cache
+                    .publish(key.clone(), &temp, size, extension),
                 Err(_) => Err(MediaError::Poisoned),
             };
             match published {
@@ -1074,37 +1264,63 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Extensions that can execute code or scripts. An open/reveal request for one
-/// of these is refused; the UI shows the returned error instead.
+/// Extensions that can execute code or scripts. Reveal refuses these; the open
+/// allowlist never contains them either.
 const DANGEROUS_EXTENSIONS: &[&str] = &[
     "exe", "msi", "bat", "cmd", "com", "ps1", "vbs", "js", "jse", "wsf", "scr", "lnk", "sh",
     "app", "command", "jar", "appimage", "desktop", "pif", "cpl", "hta", "reg", "url", "gadget",
     "msix", "msixbundle", "dll", "sys", "scf", "inf", "ins", "isp", "msp", "mst",
 ];
 
+/// Trim the trailing dots/spaces Windows ignores, so `x.exe ` and `x.exe.`
+/// cannot slip past an extension check.
+fn normalized_name(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+fn extension_of(name: &str) -> Option<String> {
+    normalized_name(name)
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+}
+
 /// Whether any dot-separated segment of the final path component is a
-/// dangerous extension. Checking every segment also refuses double extensions
-/// such as `invoice.pdf.exe` and `report.exe.txt`.
+/// dangerous extension. Used by reveal, which still allows `.bin`.
 pub fn harmful_extension(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return true;
     };
-    name.split('.')
+    normalized_name(name)
+        .split('.')
         .skip(1)
         .any(|segment| DANGEROUS_EXTENSIONS.contains(&segment.to_ascii_lowercase().as_str()))
 }
 
-/// Whether the UI may hand this path to the OS. Mirrors `open_allowed` in
+/// Whether the UI may open this path: only an extension from the allowlist is
+/// accepted. Unknown types (including the cache's `.bin` fallback) are refused;
+/// the UI still offers Save as / reveal. Mirrors `open_allowed` in
 /// `spec/LAWS.bend`.
 ///
-/// LAW: media_open_refuses_scripts
-/// LAW: media_open_safe_types
+/// LAW: media_open_allowlisted_opens
+/// LAW: media_open_unknown_refused
 pub fn is_openable(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    match extension_of(name) {
+        Some(ext) => SAFE_OPEN_EXTENSIONS.contains(&ext.as_str()),
+        None => false,
+    }
+}
+
+/// Reveal is non-executing, so `.bin` is allowed; script/executable types are
+/// still refused.
+pub fn is_revealable(path: &Path) -> bool {
     !harmful_extension(path)
 }
 
-/// Opens a cached file with the user's default app. Refuses executable and
-/// script types before the OS sees them.
+/// Opens a cached file with the user's default app. Only allowlisted types
+/// reach the OS.
 pub fn open_with_default_app(path: &Path) -> Result<(), MediaError> {
     if !is_openable(path) {
         return Err(MediaError::RefusedType(path.display().to_string()));
@@ -1122,9 +1338,10 @@ pub fn open_with_default_app(path: &Path) -> Result<(), MediaError> {
         .map_err(|error| MediaError::Launch(error.to_string()))
 }
 
-/// Reveals a cached file in the platform file manager. Same refusal rule.
+/// Reveals a cached file in the platform file manager. `.bin` is revealable
+/// (Save as), executable/script types are not.
 pub fn reveal_in_folder(path: &Path) -> Result<(), MediaError> {
-    if !is_openable(path) {
+    if !is_revealable(path) {
         return Err(MediaError::RefusedType(path.display().to_string()));
     }
     let mut command = platform_reveal_command(path);

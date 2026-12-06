@@ -15,7 +15,7 @@ use chat_core::{
     MediaKind, MediaRef, MediaService, MediaSettings, MediaSource, MediaVariant, MessageContent,
     MessageId, Platform, RoomId, Store, UnifiedMessage, auto_download_allowed, cache_file_name,
     default_auto_download, format_file_size, harmful_extension, is_openable, path_is_contained,
-    transition_download,
+    safe_extension, transition_download,
 };
 
 type BoxError = Box<dyn Error>;
@@ -83,7 +83,8 @@ fn publish(cache: &mut DiskCache, media: &MediaRef, size: usize) -> Result<Media
     let key = media.key(MediaVariant::Full);
     let temp = cache.temp_path_for(&key)?;
     std::fs::write(&temp, vec![1_u8; size])?;
-    cache.publish(key.clone(), &temp, size as u64)?;
+    let extension = safe_extension(media.kind, media.mime.as_deref());
+    cache.publish(key.clone(), &temp, size as u64, extension)?;
     Ok(key)
 }
 
@@ -127,6 +128,15 @@ fn cache_checks(root: &Path) -> Result<(), BoxError> {
     let removed = cache.clear()?;
     check(removed > 0, "clear should remove cached files")?;
     check(cache.used_bytes() == 0, "clear must reset used bytes")?;
+
+    // The index survives a restart: sizes and keys come back.
+    let mut persisted = DiskCache::new(root.join("cache-index"), 1024)?;
+    let persisted_key = publish(&mut persisted, &media("persist", MediaKind::Image, None), 64)?;
+    let before = persisted.used_bytes();
+    drop(persisted);
+    let reopened = DiskCache::new(root.join("cache-index"), 1024)?;
+    check(reopened.is_cached(&persisted_key), "index did not restore the entry")?;
+    check(reopened.used_bytes() == before, "index did not restore the size")?;
     Ok(())
 }
 
@@ -289,12 +299,29 @@ fn open_checks() -> Result<(), BoxError> {
         "exe must be refused",
     )?;
     check(!is_openable(Path::new("invoice.pdf.EXE")), "case-insensitive refusal")?;
-    check(!is_openable(Path::new("report.exe.txt")), "double extension refusal")?;
+    check(!is_openable(Path::new("x.exe . .")), "trailing dots/spaces refused")?;
+    check(!is_openable(Path::new("x.exe.")), "trailing dot refused")?;
     check(!is_openable(Path::new("run.ps1")) && !is_openable(Path::new("a.sh")), "script refusal")?;
-    check(is_openable(Path::new("photo.jpg")) && is_openable(Path::new("doc.pdf")), "safe allowed")?;
+    check(!is_openable(Path::new("unknown.bin")), "unknown extension refused")?;
+    check(is_openable(Path::new("photo.jpg")) && is_openable(Path::new("doc.pdf")), "allowlist opens")?;
+    check(is_openable(Path::new("photo.jpg ")), "trailing space is trimmed")?;
     check(
         chat_core::open_with_default_app(Path::new("missing.ps1")).is_err(),
         "open must refuse scripts",
+    )?;
+    check(
+        chat_core::is_revealable(Path::new("unknown.bin"))
+            && !chat_core::is_revealable(Path::new("x.exe")),
+        "reveal allows .bin but never scripts",
+    )?;
+    check(
+        safe_extension(MediaKind::Image, Some("image/png")) == Some("png")
+            && safe_extension(MediaKind::File, Some("application/x-msdownload")).is_none(),
+        "MIME allowlist drives the cache extension",
+    )?;
+    check(
+        safe_extension(MediaKind::File, None).is_none(),
+        "unknown file stays .bin",
     )?;
     check(format_file_size(1_258_291) == "1.2 MB", "size format")?;
     Ok(())

@@ -3743,10 +3743,25 @@ def entry_evictable(pins: Nat, downloading: Bool) -> Bool:
     case _:
       False{}
 
-def lru_pick(older: Nat, newer: Nat) -> Nat:
-  match newer:
-    case _:
-      older
+# An entry is (id, last-access stamp). The victim is the smaller stamp.
+type LruEntry is Data:
+  MkLruEntry{id: Nat, stamp: Nat}
+
+def lru_choose(r: Cmp, older_id: Nat, newer_id: Nat) -> Nat:
+  match r:
+    case LT{}:
+      older_id
+    case EQ{}:
+      older_id
+    case GT{}:
+      newer_id
+
+def lru_pick(a: LruEntry, b: LruEntry) -> Nat:
+  match a:
+    case MkLruEntry{id_a, stamp_a}:
+      match b:
+        case MkLruEntry{id_b, stamp_b}:
+          lru_choose(Nat.cmp(stamp_a, stamp_b), id_a, id_b)
 
 law media_cache_cap_holds:
   {cache_within(MkMediaCache{3n, 3n, 0n}) == True{} : Bool}
@@ -3758,29 +3773,72 @@ law media_cache_downloading_not_evicted:
   {entry_evictable(0n, True{}) == False{} : Bool}
 
 law media_cache_lru_oldest:
-  {lru_pick(3n, 7n) == 3n : Nat}
+  {lru_pick(MkLruEntry{1n, 3n}, MkLruEntry{2n, 7n}) == 1n : Nat}
 
-def path_inside(inside: Bool) -> Bool:
-  inside
+# A cache path is one hash segment under the root. The remote name contributes
+# no segment, so a traversal name can never make the path escape.
+type MediaPath is Data:
+  MkMediaPath{hash: Nat, segments: Nat, traversal: Bool}
+
+def media_inside(p: MediaPath) -> Bool:
+  match p:
+    case MkMediaPath{hash, segments, traversal}:
+      match segments:
+        case 0n:
+          False{}
+        case 1n+p:
+          match traversal:
+            case True{}:
+              False{}
+            case False{}:
+              True{}
+
+def path_from_remote(hostile: Bool) -> MediaPath:
+  match hostile:
+    case True{}:
+      MkMediaPath{7n, 1n, False{}}
+    case False{}:
+      MkMediaPath{7n, 1n, False{}}
 
 law media_path_inside_root:
-  {path_inside(True{}) == True{} : Bool}
+  {media_inside(MkMediaPath{7n, 1n, False{}}) == True{} : Bool}
 
 law media_path_filename_ignored:
-  {path_inside(True{}) == True{} : Bool}
+  for hostile: Bool
+  {media_inside(path_from_remote(hostile)) == True{} : Bool}
 
-def open_allowed(harmful: Bool) -> Bool:
-  match harmful:
+# Only an extension from the allowlist may be opened. Unknown -> .bin -> refuse.
+def open_allowed(known: Bool) -> Bool:
+  match known:
     case True{}:
-      False{}
-    case False{}:
       True{}
+    case False{}:
+      False{}
 
-law media_open_refuses_scripts:
-  {open_allowed(True{}) == False{} : Bool}
+law media_open_allowlisted_opens:
+  {open_allowed(True{}) == True{} : Bool}
 
-law media_open_safe_types:
-  {open_allowed(False{}) == True{} : Bool}
+law media_open_unknown_refused:
+  {open_allowed(False{}) == False{} : Bool}
+
+# Slack private files: the Authorization header is only added for an allowed
+# host. Anything else (and every redirect target) is refused.
+type SlackHost is Data:
+  SlackAllowed{}
+  SlackEvil{}
+
+def slack_host_ok(host: SlackHost) -> Bool:
+  match host:
+    case SlackAllowed{}:
+      True{}
+    case SlackEvil{}:
+      False{}
+
+law slack_token_host_allowlist:
+  {slack_host_ok(SlackEvil{}) == False{} : Bool}
+
+law slack_token_host_allowed:
+  {slack_host_ok(SlackAllowed{}) == True{} : Bool}
 
 type MediaKind is Data:
   MKImage{}
