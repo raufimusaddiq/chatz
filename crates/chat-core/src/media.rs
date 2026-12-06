@@ -21,6 +21,9 @@ use crate::model::{MessageId, Platform, RoomId};
 /// Cap for a single image download. Anything larger fails cleanly; Rune's
 /// decoder (T-31) never receives an unbounded buffer.
 pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// One avatar photo: small by construction (the list shows 24-56 pt), so the
+/// `avatar` variant caps far below the image cap.
+pub const MAX_AVATAR_BYTES: u64 = 512 * 1024;
 pub const MAX_STICKER_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_VOICE_BYTES: u64 = 16 * 1024 * 1024;
@@ -72,6 +75,9 @@ pub enum MediaVariant {
     Thumb,
     /// The full media file, downloaded on demand.
     Full,
+    /// A profile photo / channel picture (T-45). Small size cap, image MIME
+    /// allowlist only; keyed with the owner's avatar version.
+    Avatar,
 }
 
 impl MediaVariant {
@@ -79,6 +85,7 @@ impl MediaVariant {
         match self {
             Self::Thumb => "thumb",
             Self::Full => "full",
+            Self::Avatar => "avatar",
         }
     }
 }
@@ -243,6 +250,8 @@ mod opt_base64 {
 pub enum MediaError {
     #[error("media is above the {kind:?} size cap")]
     TooLarge { kind: MediaKind },
+    #[error("avatar source is not an image: {0}")]
+    NotImage(String),
     #[error("no downloader is registered for {0:?}")]
     NoFetcher(Platform),
     #[error("media queue is full")]
@@ -407,6 +416,65 @@ pub fn safe_extension(kind: MediaKind, mime: Option<&str>) -> Option<&'static st
         MediaKind::Voice | MediaKind::Audio => Some("ogg"),
         MediaKind::File => None,
     }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.to_ascii_lowercase().starts_with("image/")
+}
+
+/// The image extension a sniffed header proves, or `None` when the bytes are
+/// not one of the allowlisted image types.
+pub fn sniff_image_extension(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("jpg");
+    }
+    if head.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("png");
+    }
+    if head.starts_with(b"GIF8") {
+        return Some("gif");
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12).is_some_and(|brand| brand == b"WEBP") {
+        return Some("webp");
+    }
+    if head.get(4..8).is_some_and(|tag| tag == b"ftyp")
+        && head
+            .get(8..12)
+            .is_some_and(|brand| matches!(brand, b"heic" | b"heix" | b"hevx" | b"mif1" | b"msnv"))
+    {
+        return Some("heic");
+    }
+    None
+}
+
+/// The avatar check between fetch and publish: the 512 KB cap, then an image
+/// MIME when the platform gave one, else the sniffed magic bytes. Returns the
+/// extension the file publishes under.
+fn avatar_checked(temp: &Path, size: u64, mime: Option<&str>) -> Result<Option<&'static str>, MediaError> {
+    if size > MAX_AVATAR_BYTES {
+        return Err(MediaError::TooLarge {
+            kind: MediaKind::Image,
+        });
+    }
+    if let Some(mime) = mime {
+        return is_image_mime(mime).then_some(None).ok_or(MediaError::NotImage(
+            mime.to_owned(),
+        ));
+    }
+    let head = head_bytes(temp);
+    sniff_image_extension(&head)
+        .map(Some)
+        .ok_or_else(|| MediaError::NotImage(String::from("<sniffed>")))
+}
+
+/// The first bytes of a downloaded file, for the avatar sniff.
+fn head_bytes(path: &Path) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(16);
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(16).read_to_end(&mut head);
+    }
+    head
 }
 
 fn mime_extension(mime: &str) -> Option<&'static str> {
@@ -941,9 +1009,25 @@ impl MediaService {
         retry: bool,
     ) -> Result<MediaKey, MediaError> {
         let key = media.key(variant);
-        if media.exceeds_cap() {
+        let cap = match variant {
+            MediaVariant::Avatar => MAX_AVATAR_BYTES,
+            _ => media.kind.max_download_bytes(),
+        };
+        if media.size_bytes.is_some_and(|size| size > cap) {
             self.set_failed(&key);
             return Err(MediaError::TooLarge { kind: media.kind });
+        }
+        // Avatars are photos only: a source that resolves to anything else is
+        // refused instead of cached.
+        if variant == MediaVariant::Avatar
+            && media
+                .mime
+                .as_deref()
+                .is_some_and(|mime| !is_image_mime(mime))
+        {
+            let mime = media.mime.clone().unwrap_or_default();
+            self.set_failed(&key);
+            return Err(MediaError::NotImage(mime));
         }
         {
             let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
@@ -1174,7 +1258,23 @@ fn run_work(work: Work, shared: &Arc<Mutex<Shared>>, events: &mpsc::Sender<Media
 
     match result {
         Ok(size) => {
-            let extension = safe_extension(work.media.kind, work.media.mime.as_deref());
+            // Avatars are checked before they publish: cap, MIME allowlist or
+            // a magic-byte sniff. An unchecked file never reaches the cache.
+            let checked = match work.variant {
+                MediaVariant::Avatar => avatar_checked(&temp, size, work.media.mime.as_deref()),
+                _ => Ok(None),
+            };
+            let checked = match checked {
+                Ok(checked) => checked,
+                Err(error) => {
+                    if let Ok(mut shared) = shared.lock() {
+                        shared.cache.abort(&key, &temp);
+                    }
+                    finish_failed(&key, shared, events, error.to_string());
+                    return;
+                }
+            };
+            let extension = checked.or_else(|| safe_extension(work.media.kind, work.media.mime.as_deref()));
             let published = match shared.lock() {
                 Ok(mut shared) => shared
                     .cache

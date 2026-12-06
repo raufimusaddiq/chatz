@@ -4231,3 +4231,71 @@ law settings_theme_known_dark:
 law settings_unknown_theme_defaults:
   for raw: Nat
   {theme_from_raw(3n+raw) == PrefSystem{} : ThemePref}
+
+# T-45: Avatars - fetch visibility, version refresh, face fallback
+# ---------------------------------------------------------------------------
+# The version an owner's avatar was last cached at: nothing, or one platform
+# version id. Rust counterpart: chat_core::avatar_needs_fetch.
+type AvatarVer is Data:
+  AvatarNone{}
+  AvatarHas{v: Nat}
+
+def avatar_ver_cmp(v: Nat, reported: Nat) -> Cmp:
+  Nat.cmp(v, reported)
+
+def avatar_ver_needs(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      False{}
+    case _:
+      True{}
+
+def avatar_needs_fetch(ver: AvatarVer, reported: Nat) -> Bool:
+  match ver:
+    case AvatarNone{}:
+      True{}
+    case AvatarHas{v}:
+      avatar_ver_needs(avatar_ver_cmp(v, reported))
+
+# A first or changed version fetches; the cached version never refetches.
+law avatar_version_refresh:
+  {avatar_needs_fetch(AvatarHas{4n}, 4n) == False{} : Bool}
+
+# One tick fetches at most the budget, and never more owners than are visible.
+# Rust counterpart: chat_core::avatar_budget, applied by AvatarQueue::tick to
+# the visible-owner set only.
+# Structural min: Bend params are consumed once per path, so min recurses.
+def avatar_budget(visible: Nat, budget: Nat) -> Nat:
+  match visible:
+    case 0n:
+      0n
+    case 1n+p:
+      match budget:
+        case 0n:
+          0n
+        case 1n+q:
+          Succ{avatar_budget(p, q)}
+
+law avatar_fetch_visible_only:
+  {avatar_budget(30n, 16n) == 16n : Nat}
+
+# What the avatar slot draws: the decoded image, or initials on a stable
+# colour. A missing or failed image never draws a broken image. Rust
+# counterpart: chat_core::avatar_face, applied by app_ui::design::avatar.
+type AvatarFace is Data:
+  AvatarImage{}
+  AvatarInitials{}
+
+def avatar_face(has_image: Bool, failed: Bool) -> AvatarFace:
+  match has_image:
+    case False{}:
+      AvatarInitials{}
+    case True{}:
+      match failed:
+        case True{}:
+          AvatarInitials{}
+        case False{}:
+          AvatarImage{}
+
+law avatar_fallback_initials:
+  {avatar_face(False{}, False{}) == AvatarInitials{} : AvatarFace}
