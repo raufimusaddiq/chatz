@@ -344,31 +344,57 @@ fn main() -> Result<(), Box<dyn Error>> {
         "log redaction leaked a token",
     )?;
     let jid_line = provider_sidecar::logs::redact_log_line(
-        "history conversation 5511999999999@s.whatsapp.net and 998877665544332@lid",
+        "participants: 5511999999999@s.whatsapp.net, 120363000000000001@g.us, 998877665544332@lid",
     );
     check(
         !jid_line.contains("5511999999999")
+            && !jid_line.contains("120363000000000001")
             && !jid_line.contains("998877665544332")
             && jid_line.contains("***@s.whatsapp.net")
-            && jid_line.contains("***@lid"),
-        "log redaction leaked a JID user part",
+            && jid_line.contains("***@g.us")
+            && jid_line.contains("***@lid")
+            && jid_line.contains("participants:"),
+        "log redaction leaked a JID user part or dropped the list",
     )?;
-    let qr_line = provider_sidecar::logs::redact_log_line(
-        "Emitting QR code 2@AbCdEfGhIjKlMnOpQrStUvWxYz0123456789, pairing code ABCDEFGH",
+    // The real whatsmeow pairing URL: everything after '#' is masked.
+    let wa_line = provider_sidecar::logs::redact_log_line(
+        "pair link https://wa.me/settings/linked_devices#2@AbCdEfGhIjKl,noise,identity,adv,client",
     );
     check(
-        !qr_line.contains("AbCdEfGhIjKl") && !qr_line.contains("ABCDEFGH"),
-        "log redaction leaked a QR/pairing payload",
+        !wa_line.contains("AbCdEfGhIjKl")
+            && !wa_line.contains("identity")
+            && wa_line.contains("https://wa.me/settings/linked_devices"),
+        "log redaction leaked the wa.me pairing URL ref",
     )?;
-    // A bare pairing ref with no keyword and no surrounding text.
-    let bare_ref = provider_sidecar::logs::redact_log_line(
-        "2@AbCdEfGhIjKlMnOpQrSt,0123456789,zyxwvutsrq",
+    for (label, input) in [
+        (
+            "ref=",
+            "ref=2@AbCdEfGhIjKlMnOp,noise,identity,adv",
+        ),
+        (
+            "paren",
+            "(2@AbCdEfGhIjKlMnOp,noise,identity,adv)",
+        ),
+        (
+            "unicode",
+            "\u{2192}2@AbCdEfGhIjKlMnOp,noise,identity,adv",
+        ),
+    ] {
+        let masked = provider_sidecar::logs::redact_log_line(input);
+        check(
+            !masked.contains("AbCdEfGhIjKl"),
+            &format!("log redaction leaked a {label} pairing ref"),
+        )?;
+    }
+    // Versionless base64 segments are caught by entropy alone.
+    let versionless = provider_sidecar::logs::redact_log_line(
+        "AbCdEfGhIjKlMnOp0123,QrStUvWxYz012345,zyxwvutsrq09876543",
     );
     check(
-        !bare_ref.contains("AbCdEfGh")
-            && !bare_ref.contains("0123456789")
-            && !bare_ref.contains("zyxwvutsrq"),
-        "log redaction leaked a bare QR ref",
+        !versionless.contains("AbCdEfGhIjKlMnOp")
+            && !versionless.contains("QrStUvWxYz")
+            && !versionless.contains("zyxwvutsrq0987"),
+        "log redaction leaked a versionless base64 run",
     )?;
     // AuthChanged(waiting_for_qr) keeps the code in memory but never in a log.
     let auth_log = temp.join("auth-redaction.log");

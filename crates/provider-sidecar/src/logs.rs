@@ -69,28 +69,148 @@ pub fn redact_qr_ref(_raw: &str) -> String {
     redact_qr(_raw)
 }
 
-/// True when the line contains a `digits@base64,base64,...` pairing ref, in
-/// any position and without a surrounding keyword.
-fn contains_qr_ref(line: &str) -> bool {
-    for token in line.split(|c: char| c.is_whitespace() || c == '\u{22}' || c == '\'') {
-        let Some((head, tail)) = token.split_once('@') else {
-            continue;
+/// Entropy run of >= 16 base64-ish chars never survives. Mirrors
+/// `redacted_entropy` in `spec/LAWS.bend`.
+///
+/// LAW: log_redaction_base64_never_echoed
+pub fn redact_entropy(raw: &str) -> String {
+    redact_token(raw)
+}
+
+/// A WhatsApp pairing link masks everything after the `#`, so no ref, noise,
+/// identity or client-type fragment survives. Mirrors `redacted_qr_ref`.
+fn mask_after_hash(line: &str) -> String {
+    match line.find('#') {
+        Some(at) => format!("{}[redacted]", line.get(..at).unwrap_or("")),
+        None => redact_qr_ref(line),
+    }
+}
+
+fn is_run_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-')
+}
+
+/// Masks only the user part of numeric JIDs, keeping the line readable:
+/// `5511@s.whatsapp.net, 1203@g.us, 9988@lid` -> `***@server` each.
+fn mask_jids(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        let Some(at) = rest.find('@') else {
+            out.push_str(rest);
+            break;
         };
-        let digit_head = !head.is_empty() && head.chars().all(|c| c.is_ascii_digit());
-        if digit_head && tail.contains(',') && tail.len() >= 12 {
-            return true;
+        let (head, tail) = rest.split_at(at);
+        let Some(after) = tail.get(1..) else {
+            out.push_str(rest);
+            break;
+        };
+        let server_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+            .unwrap_or(after.len());
+        let server = after.get(..server_len).unwrap_or("");
+        let digits_start = head.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+        let user = head.get(digits_start..).unwrap_or("");
+        let known = !user.is_empty()
+            && matches!(
+                server,
+                "s.whatsapp.net" | "lid" | "g.us" | "c.us" | "broadcast" | "newsletter"
+            );
+        if known {
+            out.push_str(head.get(..digits_start).unwrap_or(""));
+            let mut token = String::from(user);
+            token.push('@');
+            token.push_str(server);
+            out.push_str(&redact_jid(&token));
+            rest = after.get(server_len..).unwrap_or("");
+        } else {
+            out.push_str(head);
+            out.push('@');
+            rest = after;
         }
     }
-    false
+    out
+}
+
+/// Replaces every high-entropy run anywhere in the line: >= 16 chars from
+/// `[A-Za-z0-9+/=_-]` with both letters and digits, or base64-like (letters
+/// plus `+ / = _ -`). Short words, JID servers and plain numbers stay.
+fn mask_entropy(line: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for ch in line.chars() {
+        if is_run_char(ch) {
+            run.push(ch);
+        } else {
+            flush_entropy(&mut out, &mut run);
+            out.push(ch);
+        }
+    }
+    flush_entropy(&mut out, &mut run);
+    out
+}
+
+fn flush_entropy(out: &mut String, run: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    let has_alpha = run.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = run.chars().any(|c| c.is_ascii_digit());
+    let has_upper = run.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = run.chars().any(|c| c.is_ascii_lowercase());
+    let base64_like = run
+        .chars()
+        .any(|c| matches!(c, '+' | '/' | '=' | '_' | '-'));
+    let mixed_case = has_upper && has_lower;
+    let mask =
+        run.len() >= 16 && ((has_alpha && has_digit) || (has_alpha && (base64_like || mixed_case)));
+    if mask {
+        out.push_str(&redact_entropy(run));
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
+}
+
+/// Masks phone-like digit runs (>= 7 digits) anywhere in the line.
+fn mask_phone_runs(line: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for ch in line.chars() {
+        if ch.is_ascii_digit() || ch == '+' || ch == '-' {
+            run.push(ch);
+        } else {
+            flush_phone(&mut out, &mut run);
+            out.push(ch);
+        }
+    }
+    flush_phone(&mut out, &mut run);
+    out
+}
+
+fn flush_phone(out: &mut String, run: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    let digits = run.chars().filter(char::is_ascii_digit).count();
+    if digits >= 7 {
+        out.push_str(&redact_phone(run));
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
 }
 
 /// One log line with QR/pairing payloads, JID user parts, phone-like runs and
-/// long secret-like tokens masked. Called before every file write, including a
-/// provider `detail`.
+/// high-entropy base64 tokens masked. Called before every file write, including
+/// a provider `detail`.
 ///
 /// LAW: log_redaction_token_never_echoed
 pub fn redact_log_line(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
+    if lower.contains("wa.me/settings/linked_devices") || line.contains("#2@") {
+        return mask_after_hash(line);
+    }
     if lower.contains("qr code")
         || lower.contains("pairing code")
         || lower.contains("pair-code")
@@ -99,42 +219,13 @@ pub fn redact_log_line(line: &str) -> String {
     {
         return redact_qr(line);
     }
-    if contains_qr_ref(line) {
-        return redact_qr_ref(line);
-    }
     // Any line that names a token/secrets field is masked whole.
     if lower.contains("token") {
         return redact_token(line);
     }
-    let mut out = String::with_capacity(line.len());
-    let mut word = String::new();
-    for ch in line.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '_' | '-' | '/' | '=' | '@' | '.') {
-            word.push(ch);
-        } else {
-            push_redacted(&mut out, &mut word);
-            out.push(ch);
-        }
-    }
-    push_redacted(&mut out, &mut word);
-    out
-}
-
-fn push_redacted(out: &mut String, word: &mut String) {
-    if word.is_empty() {
-        return;
-    }
-    let digits = word.chars().filter(char::is_ascii_digit).count();
-    if word.contains('@') {
-        out.push_str(&redact_jid(word));
-    } else if digits >= 7 {
-        out.push_str(&redact_phone(word));
-    } else if word.len() >= 24 {
-        out.push_str(&redact_token(word));
-    } else {
-        out.push_str(word);
-    }
-    word.clear();
+    let jids_masked = mask_jids(line);
+    let entropy_masked = mask_entropy(&jids_masked);
+    mask_phone_runs(&entropy_masked)
 }
 
 fn rotated_path(base: &Path, index: usize) -> PathBuf {

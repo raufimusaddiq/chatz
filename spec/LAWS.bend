@@ -4132,6 +4132,21 @@ law log_redaction_qr_ref_never_echoed:
   for payload: Nat
   {redacted_qr_ref(device, payload) == 0n : Nat}
 
+# Generic high-entropy rule: any base64-ish run of >= 16 characters is
+# replaced, regardless of shape or position. Rust counterpart:
+# provider_sidecar::redact_entropy, called from provider_sidecar::mask_entropy.
+
+def entropy_payload(length: Nat, payload: Nat) -> Nat:
+  payload
+
+def redacted_entropy(length: Nat, payload: Nat) -> Nat:
+  redacted_qr(entropy_payload(length, payload))
+
+law log_redaction_base64_never_echoed:
+  for length: Nat
+  for payload: Nat
+  {redacted_entropy(length, payload) == 0n : Nat}
+
 # App-state names follow full_name > push_name > JID. A non-zero argument is a
 # present name. Rust counterpart: chat_core::state::preferred_name, called from
 # app_ui::room_title.

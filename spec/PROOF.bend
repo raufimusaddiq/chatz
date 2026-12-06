@@ -1670,6 +1670,9 @@ def Laws.log_redaction_qr_never_echoed(payload):
 def Laws.log_redaction_qr_ref_never_echoed(device, payload):
   {==}
 
+def Laws.log_redaction_base64_never_echoed(length, payload):
+  {==}
+
 def Laws.app_state_name_prefers_full():
   {==}
 
