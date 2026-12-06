@@ -78,7 +78,10 @@ fn main() -> Result<(), BoxError> {
     check(queue.tick(&visible).is_empty(), "same version never refetches")?;
     let refreshed = queue.tick(&[owner(Platform::WhatsApp, "room-3", "2")]);
     check(
-        refreshed.len() == 1 && refreshed[0].version == "2",
+        refreshed.len() == 1
+            && refreshed
+                .first()
+                .is_some_and(|owner| owner.version == "2"),
         "a new version replaces the cached one",
     )?;
     check(
