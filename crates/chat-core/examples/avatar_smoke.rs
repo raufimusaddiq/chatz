@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chat_core::{
     AvatarFace, AvatarOwner, AvatarQueue, AvatarRef, DownloadState, MediaError, MediaFetcher,
     MediaRef, MediaService, MediaVariant, Platform, RoomId, avatar_budget, avatar_face,
-    avatar_needs_fetch,
+    avatar_needs_fetch, sniff_image_extension,
 };
 
 type BoxError = Box<dyn Error>;
@@ -67,15 +67,23 @@ fn main() -> Result<(), BoxError> {
     check(avatar_face(true, true) == AvatarFace::Initials, "failed draws initials")?;
     check(avatar_face(false, true) == AvatarFace::Initials, "absent+failed draws initials")?;
 
-    // The queue: bounded per tick, deduped by version, refreshed on change.
+    // The queue: bounded per tick, deduped by CONFIRMED version, failures
+    // retryable with backoff, unseen owners forgotten.
     let visible: Vec<AvatarOwner> = (0..24)
         .map(|index| owner(Platform::WhatsApp, &format!("room-{index}"), "1"))
         .collect();
     let mut queue = AvatarQueue::new();
     let first = queue.tick(&visible);
     check(first.len() == 16, "one tick fetches at most the budget")?;
-    check(queue.tick(&visible).len() == 8, "the budget drains over ticks")?;
-    check(queue.tick(&visible).is_empty(), "same version never refetches")?;
+    for fetched in &first {
+        queue.confirm(fetched);
+    }
+    let second = queue.tick(&visible);
+    check(second.len() == 8, "the budget drains over ticks")?;
+    for fetched in &second {
+        queue.confirm(fetched);
+    }
+    check(queue.tick(&visible).is_empty(), "confirmed versions never refetch")?;
     let refreshed = queue.tick(&[owner(Platform::WhatsApp, "room-3", "2")]);
     check(
         refreshed.len() == 1
@@ -85,9 +93,37 @@ fn main() -> Result<(), BoxError> {
         "a new version replaces the cached one",
     )?;
     check(
-        queue.known_version(Platform::WhatsApp, &RoomId::new("room-3")) == Some("2"),
-        "the queue remembers the new version",
+        queue.known_version(Platform::WhatsApp, &RoomId::new("room-3")) == Some("1"),
+        "only a confirmed fetch marks the version known",
     )?;
+    let doomed = owner(Platform::WhatsApp, "room-90", "1");
+    queue.mark_failed(&doomed);
+    check(
+        queue.tick(std::slice::from_ref(&doomed)).is_empty(),
+        "a failed owner waits for its backoff",
+    )?;
+    for _ in 0..64 {
+        queue.tick(std::slice::from_ref(&doomed));
+    }
+    check(
+        queue.tick(std::slice::from_ref(&doomed)).len() == 1,
+        "a failed owner retries after the backoff",
+    )?;
+    for _ in 0..64 {
+        queue.tick(&[]);
+    }
+    check(
+        queue.known_version(Platform::WhatsApp, &RoomId::new("room-0")).is_none(),
+        "unseen owners leave the known set",
+    )?;
+
+    // Magic-byte sniffing backs the allowlist when a platform gives no MIME.
+    check(sniff_image_extension(&[0xff, 0xd8, 0xff, 0xe0]) == Some("jpg"), "jpeg sniffs")?;
+    check(sniff_image_extension(&[0x89, b'P', b'N', b'G', 0x0d]) == Some("png"), "png sniffs")?;
+    check(sniff_image_extension(b"GIF89a....") == Some("gif"), "gif sniffs")?;
+    check(sniff_image_extension(b"RIFF\0\0\0\0WEBP") == Some("webp"), "webp sniffs")?;
+    check(sniff_image_extension(b"\0\0\0\x0cftypheic") == Some("heic"), "heic sniffs")?;
+    check(sniff_image_extension(b"junkjunk").is_none(), "non-image sniffs to none")?;
 
     // Signed URLs never reach a log; plain ones do.
     let signed = AvatarRef {

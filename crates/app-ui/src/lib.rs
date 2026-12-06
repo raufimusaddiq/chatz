@@ -18,10 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, AvatarOwner, ChatProvider, FetchOutcome,
-    HistoryShift, MessageContent, MessageId, MessageStatus, Platform, PlatformStatus,
-    ProviderEvent, Room, RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState,
-    burst_individual, burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
+    AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
+    MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
+    RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
+    burst_summary, compact_badge_label, date_separator, exhausted_after_fetch,
     fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
     inbox_cmp, is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
     own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
@@ -201,10 +201,6 @@ pub struct Ui {
     /// Oldest id already requested from the provider, so an unchanged top does
     /// not request the same page again.
     history_fetch_cursor: BTreeMap<(Platform, RoomId), MessageId>,
-    /// T-45: visible-only, budgeted avatar fetch planner.
-    avatars: chat_core::AvatarQueue,
-    /// T-45: the owners the last poll tick asked to fetch.
-    avatar_pending: Vec<chat_core::AvatarOwner>,
 }
 
 impl std::fmt::Debug for Ui {
@@ -577,8 +573,6 @@ fn headless_init() -> Ui {
         history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
-        avatars: chat_core::AvatarQueue::new(),
-        avatar_pending: Vec::new(),
     }
 }
 
@@ -590,22 +584,6 @@ fn setup(_s: &mut Ui, waker: Waker) {
 /// between frames, never inside `view`.
 fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
     sync_auth_context(s);
-    // T-45: the avatar queue only ever sees the owners visible in the room
-    // list, and at most `AVATAR_TICK_BUDGET` of them per tick. Providers do
-    // not report versions yet, so every owner reports "1" until they do.
-    const ROOM_SCAN: usize = 256;
-    let visible: Vec<AvatarOwner> = s
-        .app
-        .rooms()
-        .filter(|room| s.filter.is_none_or(|platform| room.platform == platform))
-        .take(ROOM_SCAN)
-        .map(|room| AvatarOwner {
-            platform: room.platform,
-            room: room.id.clone(),
-            version: String::from("1"),
-        })
-        .collect();
-    s.avatar_pending = s.avatars.tick(&visible);
     let mut changed = false;
     // T-33: a linked WhatsApp device whose one-time history was missed cannot
     // become "Up to date" by reconnecting. Decide once per connect from local
@@ -1158,8 +1136,6 @@ fn init() -> Ui {
         history_fetch_window: Vec::new(),
         history_exhausted: BTreeSet::new(),
         history_fetch_cursor: BTreeMap::new(),
-        avatars: chat_core::AvatarQueue::new(),
-        avatar_pending: Vec::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();

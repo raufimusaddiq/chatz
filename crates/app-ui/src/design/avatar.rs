@@ -90,20 +90,22 @@ impl<'a> Avatar<'a> {
         let diameter = self.size;
         let theme = tok::theme(self.dark);
         let face = avatar_face(self.image.is_some(), self.failed);
-        // `center` keeps the initials inside the circle at every size.
+        // `center` keeps the initials inside the circle at every size. The
+        // surface ring is a photo affordance only; initials discs stay flat.
         let mut disc = row()
             .key("avatar")
             .size(diameter, diameter)
             .radius(diameter / 2.0)
             .center()
-            .description(self.label())
-            .border(0.5, theme.separator.alpha(0.7));
+            .description(self.label());
         // While the pixels are still empty (decode in flight) the initials stay
         // visible; once decoded the image paints over them.
         let decoded = self.image.is_some_and(|pixels| pixels.size().0 > 0);
         match self.image {
             Some(pixels) if face == AvatarFace::Image && decoded => {
-                disc = disc.pixels(pixels);
+                disc = disc
+                    .pixels(pixels)
+                    .border(0.5, theme.separator.alpha(0.7));
             }
             _ => {
                 disc = disc

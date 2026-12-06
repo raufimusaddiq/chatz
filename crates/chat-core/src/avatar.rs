@@ -131,52 +131,101 @@ impl AvatarRef {
 ///
 /// `tick` is called with the owners visible in the room list (plus the open
 /// room's senders) and returns the owners to fetch this tick: at most
-/// [`AVATAR_TICK_BUDGET`], none already cached at the reported version. The
-/// returned refs are what the integration ticket routes to the media service;
-/// the queue itself only tracks versions.
+/// [`AVATAR_TICK_BUDGET`], none already confirmed at the reported version, none
+/// inside a failure backoff. A version becomes known only through [`confirm`],
+/// so a failed fetch is retryable later; the known set is bounded by dropping
+/// owners unseen for [`RETAIN_TICKS`] ticks. The returned refs are what the
+/// integration ticket routes to the media service; [`confirm`] and
+/// [`mark_failed`] are its report-backs.
 #[derive(Debug)]
 pub struct AvatarQueue {
     budget: usize,
-    known: BTreeMap<(Platform, RoomId), String>,
+    clock: u64,
+    known: BTreeMap<(Platform, RoomId), Known>,
 }
+
+/// One owner's fetch state. `version` is the CONFIRMED version only.
+#[derive(Debug)]
+struct Known {
+    version: Option<String>,
+    last_seen: u64,
+    fails: u32,
+    retry_at: u64,
+}
+
+/// Ticks an owner may go unseen before its state is dropped.
+const RETAIN_TICKS: u64 = 64;
+/// Base backoff in ticks for a failed fetch; doubles per failure, capped.
+const RETRY_BACKOFF: u64 = 8;
 
 impl AvatarQueue {
     pub fn new() -> Self {
         Self {
             budget: AVATAR_TICK_BUDGET,
+            clock: 0,
             known: BTreeMap::new(),
         }
     }
 
+    fn entry(&mut self, key: (Platform, RoomId)) -> &mut Known {
+        let clock = self.clock;
+        self.known
+            .entry(key)
+            .or_insert_with(move || Known {
+                version: None,
+                last_seen: clock,
+                fails: 0,
+                retry_at: 0,
+            })
+    }
+
     /// The owners to fetch this tick, in the given (visible) order.
     pub fn tick(&mut self, visible: &[AvatarOwner]) -> Vec<AvatarOwner> {
+        self.clock = self.clock.saturating_add(1);
+        let cutoff = self.clock.saturating_sub(RETAIN_TICKS);
+        self.known.retain(|_, entry| entry.last_seen >= cutoff);
         let stale: Vec<&AvatarOwner> = visible
             .iter()
             .filter(|owner| {
-                let cached = self
-                    .known
-                    .get(&(owner.platform, owner.room.clone()))
-                    .map(String::as_str);
-                avatar_needs_fetch(cached, &owner.version)
+                let clock = self.clock;
+                let entry = self.entry((owner.platform, owner.room.clone()));
+                entry.last_seen = clock;
+                if clock < entry.retry_at {
+                    return false;
+                }
+                avatar_needs_fetch(entry.version.as_deref(), &owner.version)
             })
             .collect();
         let count = avatar_budget(stale.len(), self.budget);
-        stale
-            .into_iter()
-            .take(count)
-            .inspect(|owner| {
-                self.known
-                    .insert((owner.platform, owner.room.clone()), owner.version.clone());
-            })
-            .cloned()
-            .collect()
+        stale.into_iter().take(count).cloned().collect()
     }
 
-    /// The version an owner's avatar is cached at, if any.
+    /// The consumer reports a successful fetch: the version becomes known and
+    /// the failure counter resets.
+    pub fn confirm(&mut self, owner: &AvatarOwner) {
+        let clock = self.clock;
+        let entry = self.entry((owner.platform, owner.room.clone()));
+        entry.version = Some(owner.version.clone());
+        entry.fails = 0;
+        entry.retry_at = 0;
+        entry.last_seen = clock;
+    }
+
+    /// The consumer reports a failed fetch: retryable later, with backoff.
+    pub fn mark_failed(&mut self, owner: &AvatarOwner) {
+        let clock = self.clock;
+        let entry = self.entry((owner.platform, owner.room.clone()));
+        entry.fails = entry.fails.saturating_add(1);
+        let step = 1u64 << entry.fails.min(4);
+        entry.retry_at = clock.saturating_add(RETRY_BACKOFF * step);
+        entry.last_seen = clock;
+    }
+
+    /// The version an owner's avatar is confirmed at, if any.
     pub fn known_version(&self, platform: Platform, room: &RoomId) -> Option<&str> {
         self.known
             .get(&(platform, room.clone()))
-            .map(String::as_str)
+            .and_then(|entry| entry.version.as_deref())
     }
 
     /// The per-download byte cap the avatar variant rides at.

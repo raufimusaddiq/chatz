@@ -35,7 +35,7 @@ pub use media::{
     SAFE_OPEN_EXTENSIONS, MAX_AVATAR_BYTES, auto_download_allowed, cache_entry_evictable, cache_file_name,
     cache_file_name_with_extension, cache_fits, cache_ready_state, default_auto_download, format_file_size,
     harmful_extension, is_openable, is_revealable, lru_victim, open_with_default_app,
-    path_is_contained, reveal_in_folder, safe_extension, transition_download,
+    path_is_contained, reveal_in_folder, safe_extension, sniff_image_extension, transition_download,
 };
 pub use notify::{
     INDIVIDUAL_TOASTS, TOAST_BUDGET, TOAST_PREVIEW_CHARS, burst_individual, burst_summary,

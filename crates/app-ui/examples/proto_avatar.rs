@@ -30,6 +30,8 @@ struct Persona {
     kind: PeerKind,
     /// Index into [`PHOTOS`]; `None` draws the initials fallback.
     photo: Option<usize>,
+    /// The gallery's failed-picture case: same row at every size.
+    failed: bool,
     online: Option<bool>,
 }
 
@@ -40,6 +42,7 @@ const PERSONAS: [Persona; 5] = [
         platform: Platform::Telegram,
         kind: PeerKind::User,
         photo: Some(0),
+        failed: false,
         online: Some(true),
     },
     Persona {
@@ -48,6 +51,7 @@ const PERSONAS: [Persona; 5] = [
         platform: Platform::WhatsApp,
         kind: PeerKind::Group,
         photo: Some(1),
+        failed: false,
         online: Some(false),
     },
     Persona {
@@ -56,6 +60,7 @@ const PERSONAS: [Persona; 5] = [
         platform: Platform::Telegram,
         kind: PeerKind::Channel,
         photo: None,
+        failed: false,
         online: None,
     },
     Persona {
@@ -64,6 +69,7 @@ const PERSONAS: [Persona; 5] = [
         platform: Platform::Slack,
         kind: PeerKind::User,
         photo: None,
+        failed: false,
         online: None,
     },
     Persona {
@@ -72,6 +78,7 @@ const PERSONAS: [Persona; 5] = [
         platform: Platform::Instagram,
         kind: PeerKind::User,
         photo: Some(0),
+        failed: true,
         online: None,
     },
 ];
@@ -111,14 +118,7 @@ fn photo_of(g: &Gallery, index: Option<usize>) -> Option<&rune::Pixels> {
     index.and_then(|index| g.photos.get(index))
 }
 
-fn avatar_of(
-    g: &Gallery,
-    persona: &Persona,
-    size: f32,
-    dark: bool,
-    key: &str,
-    failed: bool,
-) -> El {
+fn avatar_of(g: &Gallery, persona: &Persona, size: f32, dark: bool, key: &str) -> El {
     let mut avatar = Avatar::new(persona.name)
         .platform(persona.platform)
         .kind(persona.kind)
@@ -127,7 +127,7 @@ fn avatar_of(
     if let Some(pixels) = photo_of(g, persona.photo) {
         avatar = avatar.image(pixels);
     }
-    if failed {
+    if persona.failed {
         avatar = avatar.mark_failed();
     }
     if persona.online == Some(true) {
@@ -141,7 +141,7 @@ fn sidebar(g: &Gallery, dark: bool, kit: &Kit) -> El {
         .iter()
         .enumerate()
         .map(|(index, persona)| {
-            let avatar = avatar_of(g, persona, 16.0, dark, "sidebar-avatar", false);
+            let avatar = avatar_of(g, persona, 16.0, dark, "sidebar-avatar");
             SidebarRow::new(persona.name)
                 .height(48.0)
                 .avatar(avatar)
@@ -187,21 +187,15 @@ fn view(g: &Gallery, cx: &mut Cx<Gallery>) -> El {
                             .w(150.0),
                     )
                     .children(
-                        SIZES.iter().enumerate().map(|(size_index, size)| {
-                            let failed = persona.name == "Mina Meta" && size_index == 3;
+                        SIZES.iter().map(|size| {
                             row()
-                                .key(format!(
-                                    "avatar-{}-{}-{}",
-                                    persona.name,
-                                    size,
-                                    if failed { "failed" } else { "ok" }
-                                ))
+                                .key(format!("avatar-{}-{size:.0}", persona.name))
                                 .gap(6.0)
                                 .center_y()
                                 .child(text(format!("{size:.0}"))
                                     .font(TextStyle::new(9.0, 450.0))
                                     .color(t.text_secondary))
-                                .child(avatar_of(g, persona, *size, dark, "avatar", failed))
+                                .child(avatar_of(g, persona, *size, dark, "avatar"))
                         }),
                     ),
             )

@@ -62,7 +62,16 @@ the sidebar rows are all Rune/rune-kit.
   (`initials_color`, same hash as the current rows). Channels and groups draw
   initials too (T-43 ships no group glyph). While `Pixels` is still empty
   (decode in flight) the initials stay visible; a failed fetch (`mark_failed`)
-  keeps initials forever. Never a broken image.
+  keeps initials forever. Never a broken image. Initials discs are flat; the
+  0.5 pt surface ring is a photo affordance only.
+- Queue (`AvatarQueue`): a version becomes known only through `confirm` (a
+  successful fetch), so failures are retryable with doubling backoff
+  (`mark_failed`, 8 ticks base, capped); owners unseen for `RETAIN_TICKS`
+  (64) ticks are dropped, bounding the known set. In-flight duplicate fetches
+  are the media service's problem (it dedups by key).
+- Avatar downloads are checked before publishing: the 512 KB cap, then an
+  image MIME when the platform gives one, else magic-byte sniffing
+  (`media::sniff_image_extension`). An unchecked file never reaches the cache.
 - Signed URLs (WhatsApp/IG) never log: `AvatarRef`'s `Debug` redacts a URL that
   carries a query string.
 
@@ -79,13 +88,14 @@ the first two, `design::avatar::Avatar::build` for the third. Runtime check:
 
 `target/ux/45-dark-1440x900.png`, `45-light-1440x900.png`,
 `45-dark-1024x640.png`, `45-light-1024x640.png`
-(`cargo run -p app-ui --example proto_avatar -- --shots`).
+(`cargo run -p app-ui --example proto_avatar -- --shots`). The failed-picture
+case (Mina Meta) is its own consistent row at every size.
 
 ## Deferred (noted for the integration ticket)
 
 Provider photo sources (TG dialog/user photos, WA `GetProfilePictureInfo`,
 Slack `image_48/72`, IG/Messenger thread pics), the avatars table (T-36's rooms
 table not merged: keep a separate table when it lands), the `AvatarRef` field on
-`Room`/sender info, routing `avatar_pending` through `MediaService`'s new
-`Avatar` variant, and wiring the component into the real room list, header and
+`Room`/sender info, feeding `AvatarQueue::confirm`/`mark_failed` from the media
+service's events, and wiring the component into the real room list, header and
 bubbles.
