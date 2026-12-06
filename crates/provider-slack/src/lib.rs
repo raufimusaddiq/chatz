@@ -15,6 +15,7 @@
 //! plain `MessageReceived` events.
 
 mod app;
+pub mod media;
 mod morphism;
 mod oauth;
 
@@ -837,6 +838,7 @@ pub async fn run_with<T: SlackTransport>(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Step {
     Command(Option<SlackCommand>),
     Message(Result<Option<UnifiedMessage>, SlackError>),

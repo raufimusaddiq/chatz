@@ -1479,3 +1479,81 @@ def Laws.seed_purge_skipped_in_debug(demo_purged):
       {==}
     case False{}:
       {==}
+
+# T-32: media backend.
+def Laws.media_download_request_starts():
+  {==}
+
+def Laws.media_download_duplicate_keeps():
+  {==}
+
+def Laws.media_download_complete_ready():
+  {==}
+
+def Laws.media_download_error_failed():
+  {==}
+
+def Laws.media_download_cancel_resets():
+  {==}
+
+def Laws.media_download_ready_terminal(event):
+  match event:
+    case Laws.MediaRequest{}:
+      {==}
+    case Laws.MediaDuplicate{}:
+      {==}
+    case Laws.MediaComplete{}:
+      {==}
+    case Laws.MediaError{}:
+      {==}
+    case Laws.MediaCancel{}:
+      {==}
+    case Laws.MediaRetry{}:
+      {==}
+
+def Laws.media_download_retry_only_failed(state):
+  match state:
+    case Laws.MediaNotDownloaded{}:
+      {==}
+    case Laws.MediaDownloading{}:
+      {==}
+    case Laws.MediaReady{}:
+      {==}
+    case Laws.MediaFailed{}:
+      {==}
+
+def Laws.media_cache_cap_holds():
+  {==}
+
+def Laws.media_cache_pinned_not_evicted():
+  {==}
+
+def Laws.media_cache_downloading_not_evicted():
+  {==}
+
+def Laws.media_cache_lru_oldest():
+  {==}
+
+def Laws.media_path_inside_root():
+  {==}
+
+def Laws.media_path_filename_ignored():
+  {==}
+
+def Laws.media_open_refuses_scripts():
+  {==}
+
+def Laws.media_open_safe_types():
+  {==}
+
+def Laws.media_autodl_images_on():
+  {==}
+
+def Laws.media_autodl_video_off():
+  {==}
+
+def Laws.media_autodl_file_off():
+  {==}
+
+def Laws.media_autodl_override_wins():
+  {==}

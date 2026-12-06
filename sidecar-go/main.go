@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,8 @@ type sidecarCommand struct {
 	MessageID string  `json:"message_id,omitempty"`
 	BeforeID  *string `json:"before_id,omitempty"`
 	Limit     uint32  `json:"limit,omitempty"`
+	Variant   string  `json:"variant,omitempty"`
+	Dest      string  `json:"dest,omitempty"`
 }
 
 type providerEvent struct {
@@ -128,14 +131,39 @@ type room struct {
 }
 
 type message struct {
-	Platform   string `json:"platform"`
-	RoomID     string `json:"room_id"`
-	ID         string `json:"id"`
-	Timestamp  int64  `json:"timestamp"`
-	IsFromMe   bool   `json:"is_from_me"`
-	SenderName string `json:"sender_name,omitempty"`
-	Content    any    `json:"content"`
-	Status     string `json:"status"`
+	Platform   string    `json:"platform"`
+	RoomID     string    `json:"room_id"`
+	ID         string    `json:"id"`
+	Timestamp  int64     `json:"timestamp"`
+	IsFromMe   bool      `json:"is_from_me"`
+	SenderName string    `json:"sender_name,omitempty"`
+	Content    any       `json:"content"`
+	Status     string    `json:"status"`
+	Media      *mediaRef `json:"media,omitempty"`
+}
+
+// mediaRef mirrors chat_core::MediaRef. Additive: an older Rust build ignores
+// the `media` field; an older sidecar never sends it. Thumbnail is base64 so a
+// JPEG preview rides inside one NDJSON line.
+type mediaRef struct {
+	Platform   string      `json:"platform"`
+	RoomID     string      `json:"room_id"`
+	MessageID  string      `json:"message_id"`
+	Kind       string      `json:"kind"`
+	Mime       string      `json:"mime,omitempty"`
+	SizeBytes  uint64      `json:"size_bytes,omitempty"`
+	Width      uint32      `json:"width,omitempty"`
+	Height     uint32      `json:"height,omitempty"`
+	DurationMS uint64      `json:"duration_ms,omitempty"`
+	FileName   string      `json:"file_name,omitempty"`
+	Thumbnail  string      `json:"thumbnail,omitempty"`
+	Source     mediaSource `json:"source"`
+}
+
+type mediaSource struct {
+	Kind    string `json:"kind"`
+	Locator string `json:"locator,omitempty"`
+	URL     string `json:"url,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -263,6 +291,9 @@ type sidecarServer struct {
 	// True when this process started with an existing link. Only then is a
 	// Connected a restore with no new history; a fresh pair still expects one.
 	restoredAtStart bool
+	// Recent WhatsApp message bodies, keyed by message id, so a later
+	// download_media command can hand whatsmeow the original message. Bounded.
+	mediaMessages map[string]whatsmeow.DownloadableMessage
 }
 
 // metaFlow holds only the provider's own pending state. The username and
@@ -699,6 +730,7 @@ func (s *sidecarServer) handleEvent(raw any) {
 }
 
 func (s *sidecarServer) handleMessage(evt *events.Message) {
+	s.rememberMedia(string(evt.Info.ID), downloadableOf(evt.Message))
 	chat := evt.Info.Chat.String()
 	content := contentOf(evt.Message)
 	// A room upsert is idempotent on the Rust side; send it so the first
@@ -726,8 +758,83 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
 			Content:    content,
 			Status:     status,
+			Media:      mediaOf(evt.Message, platformWhatsApp, chat, string(evt.Info.ID)),
 		},
 	})
+}
+
+// downloadableOf picks the single attachment payload whatsmeow downloads.
+func downloadableOf(msg *waE2E.Message) whatsmeow.DownloadableMessage {
+	if msg == nil {
+		return nil
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		return img
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		return vid
+	}
+	if aud := msg.GetAudioMessage(); aud != nil {
+		return aud
+	}
+	if st := msg.GetStickerMessage(); st != nil {
+		return st
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc
+	}
+	return nil
+}
+
+// rememberMedia keeps a bounded map of live message bodies for download_media.
+func (s *sidecarServer) rememberMedia(id string, msg whatsmeow.DownloadableMessage) {
+	if id == "" || msg == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mediaMessages == nil {
+		s.mediaMessages = map[string]whatsmeow.DownloadableMessage{}
+	}
+	s.mediaMessages[id] = msg
+	for len(s.mediaMessages) > 128 {
+		for key := range s.mediaMessages {
+			delete(s.mediaMessages, key)
+			break
+		}
+	}
+}
+
+// downloadMedia asks whatsmeow to decrypt and download one message into the
+// cache's .part path. The write is atomic (tmp + rename), so the Rust poller
+// only sees a complete file.
+func (s *sidecarServer) downloadMedia(cmd sidecarCommand) {
+	if cmd.Dest == "" || cmd.MessageID == "" {
+		logger.Warnf("download_media missing dest or message id")
+		return
+	}
+	s.mu.Lock()
+	client := s.client
+	msg := s.mediaMessages[cmd.MessageID]
+	s.mu.Unlock()
+	if client == nil || msg == nil {
+		logger.Warnf("download_media: message %q is no longer in memory", cmd.MessageID)
+		return
+	}
+	data, err := client.Download(context.Background(), msg)
+	if err != nil {
+		logger.Warnf("download_media: %v", err)
+		return
+	}
+	tmp := cmd.Dest + ".go-tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		logger.Warnf("download_media write: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, cmd.Dest); err != nil {
+		_ = os.Remove(tmp)
+		logger.Warnf("download_media rename: %v", err)
+	}
 }
 
 func (s *sidecarServer) handleReceipt(evt *events.Receipt) {
@@ -1049,6 +1156,7 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
 			Content:    contentOf(evt.Message),
 			Status:     status,
+			Media:      mediaOf(evt.Message, platformWhatsApp, chatJID.String(), string(evt.Info.ID)),
 		},
 	})
 }
@@ -1125,6 +1233,69 @@ func contentOf(msg *waE2E.Message) any {
 		return map[string]any{"file": map[string]any{"name": truncateText(doc.GetFileName())}}
 	}
 	return "unsupported"
+}
+
+// mediaOf extracts the WhatsApp attachment metadata plus the JPEG/PNG preview
+// that the message already embeds. Bytes are downloaded later through
+// whatsmeow (the sidecar owns the protocol keys); this event only carries
+// metadata, so a preview never needs a second network round trip.
+func mediaOf(msg *waE2E.Message, platform, roomID, messageID string) *mediaRef {
+	if msg == nil {
+		return nil
+	}
+	ref := mediaRef{
+		Platform:  platform,
+		RoomID:    roomID,
+		MessageID: messageID,
+		Source:    mediaSource{Kind: "handle", Locator: platform + ":" + messageID},
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		ref.Kind = "image"
+		ref.Mime = img.GetMimetype()
+		ref.SizeBytes = img.GetFileLength()
+		ref.Width = img.GetWidth()
+		ref.Height = img.GetHeight()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(img.GetJPEGThumbnail())
+		return &ref
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		ref.Kind = "video"
+		ref.Mime = vid.GetMimetype()
+		ref.SizeBytes = vid.GetFileLength()
+		ref.Width = vid.GetWidth()
+		ref.Height = vid.GetHeight()
+		ref.DurationMS = uint64(vid.GetSeconds()) * 1000
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(vid.GetJPEGThumbnail())
+		return &ref
+	}
+	if aud := msg.GetAudioMessage(); aud != nil {
+		ref.Kind = "audio"
+		if aud.GetPTT() {
+			ref.Kind = "voice"
+		}
+		ref.Mime = aud.GetMimetype()
+		ref.SizeBytes = aud.GetFileLength()
+		ref.DurationMS = uint64(aud.GetSeconds()) * 1000
+		return &ref
+	}
+	if st := msg.GetStickerMessage(); st != nil {
+		ref.Kind = "sticker"
+		ref.Mime = st.GetMimetype()
+		ref.SizeBytes = st.GetFileLength()
+		ref.Width = st.GetWidth()
+		ref.Height = st.GetHeight()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(st.GetPngThumbnail())
+		return &ref
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		ref.Kind = "file"
+		ref.Mime = doc.GetMimetype()
+		ref.SizeBytes = doc.GetFileLength()
+		ref.FileName = doc.GetFileName()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(doc.GetJPEGThumbnail())
+		return &ref
+	}
+	return nil
 }
 
 func (s *sidecarServer) sendText(cmd sidecarCommand) {
@@ -1316,6 +1487,8 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 	case "stop":
 		server.shutdown()
 		return false
+	case "download_media":
+		server.downloadMedia(cmd)
 	default:
 		logger.Warnf("unknown command %q", cmd.Cmd)
 	}
@@ -1341,7 +1514,7 @@ func main() {
 		})
 	}
 
-	server := &sidecarServer{}
+	server := &sidecarServer{mediaMessages: map[string]whatsmeow.DownloadableMessage{}}
 	reader := bufio.NewReaderSize(os.Stdin, 64*1024)
 	for {
 		line, oversized, err := readCommandLine(reader)

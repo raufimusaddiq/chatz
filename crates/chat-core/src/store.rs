@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body TEXT NOT NULL DEFAULT '',
     content_json TEXT NOT NULL,
     status TEXT NOT NULL,
+    media_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, room_id, id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
@@ -43,8 +44,8 @@ END;
 //   sent         -> delivered/read only
 //   delivered    -> read only
 const UPSERT_SQL: &str = r#"
-INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, body, content_json, status)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, body, content_json, status, media_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 ON CONFLICT(platform, room_id, id) DO UPDATE SET
     ts = excluded.ts,
     is_from_me = excluded.is_from_me,
@@ -54,6 +55,10 @@ ON CONFLICT(platform, room_id, id) DO UPDATE SET
     END,
     body = excluded.body,
     content_json = excluded.content_json,
+    media_json = CASE
+        WHEN excluded.media_json = '' THEN messages.media_json
+        ELSE excluded.media_json
+    END,
     status = CASE messages.status
         WHEN 'read' THEN 'read'
         WHEN 'failed' THEN 'failed'
@@ -91,7 +96,7 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
 "#;
 
 const LATEST_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status
+SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
 ORDER BY ts DESC, id DESC
@@ -99,7 +104,7 @@ LIMIT ?3
 "#;
 
 const BEFORE_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status
+SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id < ?4))
@@ -108,7 +113,7 @@ LIMIT ?5
 "#;
 
 const AFTER_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status
+SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts > ?3 OR (ts = ?3 AND id > ?4))
@@ -117,7 +122,7 @@ LIMIT ?5
 "#;
 
 const AT_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status
+SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id <= ?4))
@@ -126,7 +131,7 @@ LIMIT ?5
 "#;
 
 const SEARCH_SQL: &str = r#"
-SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.content_json, m.status
+SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.content_json, m.status, m.media_json
 FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 WHERE messages_fts MATCH ?1
@@ -250,6 +255,14 @@ impl Store {
                 )
                 .map_err(store_err)?;
         }
+        if !self.has_column("messages", "media_json")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(store_err)?;
+        }
         Ok(())
     }
 
@@ -281,6 +294,12 @@ impl Store {
     pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<bool, CoreError> {
         let content_json = serde_json::to_string(message.content())
             .map_err(|error| CoreError::Json(error.to_string()))?;
+        let media_json = match message.media() {
+            Some(media) => {
+                serde_json::to_string(media).map_err(|error| CoreError::Json(error.to_string()))?
+            }
+            None => String::new(),
+        };
         let is_from_me = if message.is_from_me() { 1_i64 } else { 0_i64 };
         let existed: bool = self
             .conn
@@ -307,6 +326,7 @@ impl Store {
                     message.content().search_text(),
                     content_json,
                     message.status().as_str(),
+                    media_json,
                 ],
             )
             .map_err(store_err)?;
@@ -595,6 +615,7 @@ struct StoredRow {
     sender_name: String,
     content_json: String,
     status: String,
+    media_json: String,
 }
 
 fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
@@ -607,6 +628,7 @@ fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         sender_name: row.get(5)?,
         content_json: row.get(6)?,
         status: row.get(7)?,
+        media_json: row.get(8)?,
     })
 }
 
@@ -627,6 +649,14 @@ impl StoredRow {
         } else {
             Some(self.sender_name)
         };
+        let media = if self.media_json.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_str(&self.media_json)
+                    .map_err(|error| CoreError::Json(error.to_string()))?,
+            )
+        };
         Ok(UnifiedMessage::restore(
             platform,
             RoomId::new(self.room_id),
@@ -636,6 +666,7 @@ impl StoredRow {
             sender_name,
             content,
             status,
+            media,
         ))
     }
 }

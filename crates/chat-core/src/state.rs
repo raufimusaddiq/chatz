@@ -1052,6 +1052,9 @@ impl AppState {
             }
             // The supervisor persists cookies; the model never sees them.
             ProviderEvent::SessionCookies { .. } => false,
+            // Media metadata is persisted by the store; it never changes unread
+            // or ordering here.
+            ProviderEvent::MediaUpserted { .. } => false,
             // The UI owns fetch guards and exhaustion; the model is unchanged.
             ProviderEvent::Typing { .. } | ProviderEvent::HistoryFetchDone { .. } => false,
         }

@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::media::MediaRef;
+
 /// Immutable room identifier. A newtype so a `RoomId` can never be passed where
 /// a `MessageId` is expected.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -217,6 +219,10 @@ pub struct UnifiedMessage {
     sender_name: Option<String>,
     content: MessageContent,
     status: MessageStatus,
+    /// Attachment metadata, separate from `MessageContent` so media can evolve
+    /// without reshaping the payload (T-32). Additive: old rows decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<MediaRef>,
 }
 
 impl UnifiedMessage {
@@ -237,6 +243,7 @@ impl UnifiedMessage {
             sender_name: None,
             content,
             status: MessageStatus::Sending,
+            media: None,
         }
     }
 
@@ -253,6 +260,7 @@ impl UnifiedMessage {
         sender_name: Option<String>,
         content: MessageContent,
         status: MessageStatus,
+        media: Option<MediaRef>,
     ) -> Self {
         Self {
             platform,
@@ -263,6 +271,7 @@ impl UnifiedMessage {
             sender_name,
             content,
             status,
+            media,
         }
     }
 
@@ -296,6 +305,16 @@ impl UnifiedMessage {
 
     pub fn status(&self) -> MessageStatus {
         self.status
+    }
+
+    pub fn media(&self) -> Option<&MediaRef> {
+        self.media.as_ref()
+    }
+
+    /// Attaches (or clears) the attachment metadata. Media never changes the
+    /// status lattice or ordering, so this is a plain payload operation.
+    pub fn set_media(&mut self, media: Option<MediaRef>) {
+        self.media = media;
     }
 
     /// Set the provider-resolved sender name on a freshly built message.

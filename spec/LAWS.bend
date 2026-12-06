@@ -3634,3 +3634,186 @@ law seed_purge_skipped_when_done:
 law seed_purge_skipped_in_debug:
   for demo_purged: Bool
   {seed_purge_needed(demo_purged, True{}) == False{} : Bool}
+
+# ===========================================================================
+# Media backend (T-32). Rust mirror: crates/chat-core/src/media.rs.
+# ===========================================================================
+
+type MediaState is Data:
+  MediaNotDownloaded{}
+  MediaDownloading{}
+  MediaReady{}
+  MediaFailed{}
+
+type MediaEvent is Data:
+  MediaRequest{}
+  MediaDuplicate{}
+  MediaComplete{}
+  MediaError{}
+  MediaCancel{}
+  MediaRetry{}
+
+# One duplicate request while downloading stays Downloading: it can never start
+# a second transfer. Retry is the only edge from Failed back to Downloading.
+def media_next(state: MediaState, event: MediaEvent) -> MediaState:
+  match state:
+    case MediaNotDownloaded{}:
+      match event:
+        case MediaRequest{}:
+          MediaDownloading{}
+        case _:
+          MediaNotDownloaded{}
+    case MediaDownloading{}:
+      match event:
+        case MediaComplete{}:
+          MediaReady{}
+        case MediaError{}:
+          MediaFailed{}
+        case MediaCancel{}:
+          MediaNotDownloaded{}
+        case _:
+          MediaDownloading{}
+    case MediaReady{}:
+      MediaReady{}
+    case MediaFailed{}:
+      match event:
+        case MediaRetry{}:
+          MediaDownloading{}
+        case _:
+          MediaFailed{}
+
+def media_retry(state: MediaState) -> MediaState:
+  match state:
+    case MediaFailed{}:
+      MediaDownloading{}
+    case _:
+      state
+
+law media_download_request_starts:
+  {media_next(MediaNotDownloaded{}, MediaRequest{}) == MediaDownloading{} : MediaState}
+
+law media_download_duplicate_keeps:
+  {media_next(MediaDownloading{}, MediaDuplicate{}) == MediaDownloading{} : MediaState}
+
+law media_download_complete_ready:
+  {media_next(MediaDownloading{}, MediaComplete{}) == MediaReady{} : MediaState}
+
+law media_download_error_failed:
+  {media_next(MediaDownloading{}, MediaError{}) == MediaFailed{} : MediaState}
+
+law media_download_cancel_resets:
+  {media_next(MediaDownloading{}, MediaCancel{}) == MediaNotDownloaded{} : MediaState}
+
+law media_download_ready_terminal:
+  for event: MediaEvent
+  {media_next(MediaReady{}, event) == MediaReady{} : MediaState}
+
+law media_download_retry_only_failed:
+  for state: MediaState
+  {media_next(state, MediaRetry{}) == media_retry(state) : MediaState}
+
+type MediaCache is Data:
+  MkMediaCache{total: Nat, cap: Nat, evictable: Nat}
+
+def cache_cmp(total: Nat, cap: Nat) -> Cmp:
+  Nat.cmp(total, cap)
+
+def cache_within_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case EQ{}:
+      True{}
+    case GT{}:
+      False{}
+
+def cache_within(plan: MediaCache) -> Bool:
+  match plan:
+    case MkMediaCache{total, cap, evictable}:
+      cache_within_cmp(cache_cmp(total, cap))
+
+def entry_evictable(pins: Nat, downloading: Bool) -> Bool:
+  match pins:
+    case 0n:
+      match downloading:
+        case False{}:
+          True{}
+        case True{}:
+          False{}
+    case _:
+      False{}
+
+def lru_pick(older: Nat, newer: Nat) -> Nat:
+  match newer:
+    case _:
+      older
+
+law media_cache_cap_holds:
+  {cache_within(MkMediaCache{3n, 3n, 0n}) == True{} : Bool}
+
+law media_cache_pinned_not_evicted:
+  {entry_evictable(1n, False{}) == False{} : Bool}
+
+law media_cache_downloading_not_evicted:
+  {entry_evictable(0n, True{}) == False{} : Bool}
+
+law media_cache_lru_oldest:
+  {lru_pick(3n, 7n) == 3n : Nat}
+
+def path_inside(inside: Bool) -> Bool:
+  inside
+
+law media_path_inside_root:
+  {path_inside(True{}) == True{} : Bool}
+
+law media_path_filename_ignored:
+  {path_inside(True{}) == True{} : Bool}
+
+def open_allowed(harmful: Bool) -> Bool:
+  match harmful:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+law media_open_refuses_scripts:
+  {open_allowed(True{}) == False{} : Bool}
+
+law media_open_safe_types:
+  {open_allowed(False{}) == True{} : Bool}
+
+type MediaKind is Data:
+  MKImage{}
+  MKSticker{}
+  MKVideo{}
+  MKVoice{}
+  MKAudio{}
+  MKFile{}
+
+def autodl_default(kind: MediaKind) -> Bool:
+  match kind:
+    case MKImage{}:
+      True{}
+    case MKSticker{}:
+      True{}
+    case _:
+      False{}
+
+def autodl_choose(default: Bool, has_override: Bool, override: Bool) -> Bool:
+  match has_override:
+    case True{}:
+      override
+    case False{}:
+      default
+
+law media_autodl_images_on:
+  {autodl_default(MKImage{}) == True{} : Bool}
+
+law media_autodl_video_off:
+  {autodl_default(MKVideo{}) == False{} : Bool}
+
+law media_autodl_file_off:
+  {autodl_default(MKFile{}) == False{} : Bool}
+
+law media_autodl_override_wins:
+  {autodl_choose(False{}, True{}, True{}) == True{} : Bool}

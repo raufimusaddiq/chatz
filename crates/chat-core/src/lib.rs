@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod event;
+pub mod media;
 pub mod model;
 pub mod notify;
 pub mod provider;
@@ -21,6 +22,14 @@ pub use event::{
 pub use model::{
     MessageContent, MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
     transition_status,
+};
+pub use media::{
+    DiskCache, DownloadEvent, DownloadState, MAX_AUDIO_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES,
+    MAX_STICKER_BYTES, MAX_VIDEO_BYTES, MAX_VOICE_BYTES, MediaError, MediaEvent, MediaFetcher,
+    MediaKey, MediaKind, MediaRef, MediaService, MediaSettings, MediaSource, MediaVariant, auto_download_allowed,
+    cache_entry_evictable, cache_file_name, cache_fits, default_auto_download, format_file_size,
+    harmful_extension, is_openable, lru_victim, open_with_default_app, path_is_contained,
+    reveal_in_folder, transition_download,
 };
 pub use notify::{
     INDIVIDUAL_TOASTS, TOAST_BUDGET, TOAST_PREVIEW_CHARS, burst_individual, burst_summary,
