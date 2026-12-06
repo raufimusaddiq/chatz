@@ -5193,3 +5193,109 @@ def backfill_resolve(contact: NameSlot, sender: NameSlot, room: Nat) -> Nat:
 
 law rooms_backfill_from_messages:
   {backfill_resolve(NoName{}, HasName{5n}, 9n) == 5n : Nat}
+
+# ---------------------------------------------------------------------------
+# T-49: Native WhatsApp provider (whatsapp-rust)
+# ---------------------------------------------------------------------------
+# Backend selection: the env `whatsapp_backend` beats the stored setting, and
+# an unknown value on either side falls back to the safe sidecar default, so a
+# typo can never silently switch the backend. The stored name is parsed
+# leniently (unknown -> Sidecar) exactly like the theme. Rust counterparts:
+# chat_core::settings::{whatsapp_backend_selection, backend_from_preference},
+# called from app_ui::init and ::wa_backend_of.
+
+type WaBackend is Data:
+  BackendSidecar{}
+  BackendNative{}
+
+type WaEnv is Data:
+  EnvNone{}
+  EnvKnown{b: WaBackend}
+  EnvUnknown{}
+
+def wa_backend_selection(env: WaEnv, stored: WaBackend) -> WaBackend:
+  match env:
+    case EnvNone{}:
+      stored
+    case EnvKnown{b}:
+      b
+    case EnvUnknown{}:
+      BackendSidecar{}
+
+law whatsapp_backend_env_native:
+  {wa_backend_selection(EnvKnown{BackendNative{}}, BackendSidecar{}) == BackendNative{} : WaBackend}
+
+law whatsapp_backend_env_sidecar:
+  {wa_backend_selection(EnvKnown{BackendSidecar{}}, BackendNative{}) == BackendSidecar{} : WaBackend}
+
+law whatsapp_backend_env_unknown_sidecar:
+  {wa_backend_selection(EnvUnknown{}, BackendNative{}) == BackendSidecar{} : WaBackend}
+
+law whatsapp_backend_stored_follows:
+  {wa_backend_selection(EnvNone{}, BackendNative{}) == BackendNative{} : WaBackend}
+
+def wa_backend_from_raw(raw: Nat) -> WaBackend:
+  match raw:
+    case 1n:
+      BackendNative{}
+    case _:
+      BackendSidecar{}
+
+law whatsapp_backend_stored_native:
+  {wa_backend_from_raw(1n) == BackendNative{} : WaBackend}
+
+law whatsapp_backend_default_sidecar:
+  for raw: Nat
+  {wa_backend_from_raw(2n+raw) == BackendSidecar{} : WaBackend}
+
+# Session reuse vs re-link: a stored session restores Connected without a new
+# pairing; a fresh store -- including one a logout just deleted -- waits for a
+# QR scan. Rust counterpart: provider_whatsapp::wa_native_auth_start, called
+# from provider_whatsapp::run (start and after every logout).
+
+def wa_native_auth_start(session: Bool) -> AuthState:
+  match session:
+    case True{}:
+      Connected{}
+    case False{}:
+      WaitingForQr{}
+
+law wa_native_session_reuses:
+  {wa_native_auth_start(True{}) == Connected{} : AuthState}
+
+law wa_native_fresh_pairs:
+  {wa_native_auth_start(False{}) == WaitingForQr{} : AuthState}
+
+# The recent-history window is complete only when the phone delivered both the
+# initial bootstrap and the recent chunk, or reported 100% progress; WhatsApp
+# often never reports 100%, so the two chunk types are the deterministic
+# signal. Rust counterpart: provider_whatsapp::wa_history_window_complete,
+# called from provider_whatsapp::handle_history_sync.
+
+def wa_progress_complete(progress: Nat) -> Bool:
+  match progress:
+    case 100n+p:
+      True{}
+    case _:
+      False{}
+
+def wa_history_window_complete(bootstrap: Bool, recent: Bool, progress: Nat) -> Bool:
+  match bootstrap:
+    case True{}:
+      match recent:
+        case True{}:
+          True{}
+        case False{}:
+          wa_progress_complete(progress)
+    case False{}:
+      wa_progress_complete(progress)
+
+law wa_native_history_both_types:
+  {wa_history_window_complete(True{}, True{}, 0n) == True{} : Bool}
+
+law wa_native_history_full_progress:
+  for progress: Nat
+  {wa_history_window_complete(False{}, False{}, 100n+progress) == True{} : Bool}
+
+law wa_native_history_partial_not_complete:
+  {wa_history_window_complete(True{}, False{}, 50n) == False{} : Bool}

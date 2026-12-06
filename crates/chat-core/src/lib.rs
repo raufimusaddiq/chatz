@@ -47,8 +47,9 @@ pub use notify::{
 };
 pub use provider::{ChatProvider, ConnectedToken, CoreError};
 pub use settings::{
-    Settings, SettingsLoad, ThemePreference, notifications_allowed, seed_purge_needed,
-    settings_load_action, theme_from_preference, toast_body,
+    Settings, SettingsLoad, ThemePreference, WhatsAppBackend, backend_from_preference,
+    notifications_allowed, seed_purge_needed, settings_load_action, theme_from_preference,
+    toast_body, whatsapp_backend_selection,
 };
 pub use state::{
     AppState, BadgeScale, EchoDecision, EchoHolds, ECHO_HOLD_CAP, FetchOutcome, PlatformSlot,

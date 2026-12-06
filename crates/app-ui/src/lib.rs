@@ -28,8 +28,8 @@ use chat_core::{
     notifications_allowed, notify_decision, notify_on_new_row, open_writer,
     own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
     relink_notifies_removal, room_record, row_badge_label, seed_purge_needed,
-    send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_history_missing,
-    window_capacity,
+    send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_backend_selection,
+    whatsapp_history_missing, window_capacity, WhatsAppBackend,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -37,6 +37,9 @@ use provider_sidecar::{
 };
 use provider_slack::{SlackAppConfig, SlackCommand, SlackMark, SlackProvider};
 use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
+use provider_whatsapp::{
+    WhatsAppCommand as NativeWhatsAppCommand, WhatsAppProvider as NativeWhatsAppProvider,
+};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
@@ -284,6 +287,11 @@ pub struct Ui {
     events_tx: mpsc::Sender<ProviderEvent>,
     telegram: Option<TelegramProvider>,
     whatsapp: Option<WhatsAppProvider>,
+    /// T-49: the native whatsapp-rust worker, when `whatsapp_backend` selects
+    /// it. Mutually exclusive with `whatsapp` (the Go sidecar supervisor).
+    wa_native: Option<NativeWhatsAppProvider>,
+    /// T-49: the resolved WhatsApp backend (env beats the stored setting).
+    wa_backend: WhatsAppBackend,
     instagram: Option<InstagramProvider>,
     messenger: Option<MessengerProvider>,
     slack: Option<SlackProvider>,
@@ -830,6 +838,8 @@ fn headless_init() -> Ui {
         events_tx,
         telegram: None,
         whatsapp: None,
+        wa_native: None,
+        wa_backend: WhatsAppBackend::Sidecar,
         instagram: None,
         messenger: None,
         slack: None,
@@ -1845,6 +1855,12 @@ fn init() -> Ui {
         }
     });
 
+    // T-49: env beats the stored setting; an unknown value never switches.
+    let wa_backend = whatsapp_backend_selection(
+        std::env::var("CHATMUX_WHATSAPP_BACKEND").ok().as_deref(),
+        settings.whatsapp_backend,
+    );
+
     let mut ui = Ui {
         app,
         screen: if welcome_start(settings.welcome_done, false) {
@@ -1871,6 +1887,8 @@ fn init() -> Ui {
         events_tx: event_tx,
         telegram,
         whatsapp: None,
+        wa_native: None,
+        wa_backend,
         instagram: None,
         messenger: None,
         slack,
@@ -2199,11 +2217,18 @@ fn request_provider_history(
                 .fetch_history(room_id.clone(), before, HISTORY_PAGE)
                 .is_ok()
         }),
-        Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
-            provider
-                .fetch_history(room_id.clone(), before, HISTORY_PAGE)
-                .is_ok()
-        }),
+        Platform::WhatsApp => match s.wa_backend {
+            WhatsAppBackend::Native => s.wa_native.as_ref().is_some_and(|provider| {
+                provider
+                    .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                    .is_ok()
+            }),
+            WhatsAppBackend::Sidecar => s.whatsapp.as_ref().is_some_and(|provider| {
+                provider
+                    .fetch_history(room_id.clone(), before, HISTORY_PAGE)
+                    .is_ok()
+            }),
+        },
         Platform::Instagram => s.instagram.as_ref().is_some_and(|provider| {
             provider
                 .fetch_history(room_id.clone(), before, HISTORY_PAGE)
@@ -2264,6 +2289,13 @@ fn ensure_message_loaded(
 fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::WhatsApp {
         ensure_whatsapp(s);
+        // T-49: the native worker marks the opened chat read on the server
+        // (whole-chat read; the local badge is already cleared by RoomOpened).
+        if s.wa_backend == WhatsAppBackend::Native
+            && let Some(provider) = s.wa_native.as_ref()
+        {
+            let _ = provider.mark_read(room_id.clone());
+        }
     }
     if platform == Platform::Instagram {
         ensure_instagram(s);
@@ -3171,12 +3203,29 @@ fn sign_out_platform(s: &mut Ui, platform: Platform) {
             remove_file(&s.data_dir.join("telegram.session"));
         }
         Platform::WhatsApp => {
-            if let Some(provider) = s.whatsapp.take() {
-                provider.stop();
+            match s.wa_backend {
+                WhatsAppBackend::Native => {
+                    // Dropping the handle closes the command channel: the
+                    // worker sees `commands.recv()` return None and shuts
+                    // down cleanly.
+                    s.wa_native = None;
+                }
+                WhatsAppBackend::Sidecar => {
+                    if let Some(provider) = s.whatsapp.take() {
+                        provider.stop();
+                    }
+                }
             }
             let dir = sidecar_data_dir();
             for name in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
                 remove_file(&dir.join(name));
+            }
+            for name in [
+                "wa-native.sqlite",
+                "wa-native.sqlite-wal",
+                "wa-native.sqlite-shm",
+            ] {
+                remove_file(&s.data_dir.join(name));
             }
         }
         Platform::Instagram => {
@@ -3224,8 +3273,13 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
             s.auth_error = error;
         }
         Platform::WhatsApp => {
-            if let Some(provider) = s.whatsapp.take() {
-                provider.stop();
+            match s.wa_backend {
+                WhatsAppBackend::Native => s.wa_native = None,
+                WhatsAppBackend::Sidecar => {
+                    if let Some(provider) = s.whatsapp.take() {
+                        provider.stop();
+                    }
+                }
             }
             ensure_whatsapp(s);
         }
@@ -3265,8 +3319,23 @@ fn retry_button(platform: Platform, t: Theme) -> El {
 /// linking, so this is the only way to import it after a missed sync.
 fn relink_whatsapp(s: &mut Ui) {
     let had_device = s.app.auth_state(Platform::WhatsApp) == AuthState::Connected;
-    if let Some(provider) = s.whatsapp.as_ref() {
-        let _ = provider.relink();
+    let had_handle = match s.wa_backend {
+        WhatsAppBackend::Native => s.wa_native.is_some(),
+        WhatsAppBackend::Sidecar => s.whatsapp.is_some(),
+    };
+    if had_handle {
+        match s.wa_backend {
+            WhatsAppBackend::Native => {
+                if let Some(provider) = s.wa_native.as_ref() {
+                    let _ = provider.logout();
+                }
+            }
+            WhatsAppBackend::Sidecar => {
+                if let Some(provider) = s.whatsapp.as_ref() {
+                    let _ = provider.relink();
+                }
+            }
+        }
     } else {
         ensure_whatsapp(s);
     }
@@ -4374,6 +4443,10 @@ fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
 }
 
 fn ensure_whatsapp(s: &mut Ui) {
+    if s.wa_backend == WhatsAppBackend::Native {
+        ensure_whatsapp_native(s);
+        return;
+    }
     let existing = s.whatsapp.as_ref().map(WhatsAppProvider::phase);
     // Mirrors `should_attach`: a Stopped/missing supervisor is replaced so
     // selecting WhatsApp again is a real retry; a Running/Backoff one is kept.
@@ -4415,6 +4488,59 @@ fn ensure_whatsapp(s: &mut Ui) {
         }
         Err(error) => report_whatsapp_error(s, &format!("whatsapp sidecar: {error}")),
     }
+}
+
+/// T-49: starts the native whatsapp-rust worker. Same shape as
+/// [`spawn_telegram`]: a dedicated thread with its own runtime, bounded
+/// channels, and owned events upward. A running worker is kept; Retry drops
+/// the handle (closing the command channel) and calls this again.
+fn ensure_whatsapp_native(s: &mut Ui) {
+    if s.wa_native.is_some() {
+        return;
+    }
+    let config = match provider_whatsapp::WhatsAppConfig::load() {
+        Ok(config) => config,
+        Err(error) => {
+            report_whatsapp_error(s, &format!("whatsapp native: {error}"));
+            return;
+        }
+    };
+    let (command_tx, command_rx) =
+        mpsc::channel::<NativeWhatsAppCommand>(provider_whatsapp::CHANNEL_CAPACITY);
+    let provider = NativeWhatsAppProvider::new(command_tx);
+    let wake: provider_whatsapp::Wake = Arc::new(|| {
+        if let Some(waker) = WAKER.get() {
+            waker();
+        }
+    });
+    let report_events = s.events_tx.clone();
+    let report_wake = wake.clone();
+    let _handle = std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let text = format!("whatsapp native runtime could not start: {error}");
+                let _ = report_events.try_send(ProviderEvent::AuthChanged {
+                    platform: Platform::WhatsApp,
+                    state: AuthState::Error,
+                    detail: Some(text),
+                    flow_id: None,
+                });
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            if let Err(error) =
+                provider_whatsapp::run(config, report_events, command_rx, report_wake).await
+            {
+                eprintln!("chatmux: whatsapp native provider stopped: {error}");
+            }
+        });
+    });
+    s.wa_native = Some(provider);
 }
 
 fn ensure_instagram(s: &mut Ui) {
@@ -6976,12 +7102,23 @@ fn send_text_to(
             },
             None => Err(CoreError::NotConnected(platform)),
         },
-        Platform::WhatsApp => match s.whatsapp.as_ref() {
-            Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
-                Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+        Platform::WhatsApp => match s.wa_backend {
+            WhatsAppBackend::Native => match s.wa_native.as_ref() {
+                Some(provider) => match s.app.connected::<provider_whatsapp::WhatsAppMark>(
+                    Platform::WhatsApp,
+                ) {
+                    Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
                 None => Err(CoreError::NotConnected(platform)),
             },
-            None => Err(CoreError::NotConnected(platform)),
+            WhatsAppBackend::Sidecar => match s.whatsapp.as_ref() {
+                Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
+                    Some(token) => provider.send_text(&token, &room_id, body, reply_to.as_ref()),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
+                None => Err(CoreError::NotConnected(platform)),
+            },
         },
         Platform::Instagram => match s.instagram.as_ref() {
             Some(provider) => match s.app.connected::<InstagramMark>(Platform::Instagram) {
@@ -7022,12 +7159,23 @@ fn send_file_to(
             },
             None => Err(CoreError::NotConnected(platform)),
         },
-        Platform::WhatsApp => match s.whatsapp.as_ref() {
-            Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
-                Some(token) => provider.send_file(&token, &room_id, path),
+        Platform::WhatsApp => match s.wa_backend {
+            WhatsAppBackend::Native => match s.wa_native.as_ref() {
+                Some(provider) => match s.app.connected::<provider_whatsapp::WhatsAppMark>(
+                    Platform::WhatsApp,
+                ) {
+                    Some(token) => provider.send_file(&token, &room_id, path),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
                 None => Err(CoreError::NotConnected(platform)),
             },
-            None => Err(CoreError::NotConnected(platform)),
+            WhatsAppBackend::Sidecar => match s.whatsapp.as_ref() {
+                Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
+                    Some(token) => provider.send_file(&token, &room_id, path),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
+                None => Err(CoreError::NotConnected(platform)),
+            },
         },
         Platform::Slack => match s.slack.as_ref() {
             Some(provider) => match s.app.connected::<SlackMark>(Platform::Slack) {
@@ -7053,13 +7201,23 @@ fn send_typing_to(s: &mut Ui, platform: Platform, room_id: RoomId, typing: bool)
                 let _ = provider.send_typing(&token, &room_id, typing);
             }
         }
-        Platform::WhatsApp => {
-            if let Some(provider) = s.whatsapp.as_ref()
-                && let Some(token) = s.app.connected::<WhatsAppMark>(Platform::WhatsApp)
-            {
-                let _ = provider.send_typing(&token, &room_id, typing);
+        Platform::WhatsApp => match s.wa_backend {
+            WhatsAppBackend::Native => {
+                if let Some(provider) = s.wa_native.as_ref()
+                    && let Some(token) =
+                        s.app.connected::<provider_whatsapp::WhatsAppMark>(Platform::WhatsApp)
+                {
+                    let _ = provider.send_typing(&token, &room_id, typing);
+                }
             }
-        }
+            WhatsAppBackend::Sidecar => {
+                if let Some(provider) = s.whatsapp.as_ref()
+                    && let Some(token) = s.app.connected::<WhatsAppMark>(Platform::WhatsApp)
+                {
+                    let _ = provider.send_typing(&token, &room_id, typing);
+                }
+            }
+        },
         Platform::Instagram => {
             if let Some(provider) = s.instagram.as_ref()
                 && let Some(token) = s.app.connected::<InstagramMark>(Platform::Instagram)

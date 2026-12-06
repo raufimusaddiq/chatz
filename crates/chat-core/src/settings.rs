@@ -17,6 +17,48 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// T-49: which backend runs WhatsApp. The Go sidecar is the proven default;
+/// the native `whatsapp-rust` provider becomes the default once T-50 proves
+/// parity. Stored names are parsed leniently (unknown -> Sidecar), exactly
+/// like the theme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsAppBackend {
+    #[default]
+    Sidecar,
+    Native,
+}
+
+/// Maps a stored backend name to a backend; unknown names default to Sidecar
+/// instead of failing the parse. Mirrors `wa_backend_from_raw` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: whatsapp_backend_stored_native
+/// LAW: whatsapp_backend_default_sidecar
+pub fn backend_from_preference(raw: &str) -> WhatsAppBackend {
+    match raw.trim() {
+        "native" => WhatsAppBackend::Native,
+        _ => WhatsAppBackend::Sidecar,
+    }
+}
+
+/// The env `whatsapp_backend` beats the stored setting; an unknown env value
+/// falls back to Sidecar, so a typo can never switch the backend silently.
+/// Mirrors `wa_backend_selection` in `spec/LAWS.bend`.
+///
+/// LAW: whatsapp_backend_env_native
+/// LAW: whatsapp_backend_env_sidecar
+/// LAW: whatsapp_backend_env_unknown_sidecar
+/// LAW: whatsapp_backend_stored_follows
+pub fn whatsapp_backend_selection(env: Option<&str>, stored: WhatsAppBackend) -> WhatsAppBackend {
+    match env.map(str::trim) {
+        Some("native") => WhatsAppBackend::Native,
+        Some("sidecar") => WhatsAppBackend::Sidecar,
+        Some(_) => WhatsAppBackend::Sidecar,
+        None => stored,
+    }
+}
+
 /// A tiny TOML-compatible JSON document written atomically to the app data dir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +79,21 @@ pub struct Settings {
     /// parse, so the other settings survive.
     #[serde(default, deserialize_with = "stored_theme")]
     pub theme: ThemePreference,
+    /// T-49: the WhatsApp backend. An unknown stored name defaults to
+    /// Sidecar; the env `CHATMUX_WHATSAPP_BACKEND` overrides at selection.
+    #[serde(default, deserialize_with = "stored_backend")]
+    pub whatsapp_backend: WhatsAppBackend,
+}
+
+/// Deserialises the stored backend leniently: [`backend_from_preference`]
+/// maps anything unknown to Sidecar, so only malformed JSON quarantines the
+/// file.
+fn stored_backend<'de, D>(deserializer: D) -> Result<WhatsAppBackend, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(backend_from_preference(&raw))
 }
 
 /// Deserialises the stored theme leniently: [`theme_from_preference`] maps
@@ -72,6 +129,7 @@ impl Default for Settings {
             welcome_done: false,
             demo_purged: false,
             theme: ThemePreference::System,
+            whatsapp_backend: WhatsAppBackend::Sidecar,
         }
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "provider-whatsapp"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chat-core = { path = "../chat-core" }
+provider-sidecar = { path = "../provider-sidecar" }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+# T-49: pinned exact. Pre-release library; the lock is the contract.
+whatsapp-rust = "=0.8.0"

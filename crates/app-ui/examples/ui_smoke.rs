@@ -13,7 +13,7 @@ use app_ui::{
     Screen, SnapScreen, attachment_retry_check, drop_paste_file, headless_spec_for,
     headless_spec_for_snap, sweep_pastes,
 };
-use chat_core::{Settings, ThemePreference};
+use chat_core::{Settings, ThemePreference, WhatsAppBackend};
 use rune::{App, Env};
 
 /// T-29 review: paste temp files live for one session (dispatch deletes them,
@@ -109,6 +109,7 @@ fn settings_roundtrip() -> Result<(), String> {
         welcome_done: true,
         demo_purged: true,
         theme: ThemePreference::Dark,
+        whatsapp_backend: WhatsAppBackend::Sidecar,
     };
     saved.save(&path)?;
     let loaded = Settings::load(&path);
@@ -116,16 +117,22 @@ fn settings_roundtrip() -> Result<(), String> {
         return Err(format!("settings roundtrip: {loaded:?} != {saved:?}"));
     }
 
-    // An unknown theme name defaults to System; the other settings survive and
-    // the file is not quarantined (T-37 review).
+    // An unknown theme name defaults to System; an unknown backend name
+    // defaults to Sidecar; the other settings survive and the file is not
+    // quarantined (T-37 review, T-49).
     std::fs::write(
         &path,
-        br#"{"notifications":false,"previews":true,"start_minimized":false,"welcome_done":true,"demo_purged":true,"theme":"HighContrast"}"#,
+        br#"{"notifications":false,"previews":true,"start_minimized":false,"welcome_done":true,"demo_purged":true,"theme":"HighContrast","whatsapp_backend":"Quantum"}"#,
     )
     .map_err(|error| error.to_string())?;
     let lenient = Settings::load(&path);
     if lenient.theme != ThemePreference::System || !lenient.previews {
         return Err(format!("unknown theme must default to System: {lenient:?}"));
+    }
+    if lenient.whatsapp_backend != WhatsAppBackend::Sidecar {
+        return Err(format!(
+            "unknown backend must default to Sidecar: {lenient:?}"
+        ));
     }
     if !path.exists() {
         return Err(String::from("unknown theme quarantined the settings file"));
