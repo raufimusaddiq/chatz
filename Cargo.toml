@@ -6,6 +6,7 @@ members = [
     "crates/provider-telegram",
     "crates/provider-sidecar",
     "crates/provider-slack",
+    "crates/provider-whatsapp",
     "crates/app-ui",
     "crates/xtask",
 ]

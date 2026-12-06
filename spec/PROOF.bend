@@ -1917,3 +1917,40 @@ def Laws.rooms_merge_provider_wins_newer():
 
 def Laws.rooms_backfill_from_messages():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-49: Native WhatsApp provider (whatsapp-rust)
+# ---------------------------------------------------------------------------
+
+def Laws.whatsapp_backend_env_native():
+  {==}
+
+def Laws.whatsapp_backend_env_sidecar():
+  {==}
+
+def Laws.whatsapp_backend_env_unknown_sidecar():
+  {==}
+
+def Laws.whatsapp_backend_stored_follows():
+  {==}
+
+def Laws.whatsapp_backend_stored_native():
+  {==}
+
+def Laws.whatsapp_backend_default_sidecar(raw):
+  {==}
+
+def Laws.wa_native_session_reuses():
+  {==}
+
+def Laws.wa_native_fresh_pairs():
+  {==}
+
+def Laws.wa_native_history_both_types():
+  {==}
+
+def Laws.wa_native_history_full_progress(progress):
+  {==}
+
+def Laws.wa_native_history_partial_not_complete():
+  {==}
