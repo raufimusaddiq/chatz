@@ -4325,6 +4325,35 @@ law motion_reduced_disables_nonessential:
   {motion_duration(1n, 0n, duration) == 0n : Nat}
 
 # ---------------------------------------------------------------------------
+# T-42: Chat micro-interactions
+# ---------------------------------------------------------------------------
+
+# The unread badge's pop replays only when the count actually changed: an
+# unchanged count keeps drawing the same element (the sequence holds its last
+# pose, no replay), a changed count mounts a new key and the pop plays. Rust
+# counterpart: app_ui::design::chat_fx::badge_replays, called from
+# app_ui::design::chat_fx::unread_badge.
+
+def badge_cmp(prev: Nat, next: Nat) -> Cmp:
+  Nat.cmp(prev, next)
+
+def badge_changed(r: Cmp) -> Bool:
+  match r:
+    case EQ{}:
+      False{}
+    case _:
+      True{}
+
+def badge_replays(prev: Nat, next: Nat) -> Bool:
+  badge_changed(badge_cmp(prev, next))
+
+law unread_badge_pop_only_on_change:
+  {badge_replays(4n, 4n) == False{} : Bool}
+
+law unread_badge_pop_on_change:
+  {badge_replays(2n, 3n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
 # T-38: Window geometry restore
 # ---------------------------------------------------------------------------
 # A persisted window rectangle is re-applied only when it fits the monitor's
