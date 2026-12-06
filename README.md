@@ -88,6 +88,10 @@ the first two and uses only the baked pair. A build without baked values still
 works for developers, and its Telegram panel says the build has no app
 credentials. See [provider-telegram](crates/provider-telegram/README.md).
 
+> **Known limitation:** archived Telegram chats are not synced yet. `grammers`
+> 0.12 `iter_dialogs` pages the main folder only; the archive (folder 1) needs a
+> separate raw `messages.getDialogs` pass.
+
 ### Release secrets
 
 `.github/workflows/release.yml` bakes these from GitHub Actions **environment**

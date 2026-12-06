@@ -94,6 +94,9 @@ one-to-one with the Bend law in `spec/LAWS.bend`:
   older messages also land in SQLite.
 - The sender map (room -> `PeerRef`) lives on the worker; the UI only holds a
   bounded command sender. No `Arc<Mutex<AppState>>`.
+- **Known limitation:** archived chats are not synced yet. `iter_dialogs` in
+  `grammers` 0.12 pages the main folder only; the archive (folder 1) is not
+  fetched until a separate raw `messages.getDialogs` pass is added.
 
 ## Session storage
 
