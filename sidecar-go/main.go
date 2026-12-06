@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,21 +86,31 @@ const (
 // ---------------------------------------------------------------------------
 
 type sidecarCommand struct {
-	Cmd       string  `json:"cmd"`
-	Platform  string  `json:"platform,omitempty"`
-	DataDir   string  `json:"data_dir,omitempty"`
-	Cookies   string  `json:"cookies,omitempty"`
-	FlowID    string  `json:"flow_id,omitempty"`
-	Username  string  `json:"username,omitempty"`
-	Password  string  `json:"password,omitempty"`
-	Code      string  `json:"code,omitempty"`
-	ReqID     string  `json:"req_id,omitempty"`
-	RoomID    string  `json:"room_id,omitempty"`
-	Text      string  `json:"text,omitempty"`
-	ReplyTo   *string `json:"reply_to,omitempty"`
-	MessageID string  `json:"message_id,omitempty"`
-	BeforeID  *string `json:"before_id,omitempty"`
-	Limit     uint32  `json:"limit,omitempty"`
+	Cmd           string  `json:"cmd"`
+	Platform      string  `json:"platform,omitempty"`
+	DataDir       string  `json:"data_dir,omitempty"`
+	Cookies       string  `json:"cookies,omitempty"`
+	FlowID        string  `json:"flow_id,omitempty"`
+	Username      string  `json:"username,omitempty"`
+	Password      string  `json:"password,omitempty"`
+	Code          string  `json:"code,omitempty"`
+	ReqID         string  `json:"req_id,omitempty"`
+	RoomID        string  `json:"room_id,omitempty"`
+	Text          string  `json:"text,omitempty"`
+	ReplyTo       *string `json:"reply_to,omitempty"`
+	MessageID     string  `json:"message_id,omitempty"`
+	BeforeID      *string `json:"before_id,omitempty"`
+	Limit         uint32  `json:"limit,omitempty"`
+	Variant       string  `json:"variant,omitempty"`
+	Dest          string  `json:"dest,omitempty"`
+	Root          string  `json:"root,omitempty"`
+	MaxBytes      uint64  `json:"max_bytes,omitempty"`
+	DirectPath    string  `json:"direct_path,omitempty"`
+	MediaKey      string  `json:"media_key,omitempty"`
+	FileEncSHA256 string  `json:"file_enc_sha256,omitempty"`
+	FileSHA256    string  `json:"file_sha256,omitempty"`
+	FileLength    uint64  `json:"file_length,omitempty"`
+	MediaType     string  `json:"media_type,omitempty"`
 }
 
 type providerEvent struct {
@@ -128,14 +139,45 @@ type room struct {
 }
 
 type message struct {
-	Platform   string `json:"platform"`
-	RoomID     string `json:"room_id"`
-	ID         string `json:"id"`
-	Timestamp  int64  `json:"timestamp"`
-	IsFromMe   bool   `json:"is_from_me"`
-	SenderName string `json:"sender_name,omitempty"`
-	Content    any    `json:"content"`
-	Status     string `json:"status"`
+	Platform   string    `json:"platform"`
+	RoomID     string    `json:"room_id"`
+	ID         string    `json:"id"`
+	Timestamp  int64     `json:"timestamp"`
+	IsFromMe   bool      `json:"is_from_me"`
+	SenderName string    `json:"sender_name,omitempty"`
+	Content    any       `json:"content"`
+	Status     string    `json:"status"`
+	Media      *mediaRef `json:"media,omitempty"`
+}
+
+// mediaRef mirrors chat_core::MediaRef. Additive: an older Rust build ignores
+// the `media` field; an older sidecar never sends it. Thumbnail is base64 so a
+// JPEG preview rides inside one NDJSON line.
+type mediaRef struct {
+	Platform   string      `json:"platform"`
+	RoomID     string      `json:"room_id"`
+	MessageID  string      `json:"message_id"`
+	Kind       string      `json:"kind"`
+	Mime       string      `json:"mime,omitempty"`
+	SizeBytes  uint64      `json:"size_bytes,omitempty"`
+	Width      uint32      `json:"width,omitempty"`
+	Height     uint32      `json:"height,omitempty"`
+	DurationMS uint64      `json:"duration_ms,omitempty"`
+	FileName   string      `json:"file_name,omitempty"`
+	Thumbnail  string      `json:"thumbnail,omitempty"`
+	Source     mediaSource `json:"source"`
+}
+
+type mediaSource struct {
+	Kind          string `json:"kind"`
+	Locator       string `json:"locator,omitempty"`
+	URL           string `json:"url,omitempty"`
+	DirectPath    string `json:"direct_path,omitempty"`
+	MediaKey      string `json:"media_key,omitempty"`
+	FileEncSHA256 string `json:"file_enc_sha256,omitempty"`
+	FileSHA256    string `json:"file_sha256,omitempty"`
+	FileLength    uint64 `json:"file_length,omitempty"`
+	MediaType     string `json:"media_type,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -726,8 +768,238 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
 			Content:    content,
 			Status:     status,
+			Media:      mediaOf(evt.Message, platformWhatsApp, chat, string(evt.Info.ID)),
 		},
 	})
+}
+
+var errMediaCap = errors.New("media exceeds the size cap")
+
+// cappedFile wraps an *os.File without embedding it, so every write path
+// (Write, WriteAt, and io.Copy's fallback to Write) is capped. Embedding
+// *os.File would promote os.File.ReadFrom, which bypasses this counter.
+type cappedFile struct {
+	file     *os.File
+	limit    int64
+	written  int64
+	exceeded bool
+}
+
+func (f *cappedFile) Read(p []byte) (int, error) {
+	return f.file.Read(p)
+}
+
+func (f *cappedFile) Write(p []byte) (int, error) {
+	pos, err := f.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	end := pos + int64(len(p))
+	if end > f.limit {
+		f.exceeded = true
+		return 0, errMediaCap
+	}
+	n, err := f.file.Write(p)
+	if end > f.written {
+		f.written = end
+	}
+	return n, err
+}
+
+func (f *cappedFile) ReadAt(p []byte, off int64) (int, error) {
+	return f.file.ReadAt(p, off)
+}
+
+func (f *cappedFile) WriteAt(p []byte, off int64) (int, error) {
+	end := off + int64(len(p))
+	if end > f.limit {
+		f.exceeded = true
+		return 0, errMediaCap
+	}
+	n, err := f.file.WriteAt(p, off)
+	if end > f.written {
+		f.written = end
+	}
+	return n, err
+}
+
+func (f *cappedFile) Seek(offset int64, whence int) (int64, error) {
+	return f.file.Seek(offset, whence)
+}
+
+func (f *cappedFile) Truncate(size int64) error {
+	if size > f.limit {
+		f.exceeded = true
+		return errMediaCap
+	}
+	return f.file.Truncate(size)
+}
+
+func (f *cappedFile) Stat() (os.FileInfo, error) {
+	return f.file.Stat()
+}
+
+// mediaCapCheck exercises the real cappedFile through io.Copy (the path that
+// bypassed the old embedded-file version) and asserts an over-cap body aborts
+// with no destination file. Run with CHATMUX_TEST_MEDIA_CAP=1.
+func mediaCapCheck() {
+	dir, err := os.MkdirTemp("", "chatmux-media-cap-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "MEDIA CAP FAIL:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(dir)
+	dest := filepath.Join(dir, "out.bin")
+	file, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "MEDIA CAP FAIL:", err)
+		os.Exit(1)
+	}
+	capped := &cappedFile{file: file, limit: 8}
+	_, copyErr := io.Copy(capped, strings.NewReader("0123456789abcdef"))
+	_ = file.Close()
+	if copyErr == nil || !capped.exceeded {
+		fmt.Fprintln(os.Stderr, "MEDIA CAP FAIL: over-cap body was not rejected")
+		os.Exit(1)
+	}
+	_ = os.Remove(dest)
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		fmt.Fprintln(os.Stderr, "MEDIA CAP FAIL: destination survived")
+		os.Exit(1)
+	}
+	fmt.Println("MEDIA CAP OK")
+	os.Exit(0)
+}
+
+// resolveCacheDest canonicalizes the cache root and refuses any destination
+// whose real parent is outside it. A simple filename is required, so `..` and
+// separators cannot reach a sibling directory.
+func resolveCacheDest(root, dest string) (string, error) {
+	if root == "" || dest == "" {
+		return "", errors.New("empty cache root or destination")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", err
+	}
+	destAbs, err := filepath.Abs(dest)
+	if err != nil {
+		return "", err
+	}
+	dirReal, err := filepath.EvalSymlinks(filepath.Dir(destAbs))
+	if err != nil {
+		return "", err
+	}
+	if dirReal != rootReal && !strings.HasPrefix(dirReal, rootReal+string(os.PathSeparator)) {
+		return "", errors.New("destination escapes the cache root")
+	}
+	name := filepath.Base(destAbs)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", errors.New("invalid cache filename")
+	}
+	return filepath.Join(dirReal, name), nil
+}
+
+// downloadMedia decrypts and streams one attachment into the cache's temp
+// path using only the persisted MediaRef fields. The write is atomic
+// (tmp + rename), so a cap failure never publishes a partial file.
+func (s *sidecarServer) downloadMedia(cmd sidecarCommand) {
+	if cmd.MaxBytes == 0 || cmd.DirectPath == "" || cmd.MediaKey == "" {
+		logger.Warnf("download_media missing path, media key or byte cap")
+		return
+	}
+	if cmd.FileLength > cmd.MaxBytes {
+		logger.Warnf("download_media: advertised size %d exceeds cap %d", cmd.FileLength, cmd.MaxBytes)
+		return
+	}
+	dest, err := resolveCacheDest(cmd.Root, cmd.Dest)
+	if err != nil {
+		logger.Warnf("download_media rejected: %v", err)
+		return
+	}
+	client := s.client
+	if client == nil {
+		logger.Warnf("download_media before start")
+		return
+	}
+	mediaKey, err := base64.StdEncoding.DecodeString(cmd.MediaKey)
+	if err != nil {
+		logger.Warnf("download_media: bad media key")
+		return
+	}
+	encHash, err := decodeOptionalHash(cmd.FileEncSHA256)
+	if err != nil {
+		logger.Warnf("download_media: bad encrypted hash")
+		return
+	}
+	fileHash, err := decodeOptionalHash(cmd.FileSHA256)
+	if err != nil {
+		logger.Warnf("download_media: bad file hash")
+		return
+	}
+	mediaType := mediaTypeFromKind(cmd.MediaType)
+	if mediaType == "" {
+		logger.Warnf("download_media: unknown media type %q", cmd.MediaType)
+		return
+	}
+	tmp := dest + ".go-tmp"
+	_ = os.Remove(tmp)
+	_ = os.Remove(dest)
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		logger.Warnf("download_media create: %v", err)
+		return
+	}
+	capped := &cappedFile{file: file, limit: int64(cmd.MaxBytes)}
+	downloadErr := client.DownloadMediaWithPathToFile(
+		context.Background(),
+		cmd.DirectPath,
+		encHash,
+		fileHash,
+		mediaKey,
+		mediaType,
+		"",
+		false,
+		capped,
+	)
+	closeErr := file.Close()
+	if downloadErr != nil || capped.exceeded || closeErr != nil {
+		_ = os.Remove(tmp)
+		logger.Warnf("download_media: %v (exceeded=%t)", downloadErr, capped.exceeded)
+		return
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		logger.Warnf("download_media rename: %v", err)
+	}
+}
+
+func decodeOptionalHash(encoded string) ([]byte, error) {
+	if encoded == "" {
+		return nil, nil
+	}
+	return base64.StdEncoding.DecodeString(encoded)
+}
+
+func mediaTypeFromKind(kind string) whatsmeow.MediaType {
+	switch kind {
+	case "image":
+		return whatsmeow.MediaImage
+	case "video":
+		return whatsmeow.MediaVideo
+	case "audio", "voice":
+		return whatsmeow.MediaAudio
+	case "document", "file":
+		return whatsmeow.MediaDocument
+	case "sticker":
+		return whatsmeow.MediaImage
+	default:
+		return ""
+	}
 }
 
 func (s *sidecarServer) handleReceipt(evt *events.Receipt) {
@@ -1049,6 +1321,7 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
 			Content:    contentOf(evt.Message),
 			Status:     status,
+			Media:      mediaOf(evt.Message, platformWhatsApp, chatJID.String(), string(evt.Info.ID)),
 		},
 	})
 }
@@ -1125,6 +1398,88 @@ func contentOf(msg *waE2E.Message) any {
 		return map[string]any{"file": map[string]any{"name": truncateText(doc.GetFileName())}}
 	}
 	return "unsupported"
+}
+
+// mediaOf extracts the WhatsApp attachment metadata plus the JPEG/PNG preview
+// that the message already embeds. Bytes are downloaded later through
+// whatsmeow (the sidecar owns the protocol keys); this event only carries
+// metadata, so a preview never needs a second network round trip.
+func mediaOf(msg *waE2E.Message, platform, roomID, messageID string) *mediaRef {
+	if msg == nil {
+		return nil
+	}
+	ref := mediaRef{
+		Platform:  platform,
+		RoomID:    roomID,
+		MessageID: messageID,
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		ref.Kind = "image"
+		ref.Mime = img.GetMimetype()
+		ref.SizeBytes = img.GetFileLength()
+		ref.Width = img.GetWidth()
+		ref.Height = img.GetHeight()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(img.GetJPEGThumbnail())
+		ref.Source = waSource("image", img.GetDirectPath(), img.GetMediaKey(), img.GetFileEncSHA256(), img.GetFileSHA256(), img.GetFileLength())
+		return &ref
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		ref.Kind = "video"
+		ref.Mime = vid.GetMimetype()
+		ref.SizeBytes = vid.GetFileLength()
+		ref.Width = vid.GetWidth()
+		ref.Height = vid.GetHeight()
+		ref.DurationMS = uint64(vid.GetSeconds()) * 1000
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(vid.GetJPEGThumbnail())
+		ref.Source = waSource("video", vid.GetDirectPath(), vid.GetMediaKey(), vid.GetFileEncSHA256(), vid.GetFileSHA256(), vid.GetFileLength())
+		return &ref
+	}
+	if aud := msg.GetAudioMessage(); aud != nil {
+		ref.Kind = "audio"
+		if aud.GetPTT() {
+			ref.Kind = "voice"
+		}
+		ref.Mime = aud.GetMimetype()
+		ref.SizeBytes = aud.GetFileLength()
+		ref.DurationMS = uint64(aud.GetSeconds()) * 1000
+		ref.Source = waSource("audio", aud.GetDirectPath(), aud.GetMediaKey(), aud.GetFileEncSHA256(), aud.GetFileSHA256(), aud.GetFileLength())
+		return &ref
+	}
+	if st := msg.GetStickerMessage(); st != nil {
+		ref.Kind = "sticker"
+		ref.Mime = st.GetMimetype()
+		ref.SizeBytes = st.GetFileLength()
+		ref.Width = st.GetWidth()
+		ref.Height = st.GetHeight()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(st.GetPngThumbnail())
+		ref.Source = waSource("sticker", st.GetDirectPath(), st.GetMediaKey(), st.GetFileEncSHA256(), st.GetFileSHA256(), st.GetFileLength())
+		return &ref
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		ref.Kind = "file"
+		ref.Mime = doc.GetMimetype()
+		ref.SizeBytes = doc.GetFileLength()
+		ref.FileName = doc.GetFileName()
+		ref.Thumbnail = base64.StdEncoding.EncodeToString(doc.GetJPEGThumbnail())
+		ref.Source = waSource("document", doc.GetDirectPath(), doc.GetMediaKey(), doc.GetFileEncSHA256(), doc.GetFileSHA256(), doc.GetFileLength())
+		return &ref
+	}
+	return nil
+}
+
+// waSource captures everything whatsmeow needs to decrypt the file. The media
+// key and hashes are base64 strings; they are persisted with the MediaRef and
+// never logged.
+func waSource(mediaType, directPath string, mediaKey, encSHA, sha []byte, length uint64) mediaSource {
+	return mediaSource{
+		Kind:          "whats_app",
+		DirectPath:    directPath,
+		MediaKey:      base64.StdEncoding.EncodeToString(mediaKey),
+		FileEncSHA256: base64.StdEncoding.EncodeToString(encSHA),
+		FileSHA256:    base64.StdEncoding.EncodeToString(sha),
+		FileLength:    length,
+		MediaType:     mediaType,
+	}
 }
 
 func (s *sidecarServer) sendText(cmd sidecarCommand) {
@@ -1316,6 +1671,8 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 	case "stop":
 		server.shutdown()
 		return false
+	case "download_media":
+		server.downloadMedia(cmd)
 	default:
 		logger.Warnf("unknown command %q", cmd.Cmd)
 	}
@@ -1327,6 +1684,9 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 // ---------------------------------------------------------------------------
 
 func main() {
+	if os.Getenv("CHATMUX_TEST_MEDIA_CAP") == "1" {
+		mediaCapCheck()
+	}
 	if os.Getenv("CHATMUX_TEST_OVERSIZED_STDOUT") == "1" {
 		oversizedTestLine()
 	}

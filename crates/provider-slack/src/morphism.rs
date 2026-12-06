@@ -17,13 +17,14 @@ use tokio::sync::mpsc;
 
 use crate::{
     CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackSocketAction,
-    SlackSocketError, SlackTransport, slack_error_class, slack_socket_error_class,
+    SlackSocketError, SlackTransport, media, slack_error_class, slack_socket_error_class,
 };
 
 /// Socket Mode listener type for the Hyper connector.
 type SlackSocketListener = SlackClientSocketModeListener<SlackClientHyperHttpsConnector>;
 
 /// Everything the socket layer can hand back to `run_with`.
+#[allow(clippy::large_enum_variant)]
 enum TransportSignal {
     Message(UnifiedMessage),
     Failed(SlackError),
@@ -424,20 +425,25 @@ fn event_message(
         .as_ref()
         .and_then(|content| content.text.clone())
         .unwrap_or_default();
+    let files = event.content.as_ref().and_then(|content| content.files.as_deref());
     let is_from_me = sender_is_me(
         event.sender.user.as_ref().map(|user| user.0.as_str()),
         event.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
         self_user,
         self_bot,
     );
-    Some(UnifiedMessage::new(
+    let room = RoomId::new(channel.0.clone());
+    let id = MessageId::new(timestamp.clone());
+    let mut unified = UnifiedMessage::new(
         Platform::Slack,
-        RoomId::new(channel.0.clone()),
-        MessageId::new(timestamp.clone()),
+        room.clone(),
+        id.clone(),
         slack_ts_millis(&timestamp),
         is_from_me,
         text_content(text),
-    ))
+    );
+    unified.set_media(media::media_ref(Platform::Slack, &room, &id, files));
+    Some(unified)
 }
 
 fn history_message(
@@ -448,20 +454,24 @@ fn history_message(
 ) -> Option<UnifiedMessage> {
     let timestamp = message.origin.ts.0.clone();
     let text = message.content.text.clone().unwrap_or_default();
+    let files = message.content.files.as_deref();
     let is_from_me = sender_is_me(
         message.sender.user.as_ref().map(|user| user.0.as_str()),
         message.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
         self_user,
         self_bot,
     );
-    Some(UnifiedMessage::new(
+    let id = MessageId::new(timestamp.clone());
+    let mut unified = UnifiedMessage::new(
         Platform::Slack,
         room.clone(),
-        MessageId::new(timestamp.clone()),
+        id.clone(),
         slack_ts_millis(&timestamp),
         is_from_me,
         text_content(text),
-    ))
+    );
+    unified.set_media(media::media_ref(Platform::Slack, room, &id, files));
+    Some(unified)
 }
 
 fn sender_is_me(

@@ -8,6 +8,7 @@
 //! \`ConnectedToken\` (L4). Session data and API credentials live in the app data
 //! directory, never in the repository.
 
+pub mod media;
 pub mod session;
 
 use crate::session::FileSession;
@@ -981,6 +982,7 @@ fn typing_event(
 }
 
 fn message_event(message: &Message) -> Option<ProviderEvent> {
+    media::remember(message);
     let room_id = RoomId::new(message.peer_id().to_string());
     let id = MessageId::new(message.id().to_string());
     let timestamp = message.date().as_millisecond();
@@ -998,6 +1000,7 @@ fn message_event(message: &Message) -> Option<ProviderEvent> {
         outgoing,
         content,
     );
+    unified.set_media(media::media_ref(message));
     if outgoing {
         // Telegram accepted the send; delivery/read arrive as receipt updates.
         unified.advance_status(MessageStatus::Sent);

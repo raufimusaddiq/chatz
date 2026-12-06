@@ -33,6 +33,7 @@
 pub mod binary;
 pub mod cookies;
 pub mod ipc;
+pub mod media;
 
 #[cfg(target_os = "linux")]
 mod linux_job;

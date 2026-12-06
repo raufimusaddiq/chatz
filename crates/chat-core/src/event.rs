@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::media::{MediaRef, MediaVariant};
 use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
 
 /// Which way a loaded page moves the RAM window.
@@ -109,6 +110,13 @@ pub enum ProviderEvent {
     MessageReceived {
         message: UnifiedMessage,
     },
+    /// Media metadata for a message. Separate from `MessageContent` so T-31 can
+    /// evolve media without changing the message payload. The reducer ignores
+    /// it (nothing is unread); the store persists it keyed by
+    /// `(platform, message_id)`.
+    MediaUpserted {
+        media: MediaRef,
+    },
     MessageStatusUpdated {
         platform: Platform,
         room_id: RoomId,
@@ -170,6 +178,7 @@ impl ProviderEvent {
             | Self::SyncProgress { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
+            Self::MediaUpserted { media } => media.platform,
         }
     }
 }
@@ -326,6 +335,27 @@ pub enum SidecarCommand {
         room_id: RoomId,
         before_id: Option<MessageId>,
         limit: u32,
+    },
+    /// T-32: ask the sidecar to download one attachment into `dest`. The sidecar
+    /// writes `dest` atomically when the bytes are complete; the media worker
+    /// polls it. Decryption stays inside whatsmeow/messagix, so no key material
+    /// crosses the IPC boundary.
+    DownloadMedia {
+        platform: Platform,
+        message_id: MessageId,
+        variant: MediaVariant,
+        dest: String,
+        /// The cache root; the sidecar refuses a `dest` outside it.
+        root: String,
+        /// Per-kind byte cap; the sidecar aborts past it.
+        max_bytes: u64,
+        /// WhatsApp downloadable fields (persisted with the media ref).
+        direct_path: String,
+        media_key: String,
+        file_enc_sha256: String,
+        file_sha256: String,
+        file_length: u64,
+        media_type: String,
     },
     Stop,
 }

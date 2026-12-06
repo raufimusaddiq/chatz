@@ -3634,3 +3634,276 @@ law seed_purge_skipped_when_done:
 law seed_purge_skipped_in_debug:
   for demo_purged: Bool
   {seed_purge_needed(demo_purged, True{}) == False{} : Bool}
+
+# ===========================================================================
+# Media backend (T-32). Rust mirror: crates/chat-core/src/media.rs.
+# ===========================================================================
+
+type MediaState is Data:
+  MediaNotDownloaded{}
+  MediaDownloading{}
+  MediaReady{}
+  MediaFailed{}
+
+type MediaEvent is Data:
+  MediaRequest{}
+  MediaDuplicate{}
+  MediaComplete{}
+  MediaError{}
+  MediaCancel{}
+  MediaRetry{}
+
+# One duplicate request while downloading stays Downloading: it can never start
+# a second transfer. Retry is the only edge from Failed back to Downloading.
+def media_next(state: MediaState, event: MediaEvent) -> MediaState:
+  match state:
+    case MediaNotDownloaded{}:
+      match event:
+        case MediaRequest{}:
+          MediaDownloading{}
+        case _:
+          MediaNotDownloaded{}
+    case MediaDownloading{}:
+      match event:
+        case MediaComplete{}:
+          MediaReady{}
+        case MediaError{}:
+          MediaFailed{}
+        case MediaCancel{}:
+          MediaNotDownloaded{}
+        case _:
+          MediaDownloading{}
+    case MediaReady{}:
+      MediaReady{}
+    case MediaFailed{}:
+      match event:
+        case MediaRetry{}:
+          MediaDownloading{}
+        case _:
+          MediaFailed{}
+
+def media_retry(state: MediaState) -> MediaState:
+  match state:
+    case MediaFailed{}:
+      MediaDownloading{}
+    case _:
+      state
+
+law media_download_request_starts:
+  {media_next(MediaNotDownloaded{}, MediaRequest{}) == MediaDownloading{} : MediaState}
+
+law media_download_duplicate_keeps:
+  {media_next(MediaDownloading{}, MediaDuplicate{}) == MediaDownloading{} : MediaState}
+
+law media_download_complete_ready:
+  {media_next(MediaDownloading{}, MediaComplete{}) == MediaReady{} : MediaState}
+
+law media_download_error_failed:
+  {media_next(MediaDownloading{}, MediaError{}) == MediaFailed{} : MediaState}
+
+law media_download_cancel_resets:
+  {media_next(MediaDownloading{}, MediaCancel{}) == MediaNotDownloaded{} : MediaState}
+
+law media_download_ready_terminal:
+  for event: MediaEvent
+  {media_next(MediaReady{}, event) == MediaReady{} : MediaState}
+
+law media_download_retry_only_failed:
+  for state: MediaState
+  {media_next(state, MediaRetry{}) == media_retry(state) : MediaState}
+
+type MediaCache is Data:
+  MkMediaCache{total: Nat, cap: Nat, evictable: Nat}
+
+def cache_cmp(total: Nat, cap: Nat) -> Cmp:
+  Nat.cmp(total, cap)
+
+def cache_within_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case EQ{}:
+      True{}
+    case GT{}:
+      False{}
+
+def cache_within(plan: MediaCache) -> Bool:
+  match plan:
+    case MkMediaCache{total, cap, evictable}:
+      cache_within_cmp(cache_cmp(total, cap))
+
+def entry_evictable(pins: Nat, downloading: Bool) -> Bool:
+  match pins:
+    case 0n:
+      match downloading:
+        case False{}:
+          True{}
+        case True{}:
+          False{}
+    case _:
+      False{}
+
+# An entry is (id, last-access stamp). The victim is the smaller stamp.
+type LruEntry is Data:
+  MkLruEntry{id: Nat, stamp: Nat}
+
+def lru_choose(r: Cmp, older_id: Nat, newer_id: Nat) -> Nat:
+  match r:
+    case LT{}:
+      older_id
+    case EQ{}:
+      older_id
+    case GT{}:
+      newer_id
+
+def lru_pick(a: LruEntry, b: LruEntry) -> Nat:
+  match a:
+    case MkLruEntry{id_a, stamp_a}:
+      match b:
+        case MkLruEntry{id_b, stamp_b}:
+          lru_choose(Nat.cmp(stamp_a, stamp_b), id_a, id_b)
+
+law media_cache_cap_holds:
+  {cache_within(MkMediaCache{3n, 3n, 0n}) == True{} : Bool}
+
+law media_cache_pinned_not_evicted:
+  {entry_evictable(1n, False{}) == False{} : Bool}
+
+law media_cache_downloading_not_evicted:
+  {entry_evictable(0n, True{}) == False{} : Bool}
+
+# A cache hit is Ready only when the file is present. A missing file restarts
+# the transfer instead of reporting a false Ready.
+type CacheHit is Data:
+  CachePresent{}
+  CacheMissing{}
+
+def cache_ready_state(hit: CacheHit) -> MediaState:
+  match hit:
+    case CachePresent{}:
+      MediaReady{}
+    case CacheMissing{}:
+      MediaDownloading{}
+
+law media_cache_ready_requires_file:
+  {cache_ready_state(CachePresent{}) == MediaReady{} : MediaState}
+
+law media_cache_missing_restarts:
+  {cache_ready_state(CacheMissing{}) == MediaDownloading{} : MediaState}
+
+law media_cache_lru_oldest:
+  {lru_pick(MkLruEntry{1n, 3n}, MkLruEntry{2n, 7n}) == 1n : Nat}
+
+# A cache path is one hash segment under the root. The remote name contributes
+# no segment, so a traversal name can never make the path escape.
+type MediaPath is Data:
+  MkMediaPath{hash: Nat, segments: Nat, traversal: Bool}
+
+def media_inside(p: MediaPath) -> Bool:
+  match p:
+    case MkMediaPath{hash, segments, traversal}:
+      match segments:
+        case 0n:
+          False{}
+        case 1n+p:
+          match traversal:
+            case True{}:
+              False{}
+            case False{}:
+              True{}
+
+# The naive model would turn the remote name into path segments; a hostile
+# name has a parent segment and escapes.
+def remote_shape(hostile: Bool) -> MediaPath:
+  match hostile:
+    case True{}:
+      MkMediaPath{7n, 2n, True{}}
+    case False{}:
+      MkMediaPath{7n, 1n, False{}}
+
+# Only the hash contributes a segment; the remote name is consumed and dropped.
+def path_from_remote(hostile: Bool) -> MediaPath:
+  match hostile:
+    case True{}:
+      MkMediaPath{7n, 1n, False{}}
+    case False{}:
+      MkMediaPath{7n, 1n, False{}}
+
+law media_path_inside_root:
+  {media_inside(MkMediaPath{7n, 1n, False{}}) == True{} : Bool}
+
+law media_path_filename_ignored:
+  for hostile: Bool
+  {media_inside(path_from_remote(hostile)) == True{} : Bool}
+
+law media_path_naive_would_escape:
+  {media_inside(remote_shape(True{})) == False{} : Bool}
+
+# Only an extension from the allowlist may be opened. Unknown -> .bin -> refuse.
+def open_allowed(known: Bool) -> Bool:
+  match known:
+    case True{}:
+      True{}
+    case False{}:
+      False{}
+
+law media_open_allowlisted_opens:
+  {open_allowed(True{}) == True{} : Bool}
+
+law media_open_unknown_refused:
+  {open_allowed(False{}) == False{} : Bool}
+
+# Slack private files: the Authorization header is only added for an allowed
+# host. Anything else (and every redirect target) is refused.
+type SlackHost is Data:
+  SlackAllowed{}
+  SlackEvil{}
+
+def slack_host_ok(host: SlackHost) -> Bool:
+  match host:
+    case SlackAllowed{}:
+      True{}
+    case SlackEvil{}:
+      False{}
+
+law slack_token_host_allowlist:
+  {slack_host_ok(SlackEvil{}) == False{} : Bool}
+
+law slack_token_host_allowed:
+  {slack_host_ok(SlackAllowed{}) == True{} : Bool}
+
+type MediaKind is Data:
+  MKImage{}
+  MKSticker{}
+  MKVideo{}
+  MKVoice{}
+  MKAudio{}
+  MKFile{}
+
+def autodl_default(kind: MediaKind) -> Bool:
+  match kind:
+    case MKImage{}:
+      True{}
+    case MKSticker{}:
+      True{}
+    case _:
+      False{}
+
+def autodl_choose(default: Bool, has_override: Bool, override: Bool) -> Bool:
+  match has_override:
+    case True{}:
+      override
+    case False{}:
+      default
+
+law media_autodl_images_on:
+  {autodl_default(MKImage{}) == True{} : Bool}
+
+law media_autodl_video_off:
+  {autodl_default(MKVideo{}) == False{} : Bool}
+
+law media_autodl_file_off:
+  {autodl_default(MKFile{}) == False{} : Bool}
+
+law media_autodl_override_wins:
+  {autodl_choose(False{}, True{}, True{}) == True{} : Bool}
