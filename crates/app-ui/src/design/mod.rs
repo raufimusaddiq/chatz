@@ -3,4 +3,5 @@
 pub mod avatar;
 pub mod gallery;
 pub mod icons;
+pub mod motion;
 pub mod theme;
