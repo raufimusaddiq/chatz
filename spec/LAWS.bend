@@ -4811,3 +4811,113 @@ law toast_queue_bounded:
 
 law toast_errors_persist:
   {auto_closes(True{}) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-44: Accessibility and keyboard focus
+# ---------------------------------------------------------------------------
+
+# Roving focus over a list (room list, message list): one row holds focus at
+# a time; Up/Down step by one row and stop at the ends (a `list` group never
+# wraps), Home/End jump to the ends. Rust counterparts:
+# app_ui::design::a11y::nav_target, called from ::roving_target.
+
+type RovingRow is Data:
+  First{}
+  Middle{}
+  Last{}
+
+type RovingKey is Data:
+  Up{}
+  Down{}
+  Home{}
+  End{}
+
+def roving_move(key: RovingKey, at: RovingRow) -> RovingRow:
+  match key:
+    case Home{}:
+      First{}
+    case End{}:
+      Last{}
+    case Down{}:
+      match at:
+        case First{}:
+          Middle{}
+        case Middle{}:
+          Last{}
+        case Last{}:
+          Last{}
+    case Up{}:
+      match at:
+        case First{}:
+          First{}
+        case Middle{}:
+          First{}
+        case Last{}:
+          Middle{}
+
+law focus_order_roving_stop:
+  {roving_move(Down{}, Last{}) == Last{} : RovingRow}
+
+law focus_order_roving_step:
+  {roving_move(Down{}, First{}) == Middle{} : RovingRow}
+
+law focus_order_roving_home:
+  {roving_move(Home{}, Last{}) == First{} : RovingRow}
+
+law focus_order_roving_end:
+  {roving_move(End{}, First{}) == Last{} : RovingRow}
+
+# An overlay (modal) traps focus while it is mounted and hands focus back to
+# the control that opened it when it closes. Rust counterparts:
+# app_ui::design::a11y::overlay_focus, called from ::focus_overlay.
+
+type OverlayFocus is Data:
+  Inside{}
+  Trigger{id: Nat}
+
+def overlay_focus(open: Bool, trigger: Nat) -> OverlayFocus:
+  match open:
+    case True{}:
+      Inside{}
+    case False{}:
+      Trigger{trigger}
+
+law focus_order_trap_while_open:
+  for trigger: Nat
+  {overlay_focus(True{}, trigger) == Inside{} : OverlayFocus}
+
+law focus_order_return_on_close:
+  for trigger: Nat
+  {overlay_focus(False{}, trigger) == Trigger{trigger} : OverlayFocus}
+
+# The Settings text zoom is a percentage clamped to 90..=150: a stored or
+# typed value outside the band can never take effect. Rust counterparts:
+# app_ui::design::a11y::clamp_zoom, called from ::scaled_size.
+
+def zoom_high(r: Cmp, +zoom: Nat) -> Nat:
+  match r:
+    case GT{}:
+      150n
+    case _:
+      zoom
+
+def zoom_low(r: Cmp, +zoom: Nat) -> Nat:
+  match r:
+    case LT{}:
+      90n
+    case EQ{}:
+      90n
+    case GT{}:
+      zoom_high(Nat.cmp(zoom, 150n), zoom)
+
+def clamp_zoom(+zoom: Nat) -> Nat:
+  zoom_low(Nat.cmp(zoom, 90n), zoom)
+
+law text_zoom_floor:
+  {clamp_zoom(50n) == 90n : Nat}
+
+law text_zoom_band:
+  {clamp_zoom(120n) == 120n : Nat}
+
+law text_zoom_cap:
+  {clamp_zoom(200n) == 150n : Nat}

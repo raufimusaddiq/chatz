@@ -2,6 +2,7 @@
 //! `lib.rs` carries only the single `pub mod design;` line; screens integrate
 //! these later.
 
+pub mod a11y;
 pub mod avatar;
 pub mod controls;
 pub mod feedback;

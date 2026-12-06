@@ -1848,3 +1848,34 @@ def Laws.toast_queue_bounded():
 
 def Laws.toast_errors_persist():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-44: Accessibility and keyboard focus
+# ---------------------------------------------------------------------------
+
+def Laws.focus_order_roving_stop():
+  {==}
+
+def Laws.focus_order_roving_step():
+  {==}
+
+def Laws.focus_order_roving_home():
+  {==}
+
+def Laws.focus_order_roving_end():
+  {==}
+
+def Laws.focus_order_trap_while_open(trigger):
+  {==}
+
+def Laws.focus_order_return_on_close(trigger):
+  {==}
+
+def Laws.text_zoom_floor():
+  {==}
+
+def Laws.text_zoom_band():
+  {==}
+
+def Laws.text_zoom_cap():
+  {==}
