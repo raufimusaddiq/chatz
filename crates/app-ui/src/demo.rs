@@ -16,6 +16,8 @@ use chat_core::{
 /// Fixed clock anchor passed by the caller; the newest demo message lands an
 /// hour before `now` so relative times read naturally (today, this week, older).
 const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
+const DAY_MS: i64 = 86_400_000;
 
 enum Body {
     Text(&'static str),
@@ -103,6 +105,10 @@ static ROOMS: &[DemoRoom] = &[
             ),
             me("Perfect. macOS signing is next on my list."),
             them("Mara", "Great, see you in a minute."),
+            them(
+                "Mara",
+                "Heads up before the call: the full release checklist with every artifact link now lives at https://internal.example.com/chatmux/releases/2026-12-06/windows-installer-and-macos-signing/checklist.md so nobody has to dig through the pinned thread again.",
+            ),
         ],
     },
     DemoRoom {
@@ -547,8 +553,21 @@ pub(crate) fn seed_state(now: i64) -> AppState {
                 name: room.name.to_owned(),
             },
         });
+        let mut last_timestamp = None;
         for (msg_index, msg) in room.msgs.iter().enumerate() {
-            let offset = (room_index as i64) * 6 * HOUR_MS + (msg_index as i64) * 7 * 60_000;
+            // tg-team spans yesterday and today (date separators) with a tight
+            // same-sender pair (grouping) and ends on a long message + URL
+            // (wrapping). Other rooms fan out for a varied inbox.
+            let timestamp = if room.id == "tg-team" {
+                let day: i64 = if msg_index < 4 { 1 } else { 0 };
+                now.saturating_sub(day.saturating_mul(DAY_MS))
+                    .saturating_sub((90 - (msg_index as i64) * 4).saturating_mul(MINUTE_MS))
+            } else {
+                let room_offset =
+                    (ROOMS.len().saturating_sub(1) as i64 - room_index as i64) * 6 * HOUR_MS;
+                base.saturating_add(room_offset)
+                    .saturating_add((msg_index as i64) * 7 * MINUTE_MS)
+            };
             let content = match &msg.body {
                 Body::Text(text) => MessageContent::Text((*text).to_owned()),
                 Body::Image(url) => MessageContent::Image {
@@ -556,6 +575,7 @@ pub(crate) fn seed_state(now: i64) -> AppState {
                 },
                 Body::File(name) => MessageContent::File {
                     name: (*name).to_owned(),
+                    size: 0,
                 },
             };
             let id = MessageId::new(format!("demo-{}-{msg_index}", room.id));
@@ -563,10 +583,11 @@ pub(crate) fn seed_state(now: i64) -> AppState {
                 room.platform,
                 RoomId::new(room.id),
                 id.clone(),
-                base.saturating_add(offset),
+                timestamp,
                 msg.from_me,
                 content,
             );
+            last_timestamp = Some(timestamp);
             if !msg.from_me {
                 message.set_sender_name(Some(msg.sender.to_owned()));
             }
@@ -589,10 +610,6 @@ pub(crate) fn seed_state(now: i64) -> AppState {
             .rev()
             .take_while(|msg| !msg.from_me)
             .count() as u32;
-        let last_timestamp = room.msgs.len().checked_sub(1).map(|last| {
-            let offset = (room_index as i64) * 6 * HOUR_MS + (last as i64) * 7 * 60_000;
-            base.saturating_add(offset)
-        });
         app.reduce(ProviderEvent::DialogUpserted {
             platform: room.platform,
             room_id: RoomId::new(room.id),

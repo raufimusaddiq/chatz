@@ -139,14 +139,39 @@ def Laws.order_arrival_independent():
 def Laws.order_arrival_tiebreak():
   {==}
 
-# Unified inbox ordering: pinned first, then newest (timestamp, id) first.
-def Laws.inbox_pinned_first(ka, kb):
+# Unified inbox ordering: pinned first, then newest, then (platform, room id).
+def Laws.inbox_pinned_first(ta, tb, pla, plb, ra, rb):
   {==}
 
 def Laws.inbox_newest_first():
   {==}
 
+def Laws.inbox_platform_tiebreak():
+  {==}
+
 def Laws.inbox_id_tiebreak():
+  {==}
+
+# Conversation view: bubble grouping and date separators (T-28).
+def Laws.group_same_within_five():
+  {==}
+
+def Laws.group_exactly_five_continues():
+  {==}
+
+def Laws.group_over_five_breaks():
+  {==}
+
+def Laws.group_sender_change_breaks():
+  {==}
+
+def Laws.date_separator_first(day):
+  {==}
+
+def Laws.date_separator_same_day():
+  {==}
+
+def Laws.date_separator_new_day():
   {==}
 
 # ---------------------------------------------------------------------------

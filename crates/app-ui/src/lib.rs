@@ -15,14 +15,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
+
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, ChatProvider, FetchOutcome, HistoryShift,
     MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room,
     RoomId, SEARCH_PAGE_MAX, Settings, Store, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, inbox_cmp,
-    is_live_message, notifications_allowed, notify_decision, notify_on_new_row,
-    own_message_while_shifted, platform_status, seed_purge_needed, toast_body, toast_preview,
-    window_capacity,
+    burst_summary, date_separator, exhausted_after_fetch, fetch_clears_guard, group_continues,
+    history_fetch_allowed, inbox_cmp, is_live_message, notifications_allowed, notify_decision,
+    notify_on_new_row, own_message_while_shifted, platform_status, seed_purge_needed, toast_body,
+    toast_preview, window_capacity,
 };
 use provider_sidecar::{
     InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
@@ -33,8 +35,8 @@ use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramP
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, Taskbar, TextEdit, TextStyle, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
+    AppSpec, Cx, El, GrowthSpec, ScrollSpec, Span, SystemMaterial, Taskbar, TextEdit, TextStyle,
+    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
     text_input,
 };
 use tokio::sync::mpsc;
@@ -54,9 +56,6 @@ const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Live search runs this long after the last keystroke.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
-
-/// One day in milliseconds, for relative timestamps.
-const DAY_MS: i64 = 86_400_000;
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
 /// one thing (T-16, BLUEPRINT 8C.4). `provider-sidecar` extracts and
@@ -145,6 +144,12 @@ pub struct Ui {
     last_unread: u32,
     /// Message a search result jumped to, highlighted in the chat.
     highlight: Option<MessageId>,
+    /// First unread message captured when the room was opened, for the
+    /// "New messages" divider. The badge itself is cleared by `RoomOpened`.
+    first_unread: Option<MessageId>,
+    /// In-chat search box, toggled from the conversation header.
+    chat_search: TextEdit,
+    chat_search_open: bool,
     /// Room whose top visible row asked for an older page; loaded by `poll`
     /// off the render path so SQLite never blocks a frame.
     history_wanted: Option<(Platform, RoomId)>,
@@ -320,8 +325,16 @@ fn headless_init() -> Ui {
         .find(|room| room.platform == Platform::Telegram && room.id.as_str() == "tg-team")
         .or_else(|| app.rooms().find(|room| room.platform == Platform::Telegram))
         .map(|room| (room.platform, room.id.clone()));
+    let mut first_unread = None;
     if let Some((platform, room_id)) = selected.as_ref() {
-        // The open room is read, exactly like a click does.
+        // The open room is read, exactly like a click does. Keep the first
+        // unread id so the conversation can draw its "New messages" divider.
+        let unread = app.unread_count(*platform, room_id);
+        if unread > 0 {
+            first_unread = app
+                .room(*platform, room_id)
+                .and_then(|state| first_unread_message(state, unread));
+        }
         app.reduce(AppAction::RoomOpened {
             platform: *platform,
             room_id: room_id.clone(),
@@ -371,6 +384,9 @@ fn headless_init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        first_unread,
+        chat_search: TextEdit::new(""),
+        chat_search_open: false,
         history_wanted: None,
         history_next_wanted: None,
         history_older_in_flight: BTreeSet::new(),
@@ -687,7 +703,9 @@ fn notify_incoming(app: &AppState, settings: Settings, message: &UnifiedMessage)
     let body = match message.content() {
         MessageContent::Text(text) => text.clone(),
         MessageContent::Image { .. } => String::from("[image]"),
-        MessageContent::File { name } => format!("[file {name}]"),
+        MessageContent::File { name, .. } => format!("[file {name}]"),
+        MessageContent::Sticker { .. } => String::from("[sticker]"),
+        MessageContent::Voice { .. } => String::from("[voice message]"),
         MessageContent::Unsupported => String::from("New message"),
     };
     // Only the sender and a stripped, capped preview ever reach the toast.
@@ -792,6 +810,9 @@ fn init() -> Ui {
         tray: None,
         last_unread: 0,
         highlight: None,
+        first_unread: None,
+        chat_search: TextEdit::new(""),
+        chat_search_open: false,
         history_wanted: None,
         history_next_wanted: None,
         history_older_in_flight: BTreeSet::new(),
@@ -1125,6 +1146,17 @@ fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     }
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
+    // Capture the first unread id before RoomOpened resets the badge.
+    let unread = s.app.unread_count(platform, &room_id);
+    s.first_unread = if unread > 0 {
+        s.app
+            .room(platform, &room_id)
+            .and_then(|state| first_unread_message(state, unread))
+    } else {
+        None
+    };
+    s.chat_search = TextEdit::new("");
+    s.chat_search_open = false;
     s.app.reduce(AppAction::RoomOpened {
         platform,
         room_id: room_id.clone(),
@@ -1428,6 +1460,14 @@ fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> 
         .map(|room| (room.platform, room.id.clone()))
 }
 
+/// The first message that was unread at open time: `unread` messages back from
+/// the end of the current window.
+fn first_unread_message(state: &chat_core::RoomState, unread: u32) -> Option<MessageId> {
+    let messages: Vec<&UnifiedMessage> = state.messages().collect();
+    let offset = messages.len().saturating_sub(unread as usize);
+    messages.get(offset).map(|message| message.id().clone())
+}
+
 // ---------------------------------------------------------------------------
 // Render: immutable borrow only
 // ---------------------------------------------------------------------------
@@ -1435,13 +1475,13 @@ fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> 
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let t = tok::theme(cx.system_dark());
     match s.screen {
-        Screen::Main => main_view(s, t),
+        Screen::Main => main_view(s, cx, t),
         Screen::Welcome => welcome_view(s, t),
         Screen::Settings => settings_view(s, t),
     }
 }
 
-fn main_view(s: &Ui, t: Theme) -> El {
+fn main_view(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
     let mut root = col()
         .key("root")
         .w_full()
@@ -1474,7 +1514,7 @@ fn main_view(s: &Ui, t: Theme) -> El {
             .child(el().w(1.0).h_full().fill(t.separator))
             .child(room_list(s, t))
             .child(el().w(1.0).h_full().fill(t.separator))
-            .child(chat_area(s, t)),
+            .child(chat_area(s, cx, t)),
     )
 }
 
@@ -2368,7 +2408,6 @@ fn platform_unread(app: &AppState, platform: Platform) -> u32 {
 struct InboxEntry {
     room: Room,
     last_ts: i64,
-    last_id: String,
     preview: String,
     unread: u32,
     pinned: bool,
@@ -2385,18 +2424,13 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
                 .app
                 .room(room.platform, &room.id)
                 .and_then(|state| state.messages().last());
-            let (last_ts, last_id, preview) = match last {
-                Some(message) => (
-                    message.timestamp(),
-                    message.id().to_string(),
-                    room_preview(message),
-                ),
-                None => (i64::MIN, String::new(), String::from("No messages yet")),
+            let (last_ts, preview) = match last {
+                Some(message) => (message.timestamp(), room_preview(message)),
+                None => (i64::MIN, String::from("No messages yet")),
             };
             InboxEntry {
                 room: room.clone(),
                 last_ts,
-                last_id,
                 preview,
                 unread: s.app.unread_count(room.platform, &room.id),
                 pinned: s.pinned_rooms.contains(&(room.platform, room.id.clone())),
@@ -2404,15 +2438,17 @@ fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
             }
         })
         .collect();
-    // LAW: inbox_pinned_first / inbox_newest_first / inbox_id_tiebreak
+    // LAW: inbox_pinned_first / inbox_newest_first / inbox_platform_tiebreak / inbox_id_tiebreak
     entries.sort_by(|a, b| {
         inbox_cmp(
             a.pinned,
             a.last_ts,
-            &a.last_id,
+            a.room.platform,
+            a.room.id.as_str(),
             b.pinned,
             b.last_ts,
-            &b.last_id,
+            b.room.platform,
+            b.room.id.as_str(),
         )
     });
     entries
@@ -2940,45 +2976,89 @@ fn room_preview(message: &UnifiedMessage) -> String {
     }
 }
 
-/// HH:mm today, weekday within the last week, date older. UTC, because the
-/// core has no timezone database; local time is a later upgrade.
-fn relative_time(timestamp: i64, now: i64) -> String {
-    if timestamp == i64::MIN {
-        return String::new();
+/// Local wall-clock view of a Unix millisecond timestamp. `None` for the
+/// `i64::MIN` sentinel and any value outside `chrono`'s range.
+fn local_dt(timestamp: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(timestamp).single()
+}
+
+/// Days since the Common Era, in the user's local time zone, so `Today` and
+/// `Yesterday` flip at local midnight rather than at UTC midnight.
+fn local_day(timestamp: i64) -> Option<i64> {
+    local_dt(timestamp).map(|dt| i64::from(dt.date_naive().num_days_from_ce()))
+}
+
+fn clock_time(timestamp: i64) -> String {
+    local_dt(timestamp).map_or_else(String::new, |dt| {
+        format!("{:02}:{:02}", dt.hour(), dt.minute())
+    })
+}
+
+fn weekday_label(weekday: chrono::Weekday) -> &'static str {
+    match weekday {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
     }
-    let day = timestamp.div_euclid(DAY_MS);
-    let today = now.div_euclid(DAY_MS);
+}
+
+fn short_date(dt: DateTime<Local>) -> String {
+    format!("{:02}.{:02}.{}", dt.day(), dt.month(), dt.year())
+}
+
+/// HH:mm today, weekday within the last week, date older. Local time.
+fn relative_time(timestamp: i64, now: i64) -> String {
+    let Some(dt) = local_dt(timestamp) else {
+        return String::new();
+    };
+    let Some(today) = local_day(now) else {
+        return short_date(dt);
+    };
+    let Some(day) = local_day(timestamp) else {
+        return short_date(dt);
+    };
     let diff = today.saturating_sub(day);
     if diff == 0 {
-        let secs = timestamp.rem_euclid(DAY_MS) / 1000;
-        format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+        format!("{:02}:{:02}", dt.hour(), dt.minute())
     } else if (1..=6).contains(&diff) {
-        weekday_label(day).to_owned()
+        weekday_label(dt.weekday()).to_owned()
     } else {
-        let (year, month, day_of_month) = civil_date(day);
-        format!("{day_of_month:02}.{month:02}.{year}")
+        short_date(dt)
     }
 }
 
-fn weekday_label(day: i64) -> &'static str {
-    let index = (day + 4).rem_euclid(7) as usize;
-    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    NAMES.get(index).copied().unwrap_or("")
+/// Label for the date separator above the first message of a local day.
+fn day_separator_label(timestamp: i64, now: i64) -> String {
+    let Some(dt) = local_dt(timestamp) else {
+        return String::new();
+    };
+    let diff = match (local_day(now), local_day(timestamp)) {
+        (Some(today), Some(day)) => today.saturating_sub(day),
+        _ => 0,
+    };
+    match diff {
+        0 => String::from("Today"),
+        1 => String::from("Yesterday"),
+        2..=6 => weekday_label(dt.weekday()).to_owned(),
+        _ => short_date(dt),
+    }
 }
 
-/// Days since 1970-01-01 to (year, month, day), after Howard Hinnant.
-fn civil_date(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month as u32, day as u32)
+/// Full local date and time for a bubble's hover tooltip.
+fn full_date(timestamp: i64) -> String {
+    local_dt(timestamp).map_or_else(String::new, |dt| {
+        format!(
+            "{}, {} {:02}:{:02}",
+            weekday_label(dt.weekday()),
+            short_date(dt),
+            dt.hour(),
+            dt.minute()
+        )
+    })
 }
 
 fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
@@ -3741,7 +3821,221 @@ fn auth_field_label(state: AuthState) -> &'static str {
     }
 }
 
-fn chat_area(s: &Ui, t: Theme) -> El {
+#[derive(Clone)]
+enum ChatItem {
+    Date { key: String, label: String },
+    Unread,
+    Message(DisplayMessage),
+}
+
+impl ChatItem {
+    fn key(&self) -> String {
+        match self {
+            Self::Date { key, .. } => key.clone(),
+            Self::Unread => String::from("new-messages"),
+            Self::Message(display) => format!("row-{}", display.message.id()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DisplayMessage {
+    message: UnifiedMessage,
+    first_in_group: bool,
+}
+
+fn date_separator_row(label: &str, t: Theme) -> El {
+    row().w_full().h(24.0).center().child(
+        row()
+            .h(22.0)
+            .px(10.0)
+            .center()
+            .radius(radius::MD)
+            .fill(t.card.alpha(0.7))
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(10.5, 550.0))
+                    .color(t.text_secondary),
+            ),
+    )
+}
+
+fn unread_divider(_t: Theme) -> El {
+    let accent = tok::accent(0, true);
+    row()
+        .key("new-messages-divider")
+        .w_full()
+        .h(24.0)
+        .gap(space::S2)
+        .center_y()
+        .child(el().grow(1.0).h(1.0).fill(accent))
+        .child(
+            text("New messages")
+                .font(TextStyle::new(10.5, 550.0))
+                .color(accent),
+        )
+        .child(el().grow(1.0).h(1.0).fill(accent))
+}
+
+fn danger_color() -> rune::Color {
+    rune::oklch(0.62, 0.19, 25.0)
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let kb = bytes as f64 / 1024.0;
+    if kb < 1024.0 {
+        format!("{kb:.0} KB")
+    } else {
+        format!("{:.1} MB", kb / 1024.0)
+    }
+}
+
+/// Typed placeholder card: an icon, a title, and an optional detail line.
+fn media_card(icon: &str, title: &str, detail: &str, t: Theme) -> El {
+    row()
+        .gap(space::S2)
+        .py(2.0)
+        .center_y()
+        .child(
+            el().size(34.0, 34.0)
+                .center()
+                .radius(radius::MD)
+                .fill(tok::accent(3, true).alpha(0.25))
+                .child(
+                    text(icon.to_owned())
+                        .font(TextStyle::new(15.0, 500.0))
+                        .color(t.text),
+                ),
+        )
+        .child(
+            col()
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(title.to_owned())
+                        .font(TextStyle::new(12.0, 560.0))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(detail.to_owned())
+                        .font(TextStyle::new(10.0, 450.0))
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        )
+}
+
+/// Byte ranges of `http(s)://` links in `text`, with trailing sentence
+/// punctuation trimmed. Built without slicing so the zero-panic lints hold.
+fn url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    const PREFIXES: [&[u8]; 3] = [b"https://", b"http://", b"mailto:"];
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let prefix = PREFIXES
+            .iter()
+            .find(|prefix| bytes.get(index..index.saturating_add(prefix.len())) == Some(*prefix));
+        let Some(prefix) = prefix else {
+            index += 1;
+            continue;
+        };
+        let start = index;
+        let mut end = index.saturating_add(prefix.len());
+        while end < bytes.len()
+            && bytes
+                .get(end)
+                .copied()
+                .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
+            end += 1;
+        }
+        let mut stop = end;
+        while stop > start {
+            match bytes.get(stop.saturating_sub(1)).copied() {
+                Some(b'.' | b',' | b')' | b']' | b';' | b':') => stop -= 1,
+                _ => break,
+            }
+        }
+        if stop > start {
+            ranges.push(start..stop);
+        }
+        index = end;
+    }
+    ranges
+}
+
+fn link_color(from_me: bool) -> rune::Color {
+    // Lighter on the blue-tinted own bubble, brand blue on the neutral card.
+    if from_me {
+        rune::oklch(0.76, 0.13, 256.0)
+    } else {
+        tok::accent(0, true)
+    }
+}
+
+fn message_text(body: &str, t: Theme, from_me: bool) -> El {
+    let mut field = text(body.to_owned())
+        .font(type_::BODY)
+        .color(t.text)
+        .wrap_anywhere()
+        .selectable(true)
+        .shrink()
+        .min_w(0.0);
+    let color = link_color(from_me);
+    let mut spans = Vec::new();
+    for range in url_ranges(body) {
+        let url = body.get(range.clone()).unwrap_or_default().to_owned();
+        spans.push(
+            Span::new(range.start, range.end)
+                .color(color)
+                .underline(color),
+        );
+        field = field.link(
+            rune::Link::new(range, url)
+                .hover(rune::LinkPaint::new().underline(color)),
+        );
+    }
+    if !spans.is_empty() {
+        field = field.spans(spans);
+    }
+    field.on_link(|_s: &mut Ui, url: &str, tx: &mut Tx| {
+        let _ = tx.open_url(url);
+    })
+}
+
+fn status_ticks(status: MessageStatus, t: Theme) -> El {
+    let (glyph, color, help) = match status {
+        MessageStatus::Failed => {
+            return row().gap(3.0).center_y().child(
+                text("Not sent".to_owned())
+                    .font(TextStyle::new(10.0, 550.0))
+                    .color(danger_color())
+                    .help("Not sent"),
+            );
+        }
+        MessageStatus::Sending => ("◷", t.text_secondary, "Sending"),
+        MessageStatus::Sent => ("✓", t.text_secondary, "Sent"),
+        MessageStatus::Delivered => ("✓✓", t.text_secondary, "Delivered"),
+        MessageStatus::Read => ("✓✓", tok::accent(0, true), "Read"),
+    };
+    row()
+        .gap(3.0)
+        .center_y()
+        .child(
+            text(glyph.to_owned())
+                .font(TextStyle::new(10.5, 550.0))
+                .color(color)
+                .help(help),
+        )
+}
+
+fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
     if s.active == Platform::WhatsApp
         && s.app.auth_state(Platform::WhatsApp) != AuthState::Connected
     {
@@ -3780,19 +4074,37 @@ fn chat_area(s: &Ui, t: Theme) -> El {
             sync,
         )
     });
+    // Group subtitle: distinct named senders plus our own presence.
+    let member_count = selected
+        .and_then(|room| s.app.room(room.platform, &room.id))
+        .map(|state| {
+            let mut names = BTreeSet::new();
+            for message in state.messages() {
+                if let Some(name) = message.sender_name() {
+                    names.insert(name.to_owned());
+                }
+            }
+            names.len().saturating_add(1)
+        })
+        .unwrap_or(0);
     let header = match selected {
         Some(room) => {
             let (status, sync) = selected_status.unwrap_or((PlatformStatus::UpToDate, None));
             // The header repeats the sidebar status when it is not Up to date;
             // an error shows its detail and a Retry control instead of hiding
-            // it in the sidebar.
-            let subtitle = match status {
+            // it in the sidebar. A group also shows its size.
+            let status_line = match status {
                 PlatformStatus::UpToDate => platform_label(room.platform).to_owned(),
                 PlatformStatus::Error => s
                     .auth_error
                     .clone()
                     .unwrap_or_else(|| String::from("Sync stopped.")),
                 _ => status_text(status, sync),
+            };
+            let subtitle = if member_count > 2 {
+                format!("{member_count} members · {status_line}")
+            } else {
+                status_line
             };
             let subtitle_color = if status == PlatformStatus::UpToDate {
                 t.text_secondary
@@ -3834,6 +4146,20 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         .font(type_::LABEL)
                         .color(t.text_secondary),
                 );
+            let search = row()
+                .key("chat-search-toggle")
+                .role("button")
+                .label("Search in conversation")
+                .h(30.0)
+                .px(10.0)
+                .center()
+                .radius(radius::MD)
+                .fill(t.card)
+                .hover(t.hover)
+                .on_press(|s: &mut Ui| {
+                    s.chat_search_open = !s.chat_search_open;
+                })
+                .child(text("Search").font(type_::LABEL).color(t.text_secondary));
             row()
                 .key("chat-header")
                 .w_full()
@@ -3842,13 +4168,30 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                 .gap(space::S2)
                 .center_y()
                 .fill(t.card.alpha(0.4))
+                .child(avatar(&room.name))
                 .child(
                     col()
                         .key("chat-title")
                         .grow(1.0)
                         .shrink()
+                        .min_w(0.0)
                         .gap(1.0)
-                        .child(text(room.name.clone()).font(type_::TITLE).color(t.text))
+                        .child(
+                            row()
+                                .gap(space::S2)
+                                .center_y()
+                                .shrink()
+                                .min_w(0.0)
+                                .child(
+                                    text(room.name.clone())
+                                        .font(type_::TITLE)
+                                        .color(t.text)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(platform_badge(room.platform)),
+                        )
                         .child(
                             text(subtitle)
                                 .font(type_::LABEL)
@@ -3856,6 +4199,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                                 .truncate(),
                         ),
                 )
+                .child(search)
                 .child(trailing)
                 .child(mute)
         }
@@ -3880,10 +4224,60 @@ fn chat_area(s: &Ui, t: Theme) -> El {
     let pending_new = selected
         .and_then(|room| s.app.room(room.platform, &room.id))
         .map_or(0, chat_core::RoomState::pending_new);
+    let now = now_ms();
+    let query = if s.chat_search_open {
+        s.chat_search.text.trim().to_lowercase()
+    } else {
+        String::new()
+    };
+    let mut items: Vec<ChatItem> = Vec::with_capacity(messages.len().saturating_add(4));
+    let mut prev_sender: Option<(bool, Option<String>)> = None;
+    let mut prev_ts: Option<i64> = None;
+    let mut prev_day: Option<i64> = None;
+    for message in &messages {
+        if !query.is_empty()
+            && !content_text(message.content())
+                .to_lowercase()
+                .contains(&query)
+        {
+            continue;
+        }
+        let day = local_day(message.timestamp()).unwrap_or(0);
+        if date_separator(prev_day.is_some(), prev_day.unwrap_or(0), day) {
+            items.push(ChatItem::Date {
+                key: format!("date-{day}"),
+                label: day_separator_label(message.timestamp(), now),
+            });
+        }
+        if s.first_unread.as_ref().is_some_and(|id| id == message.id()) {
+            items.push(ChatItem::Unread);
+        }
+        let sender = (
+            message.is_from_me(),
+            message.sender_name().map(str::to_owned),
+        );
+        let same_sender = prev_sender.as_ref() == Some(&sender) && prev_day == Some(day);
+        let gap = prev_ts.map_or(i64::MAX, |prev| message.timestamp().saturating_sub(prev));
+        let first_in_group = !group_continues(same_sender, gap);
+        items.push(ChatItem::Message(DisplayMessage {
+            message: message.clone(),
+            first_in_group,
+        }));
+        prev_sender = Some(sender);
+        prev_ts = Some(message.timestamp());
+        prev_day = Some(day);
+    }
     let empty = messages.is_empty();
-    let message_count = messages.len();
-    let row_keys = messages.clone();
-    let rows = messages;
+    let no_matches = items.is_empty() && !empty;
+    let message_count = items.len();
+    // The bubble cap follows the message pane: ~66% of its width, clamped to a
+    // sensible pixel range. Read after layout, so the first frame uses the
+    // fallback and the next settles.
+    let bubble_max = cx
+        .layout_size("messages-scroll")
+        .map_or(640.0, |[width, _]| (width * 0.66).clamp(240.0, 620.0));
+    let row_keys = items.clone();
+    let rows = items;
     let mut body = col().key("chat-body").w_full().grow(1.0).min_h(0.0);
     if loading_history {
         body = body.child(
@@ -3908,6 +4302,8 @@ fn chat_area(s: &Ui, t: Theme) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .child(if empty {
                 empty_hint("No messages yet", t)
+            } else if no_matches {
+                empty_hint("No messages match", t)
             } else {
                 col()
                     .key("messages")
@@ -3920,17 +4316,25 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                         rows.len(),
                         72.0,
                         move |_s: &Ui, i| {
-                            row_keys.get(i).map_or(Cow::Borrowed("msg"), |message| {
-                                Cow::Owned(format!("msg-{}", message.id()))
-                            })
+                            row_keys
+                                .get(i)
+                                .map_or(Cow::Borrowed("row"), |item| Cow::Owned(item.key()))
                         },
                         move |s: &Ui, i| {
-                            let Some(message) = rows.get(i) else {
+                            let Some(item) = rows.get(i) else {
                                 return el();
                             };
-                            let highlighted =
-                                s.highlight.as_ref().is_some_and(|id| id == message.id());
-                            message_row(message, highlighted, t)
+                            match item {
+                                ChatItem::Date { label, .. } => date_separator_row(label, t),
+                                ChatItem::Unread => unread_divider(t),
+                                ChatItem::Message(display) => {
+                                    let highlighted = s
+                                        .highlight
+                                        .as_ref()
+                                        .is_some_and(|id| id == display.message.id());
+                                    message_row(display, highlighted, t, bubble_max)
+                                }
+                            }
                         },
                     )
                     // The first visible row is the oldest: reaching it asks
@@ -3961,7 +4365,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
             row()
                 .key("new-messages-pill")
                 .role("button")
-                .label(format!("{pending_new} new messages"))
+                .label(format!("Jump to latest, {pending_new} new messages"))
                 .w_full()
                 .h(30.0)
                 .center()
@@ -3972,7 +4376,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
                     tx.scroll_to_bottom("messages-scroll");
                 })
                 .child(
-                    text(format!("{pending_new} new messages ↓"))
+                    text(format!("Jump to latest ({pending_new}) ↓"))
                         .font(type_::LABEL)
                         .color(rune::Color::WHITE),
                 ),
@@ -4025,7 +4429,7 @@ fn chat_area(s: &Ui, t: Theme) -> El {
             ),
     );
 
-    col()
+    let mut chat = col()
         .key("chat")
         .h_full()
         .grow(1.0)
@@ -4033,11 +4437,61 @@ fn chat_area(s: &Ui, t: Theme) -> El {
         .min_w(0.0)
         .fill(t.bg.alpha(0.25))
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(body)
+        .child(el().w_full().h(1.0).fill(t.separator));
+    if s.chat_search_open {
+        chat = chat.child(
+            row()
+                .key("chat-search-bar")
+                .w_full()
+                .px(16.0)
+                .py(space::S2)
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    el().key("chat-search-shell")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(32.0)
+                        .px(space::S3)
+                        .center_y()
+                        .radius(radius::MD)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(
+                            text_input(&s.chat_search, type_::BODY)
+                                .key("chat-search")
+                                .w_full()
+                                .single_line()
+                                .label("Search this conversation")
+                                .color(t.text)
+                                .on_edit(|s: &mut Ui| &mut s.chat_search),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("chat-search-close")
+                        .role("button")
+                        .label("Close search")
+                        .h(32.0)
+                        .px(12.0)
+                        .center()
+                        .radius(radius::MD)
+                        .fill(t.card)
+                        .hover(t.hover)
+                        .on_press(|s: &mut Ui| {
+                            s.chat_search_open = false;
+                            s.chat_search = TextEdit::new("");
+                        })
+                        .child(text("Close").font(type_::LABEL).color(t.text_secondary)),
+                ),
+        );
+    }
+    chat.child(body)
 }
 
-fn message_row(message: &UnifiedMessage, highlighted: bool, t: Theme) -> El {
+fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32) -> El {
+    let message = &display.message;
     let from_me = message.is_from_me();
     let fill = if highlighted {
         tok::accent(3, true).alpha(0.30)
@@ -4051,6 +4505,8 @@ fn message_row(message: &UnifiedMessage, highlighted: bool, t: Theme) -> El {
         .padding(space::S3)
         .radius(radius::MD)
         .gap(2.0)
+        .min_w(0.0)
+        .max_w(max_w)
         .fill(fill)
         .border(
             if highlighted { 2.0 } else { 1.0 },
@@ -4060,37 +4516,85 @@ fn message_row(message: &UnifiedMessage, highlighted: bool, t: Theme) -> El {
                 t.card_border
             },
         );
-    // Groups mix several senders, so an incoming bubble names its sender.
-    if !from_me {
+    // In groups the sender name and avatar appear only on the first bubble of
+    // a run; grouping itself is the proven `group_continues` law.
+    let sender = message.sender_name().unwrap_or("Unknown");
+    if !from_me && display.first_in_group {
         bubble = bubble.child(
-            text(message.sender_name().unwrap_or("Unknown").to_owned())
+            text(sender.to_owned())
                 .font(TextStyle::new(10.5, 560.0))
-                .color(t.text_secondary),
+                .color(name_color(sender)),
         );
     }
-    bubble = bubble.child(
-        text(content_text(message.content()))
-            .font(type_::BODY)
-            .color(t.text)
-            .wrap(),
+    bubble = match message.content() {
+        MessageContent::Text(body) => bubble.child(message_text(body, t, from_me)),
+        MessageContent::Image { url } => {
+            bubble.child(media_card("🖼", &file_name_from_url(url), "Photo", t))
+        }
+        MessageContent::File { name, size } => {
+            let detail = human_size(*size);
+            bubble.child(media_card(
+                "📄",
+                name,
+                if detail.is_empty() { "File" } else { &detail },
+                t,
+            ))
+        }
+        MessageContent::Sticker { .. } => bubble.child(media_card("🩷", "Sticker", "Sticker", t)),
+        MessageContent::Voice { name, size } => {
+            let detail = human_size(*size);
+            bubble.child(media_card(
+                "🎤",
+                name,
+                if detail.is_empty() {
+                    "Voice message"
+                } else {
+                    &detail
+                },
+                t,
+            ))
+        }
+        MessageContent::Unsupported => bubble.child(
+            text("Unsupported message".to_owned())
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap_anywhere(),
+        ),
+    };
+    // Time on every bubble (full local date on hover); ticks for our own.
+    let mut meta = row().w_full().items_end().gap(4.0).center_y().child(
+        text(clock_time(message.timestamp()))
+            .font(TextStyle::new(9.5, 450.0))
+            .color(t.text_secondary)
+            .help(full_date(message.timestamp())),
     );
-    // Delivery status belongs to outbound messages only; incoming bubbles show
-    // none.
     if from_me {
-        bubble = bubble.child(
-            text(format!("you - {}", status_label(message.status())))
-                .font(TextStyle::new(10.0, 450.0))
-                .color(t.text_secondary),
-        );
+        meta = meta.child(status_ticks(message.status(), t));
     }
+    bubble = bubble.child(meta);
 
     let mut line = row().w_full().gap(space::S2);
     if from_me {
         line = line.child(el().grow(1.0)).child(bubble);
     } else {
+        // Keep the left edge aligned: the avatar slot stays on later bubbles.
+        line = line.child(if display.first_in_group {
+            avatar(sender)
+        } else {
+            el().w(36.0)
+        });
         line = line.child(bubble).child(el().grow(1.0));
     }
     line.motion(motion::SNAPPY)
+}
+
+fn file_name_from_url(url: &str) -> String {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    if name.is_empty() {
+        String::from("Photo")
+    } else {
+        name.to_owned()
+    }
 }
 
 fn empty_hint(label: &str, t: Theme) -> El {
@@ -4109,39 +4613,41 @@ fn send_from_composer(s: &mut Ui) {
     let Some((platform, room_id)) = s.selected.clone() else {
         return;
     };
-    // L4: every send takes its capability token from AppState, so no platform
-    // can send while it is not Connected. There is no mock fallback in any
-    // build; an unconnected platform keeps the text in the composer.
-    let sent = match platform {
+    if send_text_to(s, platform, room_id, &body) {
+        s.composer.text.clear();
+        s.composer.set_caret(0);
+    }
+}
+
+/// L4: every send takes its capability token from AppState, so no platform can
+/// send while it is not Connected. There is no mock fallback in any build.
+fn send_text_to(s: &mut Ui, platform: Platform, room_id: RoomId, body: &str) -> bool {
+    match platform {
         Platform::Telegram => s.telegram.as_ref().is_some_and(|provider| {
             s.app
                 .connected::<TelegramMark>(Platform::Telegram)
-                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
         }),
         Platform::WhatsApp => s.whatsapp.as_ref().is_some_and(|provider| {
             s.app
                 .connected::<WhatsAppMark>(Platform::WhatsApp)
-                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
         }),
         Platform::Instagram => s.instagram.as_ref().is_some_and(|provider| {
             s.app
                 .connected::<InstagramMark>(Platform::Instagram)
-                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
         }),
         Platform::Messenger => s.messenger.as_ref().is_some_and(|provider| {
             s.app
                 .connected::<MessengerMark>(Platform::Messenger)
-                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
         }),
         Platform::Slack => s.slack.as_ref().is_some_and(|provider| {
             s.app
                 .connected::<SlackMark>(Platform::Slack)
-                .is_some_and(|token| provider.send_text(&token, &room_id, &body).is_ok())
+                .is_some_and(|token| provider.send_text(&token, &room_id, body).is_ok())
         }),
-    };
-    if sent {
-        s.composer.text.clear();
-        s.composer.set_caret(0);
     }
 }
 
@@ -4326,21 +4832,13 @@ fn status_tooltip(
     }
 }
 
-fn status_label(status: MessageStatus) -> &'static str {
-    match status {
-        MessageStatus::Sending => "sending",
-        MessageStatus::Sent => "sent",
-        MessageStatus::Delivered => "delivered",
-        MessageStatus::Read => "read",
-        MessageStatus::Failed => "failed",
-    }
-}
-
 fn content_text(content: &MessageContent) -> String {
     match content {
         MessageContent::Text(body) => body.clone(),
         MessageContent::Image { .. } => "[image]".to_owned(),
-        MessageContent::File { name } => format!("[file {name}]"),
+        MessageContent::File { name, .. } => format!("[file {name}]"),
+        MessageContent::Sticker { .. } => "[sticker]".to_owned(),
+        MessageContent::Voice { .. } => "[voice message]".to_owned(),
         MessageContent::Unsupported => "[unsupported]".to_owned(),
     }
 }

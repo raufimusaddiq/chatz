@@ -279,25 +279,51 @@ pub(crate) fn key_cmp(a: &MessageKey, b: &MessageKey) -> Ordering {
     cmp_nat(a.0, b.0).then_with(|| a.1.cmp(&b.1))
 }
 
-/// Unified inbox order: pinned rows first, then newest `(timestamp, id)` first.
-/// Ids compare lexicographically; the law only requires a deterministic total
-/// order. Mirrors `inbox_cmp` in spec/LAWS.bend.
+/// Unified inbox order: pinned rows first, then newest timestamp first, then
+/// `(platform, room id)` ascending so the order is total. Mirrors `inbox_cmp`
+/// in spec/LAWS.bend.
 ///
 /// LAW: inbox_pinned_first
 /// LAW: inbox_newest_first
+/// LAW: inbox_platform_tiebreak
 /// LAW: inbox_id_tiebreak
+#[allow(clippy::too_many_arguments)]
 pub fn inbox_cmp(
     a_pinned: bool,
     a_timestamp: i64,
-    a_id: &str,
+    a_platform: Platform,
+    a_room: &str,
     b_pinned: bool,
     b_timestamp: i64,
-    b_id: &str,
+    b_platform: Platform,
+    b_room: &str,
 ) -> Ordering {
     b_pinned
         .cmp(&a_pinned)
         .then_with(|| b_timestamp.cmp(&a_timestamp))
-        .then_with(|| b_id.cmp(a_id))
+        .then_with(|| a_platform.cmp(&b_platform))
+        .then_with(|| a_room.cmp(b_room))
+}
+
+/// Conversation bubble grouping: same sender and a gap of at most five minutes.
+/// Mirrors `group_continues` in spec/LAWS.bend.
+///
+/// LAW: group_same_within_five
+/// LAW: group_exactly_five_continues
+/// LAW: group_over_five_breaks
+/// LAW: group_sender_change_breaks
+pub fn group_continues(same_sender: bool, gap_ms: i64) -> bool {
+    same_sender && (0..=5 * 60 * 1000).contains(&gap_ms)
+}
+
+/// A date separator appears before the first message and whenever the local
+/// day index changes. Mirrors `date_separator` in spec/LAWS.bend.
+///
+/// LAW: date_separator_first
+/// LAW: date_separator_same_day
+/// LAW: date_separator_new_day
+pub fn date_separator(has_prev: bool, prev_day: i64, day: i64) -> bool {
+    !has_prev || prev_day != day
 }
 
 /// L6: the `BTreeMap` insert is `ordered_insert`'s equal-replaces, order-free
