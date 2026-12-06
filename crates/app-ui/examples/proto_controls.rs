@@ -91,7 +91,7 @@ fn buttons(k: &rune_kit::Kit) -> El {
         }
         states = states
             .child(controls::button(kind, "Sm", Size::Sm).build(k))
-            .child(controls::loading_button("Loading", Size::Md).build(k));
+            .child(controls::loading_button(k, kind, "Loading", Size::Md));
         column = column
             .child(col().gap(4.0).items_start().w_full().child(
                 text(&name).key(format!("kind-{name}")).font(k.ty.small).color(k.c.text_muted),
@@ -103,7 +103,7 @@ fn buttons(k: &rune_kit::Kit) -> El {
             .key("spinner-row")
             .gap(8.0)
             .center_y()
-            .child(rune_kit::Spinner::new().size(14.0).color(k.c.text_muted).build(k))
+            .child(controls::Loader::new().size(16.0).build(k))
             .child(
                 text("Saving…")
                     .key("spinner-label")
