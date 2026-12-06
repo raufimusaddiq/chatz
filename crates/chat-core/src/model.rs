@@ -220,9 +220,10 @@ pub struct UnifiedMessage {
     content: MessageContent,
     status: MessageStatus,
     /// Attachment metadata, separate from `MessageContent` so media can evolve
-    /// without reshaping the payload (T-32). Additive: old rows decode as `None`.
+    /// without reshaping the payload (T-32). Boxed so `UnifiedMessage` keeps a
+    /// small footprint; additive: old rows decode as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    media: Option<MediaRef>,
+    media: Option<Box<MediaRef>>,
 }
 
 impl UnifiedMessage {
@@ -271,7 +272,7 @@ impl UnifiedMessage {
             sender_name,
             content,
             status,
-            media,
+            media: media.map(Box::new),
         }
     }
 
@@ -308,13 +309,13 @@ impl UnifiedMessage {
     }
 
     pub fn media(&self) -> Option<&MediaRef> {
-        self.media.as_ref()
+        self.media.as_deref()
     }
 
     /// Attaches (or clears) the attachment metadata. Media never changes the
     /// status lattice or ordering, so this is a plain payload operation.
     pub fn set_media(&mut self, media: Option<MediaRef>) {
-        self.media = media;
+        self.media = media.map(Box::new);
     }
 
     /// Set the provider-resolved sender name on a freshly built message.
