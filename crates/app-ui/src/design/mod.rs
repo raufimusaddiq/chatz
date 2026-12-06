@@ -4,6 +4,7 @@
 
 pub mod a11y;
 pub mod avatar;
+pub mod chat_fx;
 pub mod controls;
 pub mod feedback;
 pub mod gallery;

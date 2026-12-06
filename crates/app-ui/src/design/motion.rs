@@ -142,4 +142,12 @@ impl Motion {
     pub fn page(&self, el: El) -> El {
         el.transition(Transition::opacity())
     }
+
+    /// A content swap in place (a status tick, a counter): the incoming glyph
+    /// fades over the outgoing one by the presence transition the caller set,
+    /// and the ink colour lands on the control spring — colour feedback, so it
+    /// survives reduced motion.
+    pub fn swap(&self, el: El) -> El {
+        el.token_motion(self.control)
+    }
 }

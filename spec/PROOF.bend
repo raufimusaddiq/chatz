@@ -1716,6 +1716,15 @@ def Laws.avatar_fallback_initials():
 def Laws.motion_reduced_disables_nonessential(duration):
   {==}
 
+# T-42: Chat micro-interactions
+# ---------------------------------------------------------------------------
+
+def Laws.unread_badge_pop_only_on_change():
+  {==}
+
+def Laws.unread_badge_pop_on_change():
+  {==}
+
 # T-38: Window geometry restore
 # ---------------------------------------------------------------------------
 

@@ -65,6 +65,7 @@ icon_set! {
     Smiley => "smile", "Smiley", 24.0, "smile.svg";
     Send => "send", "Send", 24.0, "send.svg";
     Reply => "reply", "Reply", 24.0, "reply.svg";
+    Copy => "copy", "Copy", 24.0, "copy.svg";
     More => "ellipsis", "More", 24.0, "ellipsis.svg";
     Mute => "bell-off", "Mute", 24.0, "bell-off.svg";
     Unmute => "bell", "Unmute", 24.0, "bell.svg";
