@@ -1,12 +1,12 @@
 //! The avatar component (T-45): a circular profile photo, an initials fallback
-//! on a stable colour, a platform lettermark badge and an online-dot slot.
+//! on a stable colour, a platform logo badge and an online-dot slot.
 //!
 //! Visual reference: Rune's own demo (`demo/kit/shell-dark.png`,
-//! `demo/opencode/home.png`) — lettermark chips in saturated colours with white
-//! letters, status dots, soft inset cards. The image path is Rune's
-//! `ImageCache` -> `Pixels` -> `El::pixels`, clipped to the corner radius into
-//! a circle; the fallback is `chat_core::avatar_face`, so a missing or failed
-//! photo never draws a broken image.
+//! `demo/opencode/home.png`) — colored chips with a white mark and status dots,
+//! soft inset cards. The image path is Rune's `ImageCache` -> `Pixels` ->
+//! `El::pixels`, clipped to the corner radius into a circle; the badge is
+//! T-43's brand mark on a surface disc; the fallback is `chat_core::avatar_face`,
+//! so a missing or failed photo never draws a broken image.
 //!
 //! Isolation: this file is design-track new code; wiring it into the real room
 //! list, header and bubbles is the later integration ticket.
@@ -50,7 +50,8 @@ impl<'a> Avatar<'a> {
         self
     }
 
-    /// Group / channel variants: the fallback glyph and the accessible label.
+    /// Group / channel variants: the accessible label (T-43 ships no group
+    /// glyph yet, so every kind falls back to initials).
     pub fn kind(mut self, kind: PeerKind) -> Self {
         self.kind = kind;
         self
@@ -89,10 +90,12 @@ impl<'a> Avatar<'a> {
         let diameter = self.size;
         let theme = tok::theme(self.dark);
         let face = avatar_face(self.image.is_some(), self.failed);
-        let mut disc = el()
+        // `center` keeps the initials inside the circle at every size.
+        let mut disc = row()
             .key("avatar")
             .size(diameter, diameter)
             .radius(diameter / 2.0)
+            .center()
             .description(self.label())
             .border(0.5, theme.separator.alpha(0.7));
         // While the pixels are still empty (decode in flight) the initials stay
@@ -106,16 +109,17 @@ impl<'a> Avatar<'a> {
                 disc = disc
                     .fill(initials_color(self.name, self.dark))
                     .child(
-                        text(letters(self.name, self.kind))
-                            .font(TextStyle::new(initials_font(diameter), 650.0))
+                        text(letters(self.name))
+                            .font(TextStyle::new(initials_font(diameter), 500.0))
                             .color(Color::WHITE),
                     );
             }
         }
+        if diameter >= 32.0 {
+            disc = disc.child(self.badge(diameter, theme));
+        }
         if let Some(color) = self.online {
             let dot = (diameter * 0.28).max(6.0);
-            // The platform badge owns the bottom-right corner, so the online
-            // dot sits on the bottom-left rim instead.
             disc = disc.child(
                 el()
                     .key("online")
@@ -123,34 +127,26 @@ impl<'a> Avatar<'a> {
                     .radius(dot / 2.0)
                     .fill(color)
                     .border(1.0, theme.bg)
-                    .pin(Some(dot * 0.1), None, None, Some(dot * 0.1)),
+                    .pin(None, None, Some(dot * 0.1), Some(dot * 0.1)),
             );
-        }
-        if diameter >= 32.0 {
-            disc = disc.child(self.badge(diameter));
         }
         disc
     }
 
-    /// The platform lettermark at the bottom-right corner. T-43's icon set is
-    /// not merged yet, so this is a lettermark chip in the brand colour. Tiny
-    /// sizes (24 pt rows) skip it: the chip would cover the whole face.
-    fn badge(self, diameter: f32) -> El {
-        let height = (diameter * 0.42).max(10.0);
+    /// The platform logo at the top-right corner (T-43's icon set), on a small
+    /// surface-coloured disc so it reads on any photo. Tiny sizes (24 pt rows)
+    /// skip it: the chip would cover the whole face.
+    fn badge(self, diameter: f32, theme: tok::Theme) -> El {
+        let chip = (diameter * 0.42).max(11.0);
         row()
             .key("platform-badge")
-            .h(height)
-            .px(3.0)
+            .size(chip, chip)
+            .radius(chip / 2.0)
             .center()
-            .radius(4.0)
-            .fill(platform_accent(self.platform))
+            .fill(theme.bg)
             .description(platform_label(self.platform))
-            .child(
-                text(platform_short(self.platform))
-                    .font(TextStyle::new(height * 0.6, 600.0))
-                    .color(Color::WHITE),
-            )
-            .pin(None, None, Some(0.0), Some(0.0))
+            .child(platform_icon(self.platform).element(chip * 0.62, Color::WHITE))
+            .pin(None, Some(0.0), Some(0.0), None)
     }
 
     fn label(self) -> String {
@@ -175,15 +171,12 @@ fn initials_color(name: &str, dark: bool) -> Color {
 }
 
 fn initials_font(diameter: f32) -> f32 {
-    (diameter * 0.36).clamp(7.0, 20.0)
+    (diameter * 0.4).clamp(8.0, 22.0)
 }
 
-/// The fallback glyph: a channel shows its `#`, people and groups their
-/// initials (first letter of up to two words).
-fn letters(name: &str, kind: PeerKind) -> String {
-    if matches!(kind, PeerKind::Channel) {
-        return String::from("#");
-    }
+/// The fallback glyph: the first letter of up to two words, for people, groups
+/// and channels alike (T-43 ships no group glyph yet).
+fn letters(name: &str) -> String {
     let mut out = String::new();
     for word in name.trim_start_matches('#').split_whitespace() {
         if let Some(ch) = word.chars().next() {
@@ -200,14 +193,14 @@ fn letters(name: &str, kind: PeerKind) -> String {
     }
 }
 
-fn platform_short(platform: Platform) -> &'static str {
+/// T-43's brand mark for a platform.
+fn platform_icon(platform: Platform) -> super::icons::Icon {
     match platform {
-        Platform::Telegram => "TG",
-        Platform::WhatsApp => "WA",
-        Platform::Slack => "SL",
-        Platform::Instagram => "IG",
-        // Messenger's parent brand is Facebook; "MS" read as Microsoft.
-        Platform::Messenger => "FB",
+        Platform::Telegram => super::icons::Icon::Telegram,
+        Platform::WhatsApp => super::icons::Icon::WhatsApp,
+        Platform::Slack => super::icons::Icon::Slack,
+        Platform::Instagram => super::icons::Icon::Instagram,
+        Platform::Messenger => super::icons::Icon::Messenger,
     }
 }
 
@@ -218,16 +211,5 @@ fn platform_label(platform: Platform) -> &'static str {
         Platform::Slack => "Slack",
         Platform::Instagram => "Instagram",
         Platform::Messenger => "Messenger",
-    }
-}
-
-/// Brand-ish badge colours, dark enough for white text (contrast >= 4.5:1).
-fn platform_accent(platform: Platform) -> Color {
-    match platform {
-        Platform::Telegram => rune::oklch(0.55, 0.13, 245.0),
-        Platform::WhatsApp => rune::oklch(0.52, 0.14, 150.0),
-        Platform::Slack => rune::oklch(0.50, 0.13, 320.0),
-        Platform::Instagram => rune::oklch(0.55, 0.19, 5.0),
-        Platform::Messenger => rune::oklch(0.53, 0.17, 275.0),
     }
 }

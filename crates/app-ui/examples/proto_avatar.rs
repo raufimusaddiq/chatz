@@ -15,12 +15,12 @@ use rune::tooling::Args;
 use rune::{App, AppSpec, Cx, El, Env, ImageCache, Waker, col, row, text, TextStyle};
 use rune_kit::{Kit, Sidebar, SidebarRow, SidebarSection};
 
-/// Bundled test photos (T-45 gallery): warm user, teal group, purple channel.
-const PHOTOS: [&[u8]; 3] = {
+/// Bundled test photos (T-45 gallery): warm user, teal group. Channels and
+/// picture-less people draw the initials fallback.
+const PHOTOS: [&[u8]; 2] = {
     const ALICE: &[u8] = include_bytes!("../assets/avatars/alice.png");
     const BOB: &[u8] = include_bytes!("../assets/avatars/bob.png");
-    const CHANNEL: &[u8] = include_bytes!("../assets/avatars/channel.png");
-    [ALICE, BOB, CHANNEL]
+    [ALICE, BOB]
 };
 
 struct Persona {
@@ -55,7 +55,7 @@ const PERSONAS: [Persona; 5] = [
         sub: "Telegram channel",
         platform: Platform::Telegram,
         kind: PeerKind::Channel,
-        photo: Some(2),
+        photo: None,
         online: None,
     },
     Persona {

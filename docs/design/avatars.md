@@ -15,8 +15,8 @@ Rune's own demo, `demo/` in the pinned checkout (rev 8b877aa):
   instead of a hand-rolled column (`rune-kit/src/shell/sidebar.rs:34,47,247`;
   the row's avatar slot is a 16 pt leading element, `sidebar.rs:380`).
 - `demo/opencode/home.png` — colored lettermark chips (single white letter on a
-  saturated fill) and status dots. The badge is that chip style; the online dot
-  is that dot style.
+  saturated fill) and status dots. The badge borrows the chip idea: a small
+  mark on a corner disc; the online dot is that dot style.
 - `demo/settings-dark.png`, `demo/settings-light.png` — grouped cards and the
   Auto/Light/Dark control: theme track (T-37); the gallery only consumes
   `cx.system_dark()` and `rune::tooling --theme` for its two renders.
@@ -50,19 +50,19 @@ the sidebar rows are all Rune/rune-kit.
 - Circle, not the demo's rounded square, for the photo/initials face: the ticket
   and the existing room rows (`lib.rs` avatar, 36 pt circle) are circles; the
   demo's square chips stay the sidebar's 16 pt lettermark look.
-- Platform badge = lettermark chip (T-43's icon set not merged yet): height
-  `max(0.42 * size, 10)`, radius 4, brand fill (`platform_accent`, white text
-  >= 4.5:1), font `0.6 * height`, pinned flush bottom-right. Skipped below
-  32 pt: at 24 pt the chip would cover the whole face.
-- Online dot: `max(0.28 * size, 6)`, 1 pt ring in `theme.bg`, bottom-left rim
-  (the badge owns bottom-right). Slot only — who is online is the integration
+- Platform badge = T-43's brand mark (`design::icons::Icon::element`) on a
+  small surface-coloured disc (`theme.bg`), pinned top-right, so the logo reads
+  on any photo; skipped below 32 pt: the chip would cover the whole face.
+  Manager review moved the badge to the top-right and put presence on the
+  bottom-right rim (`0.28 * size`, min 6, 1 pt `theme.bg` ring); the two coexist.
+- Online dot: bottom-right rim. Slot only — who is online is the integration
   ticket's call.
-- Initials: first letter of up to two words, FNV-stable colour ramp
-  (`initials_color`, same hash as the current rows); channels draw `#`.
-  While `Pixels` is still empty (decode in flight) the initials stay visible;
-  a failed fetch (`mark_failed`) keeps initials forever. Never a broken image.
-- Group/channel variants are `chat_core::PeerKind`: they change the fallback
-  glyph and the accessible label, nothing else.
+- Initials: first letter of up to two words, centred both ways, font
+  `0.4 * size` clamped to 8-22 pt at weight 500, FNV-stable colour ramp
+  (`initials_color`, same hash as the current rows). Channels and groups draw
+  initials too (T-43 ships no group glyph). While `Pixels` is still empty
+  (decode in flight) the initials stay visible; a failed fetch (`mark_failed`)
+  keeps initials forever. Never a broken image.
 - Signed URLs (WhatsApp/IG) never log: `AvatarRef`'s `Debug` redacts a URL that
   carries a query string.
 
