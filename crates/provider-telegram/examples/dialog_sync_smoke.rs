@@ -3,8 +3,8 @@
 //! network, no session.
 
 use chat_core::{
-    AppState, PeerKind, Platform, ProviderEvent, RoomId, SyncPhase, next_unread_row, server_unread,
-    sync_complete, sync_done, sync_phase_for,
+    AppState, AuthState, PeerKind, Platform, ProviderEvent, RoomId, SyncPhase, next_unread_row,
+    server_unread, sync_complete, sync_done, sync_phase_for,
 };
 use provider_telegram::{DialogSnapshot, dialog_events, display_name};
 
@@ -109,26 +109,53 @@ fn main() {
         SyncPhase::Syncing
     );
 
+    // T-24's law sync_progress_requires_connected: progress before a Connected
+    // event is dropped, so a stale watchdog cannot mark a dead session synced.
+    assert!(app.sync_state(Platform::Telegram).is_none());
     app.reduce(ProviderEvent::SyncProgress {
         platform: Platform::Telegram,
         phase: SyncPhase::Syncing,
-        done: 99,
+        done: 1,
         total: Some(2),
     });
-    let sync = app.platform_slot(Platform::Telegram).map(|slot| slot.sync());
-    // done is clamped and a complete sync is UpToDate, not Syncing.
-    assert_eq!(sync.map(|state| state.phase()), Some(SyncPhase::UpToDate));
-    assert_eq!(sync.map(|state| state.done()), Some(2));
+    assert!(app.sync_state(Platform::Telegram).is_none());
+
+    app.reduce(ProviderEvent::AuthChanged {
+        platform: Platform::Telegram,
+        state: AuthState::Connected,
+        detail: None,
+        flow_id: None,
+    });
+    app.reduce(ProviderEvent::SyncProgress {
+        platform: Platform::Telegram,
+        phase: SyncPhase::Syncing,
+        done: 1,
+        total: Some(2),
+    });
+    let sync = app.sync_state(Platform::Telegram);
+    assert_eq!(sync.map(|state| state.phase()), Some(SyncPhase::Syncing));
+    assert_eq!(sync.map(|state| state.done()), Some(1));
     assert_eq!(sync.and_then(|state| state.total()), Some(2));
 
     app.reduce(ProviderEvent::SyncProgress {
         platform: Platform::Telegram,
         phase: SyncPhase::UpToDate,
-        done: 1,
+        done: 2,
         total: Some(2),
     });
-    let partial = app.platform_slot(Platform::Telegram).map(|slot| slot.sync());
-    assert_eq!(partial.map(|state| state.phase()), Some(SyncPhase::Syncing));
+    let complete = app.sync_state(Platform::Telegram);
+    assert_eq!(complete.map(|state| state.phase()), Some(SyncPhase::UpToDate));
+    assert_eq!(complete.map(|state| state.done()), Some(2));
+
+    // UpToDate never regresses to Syncing (law sync_up_to_date_terminal).
+    app.reduce(ProviderEvent::SyncProgress {
+        platform: Platform::Telegram,
+        phase: SyncPhase::Syncing,
+        done: 9,
+        total: Some(10),
+    });
+    let terminal = app.sync_state(Platform::Telegram);
+    assert_eq!(terminal.map(|state| state.phase()), Some(SyncPhase::UpToDate));
 
     println!("dialog_sync_smoke OK");
 }

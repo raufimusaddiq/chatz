@@ -963,7 +963,7 @@ fn message_event(message: &Message) -> Option<ProviderEvent> {
         unified.advance_status(MessageStatus::Sent);
     } else if let Some(name) = message.sender().and_then(peer_sender_name) {
         // Group/channel authors are shown by name, never by a raw id.
-        unified.set_sender(Some(name));
+        unified.set_sender_name(Some(name));
     }
     Some(ProviderEvent::MessageReceived { message: unified })
 }

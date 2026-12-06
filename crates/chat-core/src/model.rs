@@ -191,13 +191,12 @@ pub struct UnifiedMessage {
     id: MessageId,
     timestamp: i64,
     is_from_me: bool,
+    /// Human sender name resolved by the provider (group participant or
+    /// contact push name). Never a raw JID in the UI; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_name: Option<String>,
     content: MessageContent,
     status: MessageStatus,
-    /// Display name of the author for group/channel messages. Never a raw id.
-    /// ponytail: in-memory only (not a SQLite column), so names for old rows
-    /// are lost on restart; add a `sender` column when that matters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sender: Option<String>,
 }
 
 impl UnifiedMessage {
@@ -215,21 +214,23 @@ impl UnifiedMessage {
             id,
             timestamp,
             is_from_me,
+            sender_name: None,
             content,
             status: MessageStatus::Sending,
-            sender: None,
         }
     }
 
     /// Used by the store when rebuilding a message from SQLite. Not part of the
     /// public mutation surface, so callers outside this crate cannot jump a
     /// message to an arbitrary status.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore(
         platform: Platform,
         room_id: RoomId,
         id: MessageId,
         timestamp: i64,
         is_from_me: bool,
+        sender_name: Option<String>,
         content: MessageContent,
         status: MessageStatus,
     ) -> Self {
@@ -239,9 +240,9 @@ impl UnifiedMessage {
             id,
             timestamp,
             is_from_me,
+            sender_name,
             content,
             status,
-            sender: None,
         }
     }
 
@@ -265,6 +266,10 @@ impl UnifiedMessage {
         self.is_from_me
     }
 
+    pub fn sender_name(&self) -> Option<&str> {
+        self.sender_name.as_deref()
+    }
+
     pub fn content(&self) -> &MessageContent {
         &self.content
     }
@@ -273,21 +278,28 @@ impl UnifiedMessage {
         self.status
     }
 
-    /// Sender display name for an incoming group/channel message. `None` when
-    /// the provider could not resolve a name; never a raw id.
-    pub fn sender(&self) -> Option<&str> {
-        self.sender.as_deref()
-    }
-
-    pub fn set_sender(&mut self, sender: Option<String>) {
-        self.sender = sender;
+    /// Set the provider-resolved sender name on a freshly built message.
+    /// `None`/empty keeps the existing value (same rule as `refresh_content`).
+    pub fn set_sender_name(&mut self, sender_name: Option<String>) {
+        if sender_name.is_some() {
+            self.sender_name = sender_name;
+        }
     }
 
     /// L2: only payload fields follow a re-delivered event; status is never
     /// overwritten here, so it can only move through `advance_status`.
-    pub(crate) fn refresh_content(&mut self, content: MessageContent, timestamp: i64) {
+    pub(crate) fn refresh_content(
+        &mut self,
+        content: MessageContent,
+        timestamp: i64,
+        sender_name: Option<String>,
+    ) {
         self.content = content;
         self.timestamp = timestamp;
+        // A later delivery may resolve a better name; never erase one.
+        if sender_name.is_some() {
+            self.sender_name = sender_name;
+        }
     }
 
     /// L1: only advance through the total transition function. Late events that

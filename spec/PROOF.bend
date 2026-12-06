@@ -1199,7 +1199,96 @@ def Laws.redirect_default_relay(debug):
     case False{}:
       {==}
 
-# T-25: server unread and sync progress.
+# T-24: WhatsApp history sync progress and backfill safety.
+
+def Laws.sync_connecting_to_syncing():
+  {==}
+
+def Laws.sync_syncing_to_up_to_date():
+  {==}
+
+def Laws.sync_never_regresses():
+  {==}
+
+def Laws.sync_up_to_date_terminal():
+  {==}
+
+def Laws.sync_error_from_any(curr):
+  match curr:
+    case Laws.SyncConnecting{}:
+      {==}
+    case Laws.SyncSyncing{}:
+      {==}
+    case Laws.SyncUpToDate{}:
+      {==}
+    case Laws.SyncFailed{}:
+      {==}
+
+def Laws.sync_error_terminal():
+  {==}
+
+def Laws.sync_progress_requires_connected(auth):
+  match auth:
+    case Laws.Disconnected{}:
+      {==}
+    case Laws.WaitingForQr{}:
+      {==}
+    case Laws.WaitingForPhone{}:
+      {==}
+    case Laws.WaitingForUsername{}:
+      {==}
+    case Laws.WaitingForCode{}:
+      {==}
+    case Laws.WaitingForPassword{}:
+      {==}
+    case Laws.WaitingForCookies{}:
+      {==}
+    case Laws.Submitting{}:
+      {==}
+    case Laws.Connected{}:
+      {==}
+    case Laws.Error{}:
+      {==}
+
+def Laws.sync_history_never_unread(curr):
+  {==}
+
+def Laws.sync_history_never_toasts(ts, watermark):
+  {==}
+
+def Laws.sync_quiet_completes_after_threshold():
+  {==}
+
+def Laws.sync_quiet_not_before_threshold():
+  {==}
+
+def Laws.sync_quiet_needs_a_chunk():
+  {==}
+
+def Laws.sync_history_missing_errors():
+  {==}
+
+def Laws.sync_history_present_no_error(now, connected_at, wait, fresh_pairing):
+  match connected_at:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def Laws.sync_history_not_connected_no_error(now, wait, fresh_pairing):
+  {==}
+
+def Laws.sync_history_missing_only_after_pairing(now, connected_at, wait):
+  match connected_at:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def Laws.restored_session_no_history_error():
+  {==}
+
+# T-25: Telegram server unread and progress accounting.
 def Laws.unread_server_replaces(server, local):
   {==}
 

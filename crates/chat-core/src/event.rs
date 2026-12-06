@@ -37,8 +37,18 @@ pub enum AuthState {
     Error,
 }
 
-/// Phase of a provider's initial sync. The shared shape T-24 (WhatsApp) also
-/// emits. Rust mirror of `SyncPhase` in `spec/LAWS.bend`.
+/// User input that advances an auth flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthInput {
+    Phone(String),
+    Code(String),
+    Password(String),
+}
+
+/// How far a platform's initial history sync has progressed. Shared by every
+/// provider so the UI can render one status line. Mirrors `SyncPhase` in
+/// `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncPhase {
@@ -47,15 +57,6 @@ pub enum SyncPhase {
     Syncing,
     UpToDate,
     Error,
-}
-
-/// User input that advances an auth flow.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthInput {
-    Phone(String),
-    Code(String),
-    Password(String),
 }
 
 /// Events emitted by any provider and applied by the single-owner reducer.
@@ -94,13 +95,6 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_timestamp: Option<i64>,
     },
-    /// T-25: initial-sync progress. Shared with T-24 (WhatsApp).
-    SyncProgress {
-        platform: Platform,
-        phase: SyncPhase,
-        done: u32,
-        total: Option<u32>,
-    },
     MessageReceived {
         message: UnifiedMessage,
     },
@@ -136,6 +130,17 @@ pub enum ProviderEvent {
     SidecarCrashed {
         platform: Platform,
     },
+    /// History sync progress for one platform. `done`/`total` are the
+    /// provider's own counters (WhatsApp reports a percentage, so total is
+    /// 100). The reducer clamps the phase monotonically per session.
+    SyncProgress {
+        platform: Platform,
+        phase: SyncPhase,
+        #[serde(default)]
+        done: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
+    },
 }
 
 impl ProviderEvent {
@@ -148,9 +153,9 @@ impl ProviderEvent {
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
             | Self::DialogUpserted { platform, .. }
-            | Self::SyncProgress { platform, .. }
             | Self::SessionCookies { platform, .. }
-            | Self::SidecarCrashed { platform } => *platform,
+            | Self::SidecarCrashed { platform }
+            | Self::SyncProgress { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
         }

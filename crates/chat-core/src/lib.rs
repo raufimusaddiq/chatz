@@ -33,8 +33,8 @@ pub use settings::{
 pub use state::{
     AppState, FetchOutcome, PlatformSlot, RAM_ROOM_WINDOW, RoomState, SyncState, WindowState,
     exhausted_after_fetch, fetch_clears_guard, history_fetch_allowed, live_enters_window,
-    next_unread_row, notify_on_new_row, own_message_while_shifted, pill_increments, server_unread,
-    sync_complete, sync_done, sync_phase_for, unread_total, window_capacity,
-    window_state_for_has_newer, window_trim_len,
+    next_sync_phase, next_unread_row, notify_on_new_row, own_message_while_shifted, pill_increments,
+    server_unread, sync_complete, sync_done, sync_phase_for, sync_progress_allowed, unread_total,
+    window_capacity, window_state_for_has_newer, window_trim_len,
 };
 pub use store::{SEARCH_PAGE_MAX, SearchPage, Store, search_next_offset, search_page_size};
