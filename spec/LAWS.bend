@@ -4299,3 +4299,27 @@ def avatar_face(has_image: Bool, failed: Bool) -> AvatarFace:
 
 law avatar_fallback_initials:
   {avatar_face(False{}, False{}) == AvatarInitials{} : AvatarFace}
+
+# ---------------------------------------------------------------------------
+# Motion (T-39)
+# ---------------------------------------------------------------------------
+
+# Under Reduce Motion a non-essential motion (travel, scale, reflow) lands at
+# once; essential feedback (opacity, colour, presence) keeps its duration.
+# Rust counterpart: app_ui::design::motion::duration, called from
+# app_ui::design::motion::resolve inside Motion::new.
+
+def motion_duration(reduced: Nat, essential: Nat, duration: Nat) -> Nat:
+  match reduced:
+    case 1n+p:
+      match essential:
+        case 1n+p:
+          duration
+        case _:
+          0n
+    case _:
+      duration
+
+law motion_reduced_disables_nonessential:
+  for duration: Nat
+  {motion_duration(1n, 0n, duration) == 0n : Nat}

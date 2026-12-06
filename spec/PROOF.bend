@@ -1712,3 +1712,6 @@ def Laws.avatar_fetch_visible_only():
 
 def Laws.avatar_fallback_initials():
   {==}
+
+def Laws.motion_reduced_disables_nonessential(duration):
+  {==}
