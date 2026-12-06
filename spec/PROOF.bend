@@ -1699,3 +1699,16 @@ def Laws.settings_theme_known_dark():
 
 def Laws.settings_unknown_theme_defaults(raw):
   {==}
+
+# ---------------------------------------------------------------------------
+# T-45: Avatars
+# ---------------------------------------------------------------------------
+
+def Laws.avatar_version_refresh():
+  {==}
+
+def Laws.avatar_fetch_visible_only():
+  {==}
+
+def Laws.avatar_fallback_initials():
+  {==}

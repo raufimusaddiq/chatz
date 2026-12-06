@@ -21,6 +21,9 @@ use crate::model::{MessageId, Platform, RoomId};
 /// Cap for a single image download. Anything larger fails cleanly; Rune's
 /// decoder (T-31) never receives an unbounded buffer.
 pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// One avatar photo: small by construction (the list shows 24-56 pt), so the
+/// `avatar` variant caps far below the image cap.
+pub const MAX_AVATAR_BYTES: u64 = 512 * 1024;
 pub const MAX_STICKER_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_VOICE_BYTES: u64 = 16 * 1024 * 1024;
@@ -72,6 +75,9 @@ pub enum MediaVariant {
     Thumb,
     /// The full media file, downloaded on demand.
     Full,
+    /// A profile photo / channel picture (T-45). Small size cap, image MIME
+    /// allowlist only; keyed with the owner's avatar version.
+    Avatar,
 }
 
 impl MediaVariant {
@@ -79,6 +85,7 @@ impl MediaVariant {
         match self {
             Self::Thumb => "thumb",
             Self::Full => "full",
+            Self::Avatar => "avatar",
         }
     }
 }
@@ -243,6 +250,8 @@ mod opt_base64 {
 pub enum MediaError {
     #[error("media is above the {kind:?} size cap")]
     TooLarge { kind: MediaKind },
+    #[error("avatar source is not an image: {0}")]
+    NotImage(String),
     #[error("no downloader is registered for {0:?}")]
     NoFetcher(Platform),
     #[error("media queue is full")]
@@ -407,6 +416,10 @@ pub fn safe_extension(kind: MediaKind, mime: Option<&str>) -> Option<&'static st
         MediaKind::Voice | MediaKind::Audio => Some("ogg"),
         MediaKind::File => None,
     }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.to_ascii_lowercase().starts_with("image/")
 }
 
 fn mime_extension(mime: &str) -> Option<&'static str> {
@@ -941,9 +954,25 @@ impl MediaService {
         retry: bool,
     ) -> Result<MediaKey, MediaError> {
         let key = media.key(variant);
-        if media.exceeds_cap() {
+        let cap = match variant {
+            MediaVariant::Avatar => MAX_AVATAR_BYTES,
+            _ => media.kind.max_download_bytes(),
+        };
+        if media.size_bytes.is_some_and(|size| size > cap) {
             self.set_failed(&key);
             return Err(MediaError::TooLarge { kind: media.kind });
+        }
+        // Avatars are photos only: a source that resolves to anything else is
+        // refused instead of cached.
+        if variant == MediaVariant::Avatar
+            && media
+                .mime
+                .as_deref()
+                .is_some_and(|mime| !is_image_mime(mime))
+        {
+            let mime = media.mime.clone().unwrap_or_default();
+            self.set_failed(&key);
+            return Err(MediaError::NotImage(mime));
         }
         {
             let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
