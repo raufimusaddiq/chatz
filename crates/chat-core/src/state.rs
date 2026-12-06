@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::auth::{can_send, next_auth};
-use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent};
+use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
 use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
 
@@ -237,6 +237,55 @@ fn next_unread(current: u32, is_from_me: bool) -> u32 {
     }
 }
 
+/// T-25: Telegram's server-side unread count replaces the local count on sync.
+/// The local value is ignored, so a replay or a re-connect applies the same
+/// server value again instead of adding to it. Mirrors `server_unread` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: unread_server_replaces
+/// LAW: unread_server_idempotent
+pub fn server_unread(server: u32, _local: u32) -> u32 {
+    server
+}
+
+/// T-25: clamp a sync's done counter to its known total, so progress never
+/// reports more dialogs than exist. Mirrors `sync_done` in `spec/LAWS.bend`.
+///
+/// LAW: sync_done_caps_at_total
+/// LAW: sync_done_without_total_keeps
+pub fn sync_done(done: u32, total: Option<u32>) -> u32 {
+    match total {
+        Some(total) => done.min(total),
+        None => done,
+    }
+}
+
+/// T-25: a sync is complete only when the total is known and done reached it.
+/// Mirrors `sync_complete` in `spec/LAWS.bend`.
+///
+/// LAW: sync_complete_at_total
+/// LAW: sync_partial_not_complete
+/// LAW: sync_no_total_not_complete
+pub fn sync_complete(done: u32, total: Option<u32>) -> bool {
+    match total {
+        Some(total) => done >= total,
+        None => false,
+    }
+}
+
+/// T-25: phase a sync takes once it is (in)complete. Mirrors `sync_phase_for`
+/// in `spec/LAWS.bend`.
+///
+/// LAW: sync_phase_complete_up_to_date
+/// LAW: sync_phase_partial_syncing
+pub fn sync_phase_for(complete: bool) -> SyncPhase {
+    if complete {
+        SyncPhase::UpToDate
+    } else {
+        SyncPhase::Syncing
+    }
+}
+
 /// L3: opening a room floors the badge at zero. Mirrors `reset_unread`.
 ///
 /// LAW: unread_reset_is_zero
@@ -245,16 +294,62 @@ fn reset_unread() -> u32 {
     0
 }
 
+/// T-25: initial-sync progress for one platform. `done` is always the clamped
+/// value; `phase` is the provider's reported phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncState {
+    phase: SyncPhase,
+    done: u32,
+    total: Option<u32>,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self {
+            phase: SyncPhase::Connecting,
+            done: 0,
+            total: None,
+        }
+    }
+}
+
+impl SyncState {
+    pub(crate) fn new(phase: SyncPhase, done: u32, total: Option<u32>) -> Self {
+        Self {
+            phase,
+            done: sync_done(done, total),
+            total,
+        }
+    }
+
+    pub fn phase(&self) -> SyncPhase {
+        self.phase
+    }
+
+    pub fn done(&self) -> u32 {
+        self.done
+    }
+
+    pub fn total(&self) -> Option<u32> {
+        self.total
+    }
+}
+
 /// One platform's auth state. Isolated per platform so a crash on one network
 /// cannot change another's (L5).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlatformSlot {
     auth: AuthState,
+    sync: SyncState,
 }
 
 impl PlatformSlot {
     pub fn auth(&self) -> AuthState {
         self.auth
+    }
+
+    pub fn sync(&self) -> SyncState {
+        self.sync
     }
 
     pub fn is_connected(&self) -> bool {
@@ -421,6 +516,12 @@ impl RoomState {
         self.unread_count = reset_unread();
     }
 
+    /// T-25: the provider's server unread replaces the local count. Mirrors
+    /// `server_unread` in `spec/LAWS.bend`; called from `AppState::reduce`.
+    pub(crate) fn apply_server_unread(&mut self, server: u32) {
+        self.unread_count = server_unread(server, self.unread_count);
+    }
+
     fn is_newer_than_watermark(&self, key: &(i64, MessageId)) -> bool {
         self.watermark
             .as_ref()
@@ -553,6 +654,40 @@ impl AppState {
                 let key = (room.platform, room.id.clone());
                 self.rooms.insert(key.clone(), room);
                 self.room_states.entry(key).or_default();
+                false
+            }
+            // T-25: the provider's unread replaces the local count once. A
+            // replay applies the same server value again (idempotent), and
+            // history messages never reach this path.
+            ProviderEvent::DialogUpserted {
+                platform,
+                room_id,
+                unread,
+                ..
+            } => {
+                self.room_states
+                    .entry((platform, room_id))
+                    .or_default()
+                    .apply_server_unread(unread);
+                false
+            }
+            // T-25: progress is per-platform state; done is clamped to total.
+            ProviderEvent::SyncProgress {
+                platform,
+                phase,
+                done,
+                total,
+            } => {
+                // Connecting/Error are explicit; the two progress phases are
+                // derived from the counters so a provider cannot report
+                // UpToDate before done reaches total (laws sync_complete_*).
+                let phase = match phase {
+                    SyncPhase::Connecting | SyncPhase::Error => phase,
+                    SyncPhase::Syncing | SyncPhase::UpToDate => {
+                        sync_phase_for(sync_complete(done, total))
+                    }
+                };
+                self.slot_mut(platform).sync = SyncState::new(phase, done, total);
                 false
             }
             ProviderEvent::MessageReceived { message } => {

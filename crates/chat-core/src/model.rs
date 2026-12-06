@@ -108,6 +108,15 @@ impl Platform {
     }
 }
 
+/// Kind of a Telegram peer: a person, a group, or a broadcast channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerKind {
+    User,
+    Group,
+    Channel,
+}
+
 /// L1 status lattice. Mirrors `MsgStatus` in `spec/LAWS.bend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +193,11 @@ pub struct UnifiedMessage {
     is_from_me: bool,
     content: MessageContent,
     status: MessageStatus,
+    /// Display name of the author for group/channel messages. Never a raw id.
+    /// ponytail: in-memory only (not a SQLite column), so names for old rows
+    /// are lost on restart; add a `sender` column when that matters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
 }
 
 impl UnifiedMessage {
@@ -203,6 +217,7 @@ impl UnifiedMessage {
             is_from_me,
             content,
             status: MessageStatus::Sending,
+            sender: None,
         }
     }
 
@@ -226,6 +241,7 @@ impl UnifiedMessage {
             is_from_me,
             content,
             status,
+            sender: None,
         }
     }
 
@@ -255,6 +271,16 @@ impl UnifiedMessage {
 
     pub fn status(&self) -> MessageStatus {
         self.status
+    }
+
+    /// Sender display name for an incoming group/channel message. `None` when
+    /// the provider could not resolve a name; never a raw id.
+    pub fn sender(&self) -> Option<&str> {
+        self.sender.as_deref()
+    }
+
+    pub fn set_sender(&mut self, sender: Option<String>) {
+        self.sender = sender;
     }
 
     /// L2: only payload fields follow a re-delivered event; status is never

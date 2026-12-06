@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::model::{MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage};
+use crate::model::{
+    MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
+};
 
 /// Which way a loaded page moves the RAM window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,18 @@ pub enum AuthState {
     WaitingForCookies,
     Submitting,
     Connected,
+    Error,
+}
+
+/// Phase of a provider's initial sync. The shared shape T-24 (WhatsApp) also
+/// emits. Rust mirror of `SyncPhase` in `spec/LAWS.bend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncPhase {
+    #[default]
+    Connecting,
+    Syncing,
+    UpToDate,
     Error,
 }
 
@@ -62,6 +76,30 @@ pub enum ProviderEvent {
     },
     RoomUpserted {
         room: Room,
+    },
+    /// T-25: one dialog's list metadata, including the provider's server-side
+    /// unread count. The room itself still arrives as `RoomUpserted`. The
+    /// reducer applies `unread` through `server_unread` (law
+    /// `unread_server_replaces`), so the server value replaces the local one
+    /// once and never double counts a replayed history message.
+    DialogUpserted {
+        platform: Platform,
+        room_id: RoomId,
+        unread: u32,
+        pinned: bool,
+        archived: bool,
+        peer_kind: PeerKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_timestamp: Option<i64>,
+    },
+    /// T-25: initial-sync progress. Shared with T-24 (WhatsApp).
+    SyncProgress {
+        platform: Platform,
+        phase: SyncPhase,
+        done: u32,
+        total: Option<u32>,
     },
     MessageReceived {
         message: UnifiedMessage,
@@ -109,6 +147,8 @@ impl ProviderEvent {
             | Self::MessageStatusUpdated { platform, .. }
             | Self::Typing { platform, .. }
             | Self::HistoryFetchDone { platform, .. }
+            | Self::DialogUpserted { platform, .. }
+            | Self::SyncProgress { platform, .. }
             | Self::SessionCookies { platform, .. }
             | Self::SidecarCrashed { platform } => *platform,
             Self::RoomUpserted { room } => room.platform,

@@ -2837,3 +2837,96 @@ law slack_release_unbaked_missing:
   for env: Bool
   for file: Bool
   {slack_cred_source(ReleaseBuild{}, env, file, False{}) == SCMissing{} : SlackCredSource}
+
+# ---------------------------------------------------------------------------
+# T-25: Telegram server unread and sync progress
+# ---------------------------------------------------------------------------
+# A provider that lists a platform's dialogs receives the authoritative unread
+# count from the server. On initial sync it REPLACES the local counter for that
+# room; it never adds to a count the local model already accumulated, so a
+# replayed history message or a second sync cannot double count. Rust
+# counterpart: chat_core::state::server_unread, called from
+# RoomState::apply_server_unread (AppState::reduce -> DialogUpserted).
+
+def server_unread(server: Nat, local: Nat) -> Nat:
+  server
+
+law unread_server_replaces:
+  for server: Nat
+  for local: Nat
+  {server_unread(server, local) == server : Nat}
+
+law unread_server_idempotent:
+  for server: Nat
+  {server_unread(server, server) == server : Nat}
+
+# Sync progress: done is clamped to the known total, so it never reports more
+# work than exists; completion means the total is known and done reached it.
+# Rust counterparts: chat_core::state::{sync_done, sync_complete,
+# sync_phase_for}, called from AppState::reduce (SyncProgress) and from
+# provider-telegram's dialog pager.
+
+type SyncPhase is Data:
+  SyncConnecting{}
+  SyncSyncing{}
+  SyncUpToDate{}
+  SyncError{}
+
+def sync_done_cmp(r: Cmp, done: Nat, total: Nat) -> Nat:
+  match r:
+    case GT{}:
+      total
+    case _:
+      done
+
+def sync_done_known(+done: Nat, +total: Nat) -> Nat:
+  sync_done_cmp(Nat.cmp(done, total), done, total)
+
+def sync_done(done: Nat, total_known: Bool, total: Nat) -> Nat:
+  match total_known:
+    case True{}:
+      sync_done_known(done, total)
+    case False{}:
+      done
+
+def sync_complete_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def sync_complete(done: Nat, total_known: Bool, total: Nat) -> Bool:
+  match total_known:
+    case False{}:
+      False{}
+    case True{}:
+      sync_complete_cmp(Nat.cmp(done, total))
+
+def sync_phase_for(complete: Bool) -> SyncPhase:
+  match complete:
+    case True{}:
+      SyncUpToDate{}
+    case False{}:
+      SyncSyncing{}
+
+law sync_done_caps_at_total:
+  {sync_done(999n, True{}, 10n) == 10n : Nat}
+
+law sync_done_without_total_keeps:
+  {sync_done(7n, False{}, 0n) == 7n : Nat}
+
+law sync_complete_at_total:
+  {sync_complete(10n, True{}, 10n) == True{} : Bool}
+
+law sync_partial_not_complete:
+  {sync_complete(9n, True{}, 10n) == False{} : Bool}
+
+law sync_no_total_not_complete:
+  {sync_complete(0n, False{}, 0n) == False{} : Bool}
+
+law sync_phase_complete_up_to_date:
+  {sync_phase_for(True{}) == SyncUpToDate{} : SyncPhase}
+
+law sync_phase_partial_syncing:
+  {sync_phase_for(False{}) == SyncSyncing{} : SyncPhase}

@@ -1198,3 +1198,31 @@ def Laws.redirect_default_relay(debug):
       {==}
     case False{}:
       {==}
+
+# T-25: server unread and sync progress.
+def Laws.unread_server_replaces(server, local):
+  {==}
+
+def Laws.unread_server_idempotent(server):
+  {==}
+
+def Laws.sync_done_caps_at_total():
+  {==}
+
+def Laws.sync_done_without_total_keeps():
+  {==}
+
+def Laws.sync_complete_at_total():
+  {==}
+
+def Laws.sync_partial_not_complete():
+  {==}
+
+def Laws.sync_no_total_not_complete():
+  {==}
+
+def Laws.sync_phase_complete_up_to_date():
+  {==}
+
+def Laws.sync_phase_partial_syncing():
+  {==}
