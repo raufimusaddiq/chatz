@@ -91,7 +91,7 @@ fn kind_button(k: &Kit, kind: ToastKind) -> El {
         ToastKind::Error => "Error",
     };
     Button::new(label)
-        .variant(ButtonVariant::Ghost)
+        .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .on_press(move |s: &mut Gallery| {
             s.toasts.show(ToastSpec::new(kind, format!("{label} toast")), s.now);
@@ -122,7 +122,7 @@ fn toast_card(k: &Kit) -> El {
                 .gap(8.0)
                 .child(
                     Button::new("With action")
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Regular)
                         .on_press(|s: &mut Gallery| {
                             s.toasts.show(
@@ -161,7 +161,7 @@ fn sync_card(k: &Kit) -> El {
                         .color(k.c.text_muted),
                 )
                 .child(Spinner::new().build(k))
-                .child(text("Spinner — AI activity").font(k.ty.small).color(k.c.text_muted)),
+                .child(text("Spinner — busy").font(k.ty.small).color(k.c.text_muted)),
         )
 }
 

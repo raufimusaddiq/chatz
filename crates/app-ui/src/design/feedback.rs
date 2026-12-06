@@ -492,6 +492,7 @@ pub fn empty_state<S: 'static>(
         .w_full()
         .items_center()
         .gap(12.0)
+        .px(16.0)
         .py(24.0)
         .child(icon(preset.glyph(), 40.0).color(k.c.icon_muted).a11y_hidden())
         .child(text(preset.title()).font(k.ty.body_medium).color(k.c.text_base))
