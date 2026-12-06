@@ -22,36 +22,38 @@ pub use rune_kit::{
 pub fn kit(dark: bool) -> Kit {
     let mut k = Kit::neutral(dark);
     let accent = rune::system_accent().accent(dark);
-    k.c.bg_accent = accent;
+    // Fills read the accent stepped until white ink clears 4.6:1 (badges,
+    // switch-on, submit); text, icons and the focus ring keep the raw hue.
+    let fill = accent_ink_safe(accent);
+    k.c.bg_accent = fill;
     k.c.text_accent = accent;
     k.c.icon_accent = accent;
     k.c.border_focus = accent;
-    // Primary reads as the accent action: the accent stepped toward black
-    // until white ink clears 4.5:1, and hover/pressed overlay it with a
-    // white ramp big enough to see (each step >= ~6% luminance).
-    k.c.bg_icon_button_contrast = accent_ink_safe(accent);
+    k.c.bg_icon_button_contrast = fill;
+    k.c.bg_contrast = fill;
+    k.c.text_contrast = Color::WHITE;
     k.c.submit_fg = Color::WHITE;
     k.c.submit_icon = Color::WHITE;
-    k.c.submit_hover = Color::WHITE.alpha(0.16);
-    k.c.contrast_hover = Color::WHITE.alpha(0.16);
-    k.c.contrast_pressed = Color::WHITE.alpha(0.42);
+    // The 20% white sheen would wash the white label under it: neutralize.
+    k.c.submit_highlight = Color::TRANSPARENT;
+    // Hover and pressed darken instead: a black ramp, each step >= ~6%
+    // luminance, so white ink only gains contrast.
+    k.c.submit_hover = Color::BLACK.alpha(0.22);
+    k.c.contrast_hover = Color::BLACK.alpha(0.22);
+    k.c.contrast_pressed = Color::BLACK.alpha(0.5);
     k
 }
 
-/// `accent` darkened until white on it clears 4.5:1.
+/// `accent` darkened until white ink clears 4.6:1, targeting 4.75 so blend
+/// quantization still lands above it. Mixing toward black scales luminance
+/// linearly, so the mix that lands the target is closed-form.
 fn accent_ink_safe(accent: Color) -> Color {
-    let mut t = 0.0;
-    let mut fill = accent;
-    while contrast(fill, Color::WHITE) < 4.5 && t < 0.65 {
-        t += 0.05;
-        fill = accent.mix(Color::BLACK, t);
+    let need = 1.05 / 4.75 - 0.05;
+    let l = accent.luminance();
+    if l <= need {
+        return accent;
     }
-    fill
-}
-
-fn contrast(a: Color, b: Color) -> f32 {
-    let (hi, lo) = (a.luminance().max(b.luminance()), a.luminance().min(b.luminance()));
-    (hi + 0.05) / (lo + 0.05)
+    accent.mix(Color::BLACK, 1.0 - need / l)
 }
 
 /// A button's kind. `Primary` is the one strong action per view.
@@ -90,28 +92,40 @@ impl Kind {
     }
 }
 
-/// A push button: `button(Kind::Primary, "Send", Size::Md).on_press(..).build(&kit(dark))`.
-/// Handlers attach on the returned builder; a disabled button drops them.
-pub fn button(kind: Kind, label: impl Into<String>, size: Size) -> Button {
-    Button::new(label).variant(kind.variant()).control_size(control_size(size))
+/// A push button: `button(&kit, Kind::Primary, "Send", Size::Md).on_press(..)
+/// .build(&kit)`. The spinner slot is reserved (invisible) so swapping to
+/// [`loading_button`] never changes the width. Handlers attach on the returned
+/// builder; a disabled button drops them.
+pub fn button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size) -> Button {
+    action_button(k, kind, label, size, false)
 }
 
-/// The loading state: the button's own variant colour with a spinner inside,
-/// before the label — fixed-size, so the width does not jump mid-load — and
-/// non-interactive: no focus, no press.
+/// The loading state: the button's own variant colour, built disabled (no
+/// hover, press or click) with its spinner visible in the reserved slot.
 pub fn loading_button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size) -> El {
+    action_button(k, kind, label, size, true).build(k)
+}
+
+fn action_button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size, loading: bool) -> Button {
     let kit = k.clone();
     let label_text = label.into();
-    button(kind, label_text.clone(), size)
+    Button::new(label_text.clone())
+        .variant(kind.variant())
+        .control_size(control_size(size))
+        .disabled(loading)
         .label_with(move |font, ink| {
             row()
                 .gap(6.0)
                 .center()
-                .child(Loader::new().size(12.0).color(ink).build(&kit))
+                .child(
+                    Loader::new()
+                        .size(12.0)
+                        .color(ink)
+                        .build(&kit)
+                        .opacity(if loading { 1.0 } else { 0.0 }),
+                )
                 .child(text(label_text).font(font).color(ink))
         })
-        .build(k)
-        .disabled(true)
 }
 
 /// An unread/count badge: `chat_core`'s compact label (1.2K, 99K+), accent fill.

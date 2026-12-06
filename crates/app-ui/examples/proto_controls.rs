@@ -87,10 +87,10 @@ fn buttons(k: &rune_kit::Kit) -> El {
             ("Focus", State::Focus),
             ("Disabled", State::Disabled),
         ] {
-            states = states.child(controls::button(kind, label, Size::Md).state(state).build(k));
+            states = states.child(controls::button(k, kind, label, Size::Md).state(state).build(k));
         }
         states = states
-            .child(controls::button(kind, "Sm", Size::Sm).build(k))
+            .child(controls::button(k, kind, "Sm", Size::Sm).build(k))
             .child(controls::loading_button(k, kind, "Loading", Size::Md));
         column = column
             .child(col().gap(4.0).items_start().w_full().child(
@@ -265,28 +265,37 @@ fn shots() -> ExitCode {
         eprintln!("proto_controls: cannot create {}", dir.display());
         return ExitCode::FAILURE;
     }
-    for (theme, size) in [
-        ("dark", "1440x900"),
-        ("light", "1440x900"),
-        ("dark", "1024x640"),
-        ("light", "1024x640"),
-    ] {
-        let path = dir.join(format!("T-40-controls-{theme}-{size}.png"));
-        let status = Command::new(&exe)
-            .arg("--theme")
-            .arg(theme)
-            .arg("--size")
-            .arg(size)
-            .arg("--snap")
-            .arg(&path)
-            .status();
-        match status {
-            Ok(status) if status.success() => println!("proto_controls: wrote {}", path.display()),
-            _ => eprintln!(
-                "proto_controls: screenshot {} skipped (headless GPU unavailable)",
-                path.display()
-            ),
+    for width in [1440.0, 1024.0] {
+        let height = content_height(width);
+        for theme in ["dark", "light"] {
+            let size = format!("{}x{}", width as i32, height as i32);
+            let path = dir.join(format!("T-40-controls-{theme}-{size}.png"));
+            let status = Command::new(&exe)
+                .arg("--theme")
+                .arg(theme)
+                .arg("--size")
+                .arg(&size)
+                .arg("--snap")
+                .arg(&path)
+                .status();
+            match status {
+                Ok(status) if status.success() => println!("proto_controls: wrote {}", path.display()),
+                _ => eprintln!(
+                    "proto_controls: screenshot {} skipped (headless GPU unavailable)",
+                    path.display()
+                ),
+            }
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The gallery's full height at `width`, so a screenshot shows every section.
+fn content_height(width: f32) -> f32 {
+    let mut runtime = App::new(spec()).headless_runtime((width, 900.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    runtime
+        .presented("sec-badges")
+        .map_or(900.0, |(rect, _)| rect[1] + rect[3] + 32.0)
 }
