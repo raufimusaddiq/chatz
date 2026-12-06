@@ -4,7 +4,7 @@
 
 use chat_core::{
     AppAction, AppState, AuthState, MessageContent, MessageId, PeerKind, Platform, ProviderEvent,
-    RoomId, SyncPhase, UnifiedMessage, next_unread_row, snapshot_unread,
+    RoomId, SyncPhase, UnifiedMessage, advance_snapshot_watermark, next_unread_row, snapshot_unread,
     snapshot_watermark_accepts, sync_complete, sync_done, sync_phase_for,
 };
 use provider_telegram::{DialogSnapshot, dialog_events, display_name};
@@ -96,6 +96,9 @@ fn main() {
     assert_eq!(snapshot_unread(99, 3, false), 3);
     assert!(snapshot_watermark_accepts(100, Some(90)));
     assert!(!snapshot_watermark_accepts(80, Some(90)));
+    assert_eq!(advance_snapshot_watermark(Some(100), 110), Some(110));
+    assert_eq!(advance_snapshot_watermark(Some(120), 110), Some(120));
+    assert!(!snapshot_watermark_accepts(105, Some(110)));
 
     // Snapshot N=2 with last-message ts=100.
     app.reduce(ProviderEvent::DialogUpserted {
@@ -124,7 +127,22 @@ fn main() {
     });
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 3);
 
-    // An older replayed snapshot must not lower the count.
+    // The counted live message raised the watermark to 110. A snapshot that is
+    // newer than the last snapshot (105) but older than the live message does
+    // not include it, so it is ignored instead of losing the +1.
+    app.reduce(ProviderEvent::DialogUpserted {
+        platform: Platform::Telegram,
+        room_id: ada.clone(),
+        unread: 2,
+        pinned: true,
+        archived: false,
+        peer_kind: PeerKind::User,
+        last_preview: None,
+        last_timestamp: Some(105),
+    });
+    assert_eq!(app.unread_count(Platform::Telegram, &ada), 3);
+
+    // An older replayed snapshot must not lower the count either.
     app.reduce(ProviderEvent::DialogUpserted {
         platform: Platform::Telegram,
         room_id: ada.clone(),
@@ -136,6 +154,19 @@ fn main() {
         last_timestamp: Some(80),
     });
     assert_eq!(app.unread_count(Platform::Telegram, &ada), 3);
+
+    // A snapshot at ts=120 includes the 110 message and replaces correctly.
+    app.reduce(ProviderEvent::DialogUpserted {
+        platform: Platform::Telegram,
+        room_id: ada.clone(),
+        unread: 4,
+        pinned: true,
+        archived: false,
+        peer_kind: PeerKind::User,
+        last_preview: None,
+        last_timestamp: Some(120),
+    });
+    assert_eq!(app.unread_count(Platform::Telegram, &ada), 4);
 
     // A history row (not a new SQLite row) never bumps it either.
     assert_eq!(next_unread_row(3, false, false), 3);

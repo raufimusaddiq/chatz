@@ -297,9 +297,26 @@ fn next_unread(current: u32, is_from_me: bool) -> u32 {
 
 /// T-25: whether a dialog snapshot's last-message watermark is at least the
 /// one already recorded for the room. An older snapshot is ignored so a
-/// re-run of dialog paging cannot lower unread with stale data.
+/// re-run of dialog paging cannot lower unread with stale data, and a snapshot
+/// behind a counted live message is ignored too. Mirrors
+/// `snapshot_accepts` in `spec/LAWS.bend`.
+///
+/// LAW: unread_snapshot_older_than_live_ignored
 pub fn snapshot_watermark_accepts(incoming: i64, current: Option<i64>) -> bool {
     current.is_none_or(|current| incoming >= current)
+}
+
+/// T-25: raise the room watermark to include a live message that was counted.
+/// The watermark never moves backwards, so the next snapshot must be at least
+/// as new as everything already counted. Mirrors `advance_watermark` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: unread_live_advances_watermark
+pub fn advance_snapshot_watermark(current: Option<i64>, counted_ts: i64) -> Option<i64> {
+    Some(match current {
+        Some(current) if current >= counted_ts => current,
+        _ => counted_ts,
+    })
 }
 
 /// T-25: a dialog snapshot replaces unread only when it is accepted. On the
@@ -460,7 +477,14 @@ impl RoomState {
         let covered = self
             .snapshot_watermark
             .is_some_and(|snapshot| key.0 <= snapshot);
+        let counted = is_new && !is_from_me && !covered;
         self.unread_count = next_unread_live(self.unread_count, is_from_me, is_new, covered);
+        // T-25: everything we counted is now covered by the room watermark, so
+        // a later snapshot older than this live message cannot undo its +1.
+        if counted {
+            self.snapshot_watermark =
+                advance_snapshot_watermark(self.snapshot_watermark, key.0);
+        }
         if pill_increments(self.window, is_new, is_from_me) {
             self.pending_new = self.pending_new.saturating_add(1);
         }

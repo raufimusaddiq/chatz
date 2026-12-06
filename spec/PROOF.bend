@@ -1298,6 +1298,12 @@ def Laws.unread_server_idempotent(server):
 def Laws.unread_older_snapshot_ignored(server, current):
   {==}
 
+def Laws.unread_live_advances_watermark():
+  {==}
+
+def Laws.unread_snapshot_older_than_live_ignored():
+  {==}
+
 def Laws.unread_live_covered_by_snapshot_no_add(curr):
   {==}
 

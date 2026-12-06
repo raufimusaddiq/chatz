@@ -3053,6 +3053,42 @@ law unread_older_snapshot_ignored:
   for current: Nat
   {snapshot_unread(server, current, False{}) == current : Nat}
 
+# A counted live message raises the room watermark, so a snapshot that is
+# newer than the last snapshot but older than that live message is ignored.
+# Rust counterparts: chat_core::state::{advance_snapshot_watermark,
+# snapshot_watermark_accepts}, called from RoomState::apply_incoming and
+# RoomState::apply_snapshot.
+
+def snapshot_accepts_cmp(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      False{}
+    case _:
+      True{}
+
+def snapshot_accepts(incoming: Nat, has_current: Bool, current: Nat) -> Bool:
+  match has_current:
+    case False{}:
+      True{}
+    case True{}:
+      snapshot_accepts_cmp(Nat.cmp(incoming, current))
+
+def advance_watermark_cmp(r: Cmp, current: Nat, counted: Nat) -> Nat:
+  match r:
+    case LT{}:
+      counted
+    case _:
+      current
+
+def advance_watermark(+current: Nat, +counted: Nat) -> Nat:
+  advance_watermark_cmp(Nat.cmp(current, counted), current, counted)
+
+law unread_live_advances_watermark:
+  {advance_watermark(100n, 110n) == 110n : Nat}
+
+law unread_snapshot_older_than_live_ignored:
+  {snapshot_accepts(105n, True{}, 110n) == False{} : Bool}
+
 def next_unread_live(
   curr: Nat, is_from_me: Bool, is_new_row: Bool, covered: Bool
 ) -> Nat:
