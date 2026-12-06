@@ -4753,7 +4753,7 @@ law send_discard_drops_row:
 # cap dismisses from the oldest end first, so the newest toasts are the ones
 # that stay. An error toast carries no timer: it persists until dismissed
 # (close, action or the cap), while the others count down.
-# Rust counterparts: app_ui::design::feedback::bounded_trim (the trim, called
+# Rust counterparts: app_ui::design::feedback::evict_count (the trim, called
 # from ToastDeck::show) and app_ui::design::feedback::auto_closes (errors
 # persist, called from ToastDeck::show).
 
