@@ -35,8 +35,8 @@ use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramP
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    AppSpec, Cx, El, GrowthSpec, ScrollSpec, SystemMaterial, Taskbar, TextEdit, TextStyle, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
+    AppSpec, Cx, El, GrowthSpec, ScrollSpec, Span, SystemMaterial, Taskbar, TextEdit, TextStyle,
+    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, Waker, WindowHandle, col, el, row, text,
     text_input,
 };
 use tokio::sync::mpsc;
@@ -3970,7 +3970,16 @@ fn url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-fn message_text(body: &str, t: Theme) -> El {
+fn link_color(from_me: bool) -> rune::Color {
+    // Lighter on the blue-tinted own bubble, brand blue on the neutral card.
+    if from_me {
+        rune::oklch(0.76, 0.13, 256.0)
+    } else {
+        tok::accent(0, true)
+    }
+}
+
+fn message_text(body: &str, t: Theme, from_me: bool) -> El {
     let mut field = text(body.to_owned())
         .font(type_::BODY)
         .color(t.text)
@@ -3978,12 +3987,22 @@ fn message_text(body: &str, t: Theme) -> El {
         .selectable(true)
         .shrink()
         .min_w(0.0);
+    let color = link_color(from_me);
+    let mut spans = Vec::new();
     for range in url_ranges(body) {
         let url = body.get(range.clone()).unwrap_or_default().to_owned();
+        spans.push(
+            Span::new(range.start, range.end)
+                .color(color)
+                .underline(color),
+        );
         field = field.link(
             rune::Link::new(range, url)
-                .hover(rune::LinkPaint::new().underline(tok::accent(0, true))),
+                .hover(rune::LinkPaint::new().underline(color)),
         );
+    }
+    if !spans.is_empty() {
+        field = field.spans(spans);
     }
     field.on_link(|_s: &mut Ui, url: &str, tx: &mut Tx| {
         let _ = tx.open_url(url);
@@ -4180,15 +4199,17 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                         .gap(1.0)
                         .child(
                             row()
-                                .w_full()
                                 .gap(space::S2)
                                 .center_y()
+                                .shrink()
+                                .min_w(0.0)
                                 .child(
                                     text(room.name.clone())
                                         .font(type_::TITLE)
                                         .color(t.text)
                                         .truncate()
-                                        .grow(1.0),
+                                        .shrink()
+                                        .min_w(0.0),
                                 )
                                 .child(platform_badge(room.platform)),
                         )
@@ -4527,7 +4548,7 @@ fn message_row(display: &DisplayMessage, highlighted: bool, t: Theme, max_w: f32
         );
     }
     bubble = match message.content() {
-        MessageContent::Text(body) => bubble.child(message_text(body, t)),
+        MessageContent::Text(body) => bubble.child(message_text(body, t, from_me)),
         MessageContent::Image { url } => {
             bubble.child(media_card("🖼", &file_name_from_url(url), "Photo", t))
         }
