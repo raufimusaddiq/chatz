@@ -38,9 +38,9 @@ use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramP
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{self, Theme, motion, radius, space, type_};
 use rune::{
-    AppSpec, ClipboardContent, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, Span,
-    SystemMaterial, Taskbar, TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx, Waker, WindowHandle, auto_grow, col, el, row, text, text_input,
+    AppSpec, ClipboardContent, Cx, El, FileDialogOptions, GrowthSpec, Key, KeyEvent, ScrollSpec,
+    Span, SystemMaterial, Taskbar, TextEdit, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, Waker, WindowHandle, auto_grow, col, el, row, text, text_input,
 };
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -5441,29 +5441,52 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
         );
     }
     if let Some(attachment) = s.attachment.as_ref() {
-        let chip = format!("📄 {} ({})", attachment.name, human_size(attachment.size));
+        // T-29 polish: a padded tray above the input, aligned with the
+        // input's left edge, holding one rounded chip (icon, name, size, x).
+        let name = attachment.name.clone();
+        let size = human_size(attachment.size);
         composer_stack = composer_stack.child(
             row()
-                .key("attachment-chip")
-                .px(10.0)
-                .gap(space::S2)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(text(chip).font(type_::LABEL).color(t.text))
+                .key("attachment-tray")
+                .w_full()
+                .px(16.0)
                 .child(
                     row()
-                        .key("attachment-remove")
-                        .role("button")
-                        .label("Remove attachment")
-                        .on_press(|s: &mut Ui| {
-                            s.attachment = None;
-                        })
+                        .key("attachment-chip")
+                        .gap(space::S2)
+                        .center_y()
+                        .px(space::S3)
+                        .py(6.0)
+                        .radius(radius::MD)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(text("📄").font(type_::BODY).color(t.text))
                         .child(
-                            text("✕")
+                            text(name)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate()
+                                .max_w(320.0),
+                        )
+                        .child(
+                            text(size)
                                 .font(type_::LABEL)
                                 .color(t.text_secondary),
+                        )
+                        .child(
+                            row()
+                                .key("attachment-remove")
+                                .role("button")
+                                .label("Remove attachment")
+                                .focusable(true)
+                                .on_press(|s: &mut Ui| {
+                                    s.attachment = None;
+                                })
+                                .child(
+                                    text("✕")
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary),
+                                ),
                         ),
                 ),
         );
@@ -5510,6 +5533,10 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        // T-29 polish: the input is never shorter than the action buttons;
+        // multiline drafts grow it to ~6 lines, then it scrolls.
+        .min_h(40.0)
+        .center_y()
         .px(space::S3)
         .py(4.0)
         .radius(radius::MD)
@@ -5533,6 +5560,7 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
             s.drop_hover = hovering;
         })
         .child(auto_grow(field, 1, 6));
+    let send_empty = s.composer.text.trim().is_empty() && s.attachment.is_none();
     composer_stack = composer_stack.child(
         row()
             .key("composer-bar")
@@ -5548,8 +5576,9 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                     .key("attach-button")
                     .role("button")
                     .label("Attach file")
-                    .h(36.0)
-                    .px(12.0)
+                    .help("Attach a file")
+                    .h(40.0)
+                    .px(10.0)
                     .center()
                     .radius(radius::MD)
                     .fill(t.card)
@@ -5568,19 +5597,16 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                             Err(error) => s.composer_notice = Some(error.to_string()),
                         });
                     })
-                    .child(
-                        text("Attach")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    ),
+                    .child(text("📎").font(type_::BODY).color(t.text_secondary)),
             )
             .child(
                 row()
                     .key("emoji-button")
                     .role("button")
-                    .label("Emoji")
-                    .h(36.0)
-                    .px(12.0)
+                    .label("Emoji picker")
+                    .help("Emoji")
+                    .h(40.0)
+                    .px(10.0)
                     .center()
                     .radius(radius::MD)
                     .fill(t.card)
@@ -5588,22 +5614,23 @@ fn chat_area(s: &Ui, cx: &mut Cx<Ui>, t: Theme) -> El {
                     .on_press(|s: &mut Ui| {
                         s.emoji_open = !s.emoji_open;
                     })
-                    .child(
-                        text("Emoji")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
-                    ),
+                    .child(text("😊").font(type_::BODY).color(t.text_secondary)),
             )
             .child(
                 row()
                     .key("send")
                     .role("button")
                     .label("Send")
-                    .h(36.0)
+                    .disabled(send_empty)
+                    .h(40.0)
                     .px(16.0)
                     .center()
                     .radius(radius::MD)
-                    .fill(tok::accent(0, true))
+                    .fill(if send_empty {
+                        tok::accent(0, true).alpha(0.45)
+                    } else {
+                        tok::accent(0, true)
+                    })
                     .hover(t.hover)
                     .on_press(send_from_composer)
                     .child(text("Send").font(type_::LABEL).color(rune::Color::WHITE)),
@@ -5758,6 +5785,23 @@ fn message_row(
     );
     if from_me {
         meta = meta.child(status_ticks(message.status(), t));
+        // T-29 polish: Retry lives on the failed bubble's own status line
+        // ("Not sent · Retry"), a real focusable button, not loose text at
+        // the pane edge.
+        if message.status() == MessageStatus::Failed {
+            meta = meta
+                .child(
+                    text("·")
+                        .font(TextStyle::new(10.0, 550.0))
+                        .color(t.text_secondary),
+                )
+                .child(message_retry_button(
+                    message.platform(),
+                    message.room_id().clone(),
+                    message.id().clone(),
+                    t,
+                ));
+        }
     }
     bubble = bubble.child(meta);
 
@@ -5773,8 +5817,8 @@ fn message_row(
         });
         line = line.child(bubble).child(el().grow(1.0));
     }
-    // T-29: hovering a row reveals Reply; a Failed row of ours offers Retry.
-    // Both act on the row through Ui state, never through the borrow.
+    // T-29: hovering a row reveals Reply. The Failed row's Retry lives on
+    // its status line inside the bubble (above), not out here.
     if hovered {
         let label = message.sender_name().unwrap_or("You").to_owned();
         let preview = content_text(message.content()).to_owned();
@@ -5798,26 +5842,44 @@ fn message_row(
                 ),
         );
     }
-    if from_me && message.status() == MessageStatus::Failed {
-        let platform = message.platform();
-        let room = message.room_id().clone();
-        let message_id = message.id().clone();
-        line = line.child(
-            row()
-                .key(format!("msg-retry-{}", message.id()))
-                .role("button")
-                .label("Retry")
-                .on_press(move |s: &mut Ui| {
-                    retry_failed_send(s, platform, room.clone(), message_id.clone());
-                })
-                .child(
-                    text("Retry")
-                        .font(type_::LABEL)
-                        .color(danger_color()),
-                ),
-        );
-    }
     line.motion(motion::SNAPPY)
+}
+
+/// T-29: the Retry control on a failed bubble's status line: a real focusable
+/// button (Tab order, hover wash, Space or Enter presses it) that re-sends
+/// under the same row.
+fn message_retry_button(
+    platform: Platform,
+    room: RoomId,
+    message_id: MessageId,
+    t: Theme,
+) -> El {
+    let press_room = room.clone();
+    let press_id = message_id.clone();
+    row()
+        .key(format!("msg-retry-{}", message_id))
+        .role("button")
+        .label("Retry")
+        .focusable(true)
+        .center()
+        .px(4.0)
+        .radius(radius::SM)
+        .hover(t.hover)
+        .on_press(move |s: &mut Ui| {
+            retry_failed_send(s, platform, press_room.clone(), press_id.clone());
+        })
+        .on_key(move |s: &mut Ui, key: &KeyEvent, _tx: &mut Tx| {
+            if key.key != Key::Enter {
+                return false;
+            }
+            retry_failed_send(s, platform, room.clone(), message_id.clone());
+            true
+        })
+        .child(
+            text("Retry")
+                .font(type_::LABEL)
+                .color(danger_color()),
+        )
 }
 
 fn file_name_from_url(url: &str) -> String {
