@@ -1531,6 +1531,12 @@ def Laws.media_cache_pinned_not_evicted():
 def Laws.media_cache_downloading_not_evicted():
   {==}
 
+def Laws.media_cache_ready_requires_file():
+  {==}
+
+def Laws.media_cache_missing_restarts():
+  {==}
+
 def Laws.media_cache_lru_oldest():
   {==}
 

@@ -343,6 +343,19 @@ pub fn cache_fits(total: u64, cap: u64) -> bool {
     total <= cap
 }
 
+/// A cache hit is only Ready when the file is present; a missing file restarts
+/// the transfer. Mirrors `cache_ready_state` in `spec/LAWS.bend`.
+///
+/// LAW: media_cache_ready_requires_file
+/// LAW: media_cache_missing_restarts
+pub fn cache_ready_state(present: bool) -> DownloadState {
+    if present {
+        DownloadState::Ready
+    } else {
+        DownloadState::Downloading
+    }
+}
+
 /// Deterministic hex name for a key. The remote filename is never an input, so
 /// a hostile `..\..\x.exe` can never become a path component. Mirrors the
 /// `media_inside` model in `spec/LAWS.bend`.
@@ -732,13 +745,24 @@ impl DiskCache {
         Ok(final_path)
     }
 
-    /// Records a read and returns the cached path.
+    /// Records a read and returns the cached path. A missing/irregular file
+    /// drops the index entry (and its size) so the next request re-downloads
+    /// instead of reporting a false Ready.
     pub fn touch(&mut self, key: &MediaKey) -> Option<PathBuf> {
+        let file_name = self.entries.get(key)?.file_name.clone();
+        let path = self.root.join(&file_name);
+        let present = std::fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.file_type().is_file());
+        if !present {
+            self.remove_entry(key);
+            let _ = self.save_index();
+            return None;
+        }
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         let entry = self.entries.get_mut(key)?;
         entry.last_used = clock;
-        self.path_for(key).ok()
+        Some(path)
     }
 
     pub fn pin(&mut self, key: &MediaKey) {
@@ -923,15 +947,25 @@ impl MediaService {
         }
         {
             let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
-            // A restart restores the index, so a cached key is already Ready.
-            // Do not queue a second download.
-            if let Some(path) = shared.cache.touch(&key) {
-                shared.states.insert(key.clone(), DownloadState::Ready);
-                let _ = self.event_tx.try_send(MediaEvent::Ready {
-                    key: key.clone(),
-                    path,
-                });
-                return Ok(key);
+            let hit = shared.cache.touch(&key);
+            match (cache_ready_state(hit.is_some()), hit) {
+                (DownloadState::Ready, Some(path)) => {
+                    shared.states.insert(key.clone(), DownloadState::Ready);
+                    let _ = self.event_tx.try_send(MediaEvent::Ready {
+                        key: key.clone(),
+                        path,
+                    });
+                    return Ok(key);
+                }
+                _ => {
+                    // Cached-but-missing: the index entry was dropped. Reset a
+                    // stale Ready so the normal Downloading/queue path runs.
+                    if shared.states.get(&key).copied() == Some(DownloadState::Ready) {
+                        shared
+                            .states
+                            .insert(key.clone(), DownloadState::NotDownloaded);
+                    }
+                }
             }
             let previous = shared
                 .states

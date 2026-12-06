@@ -3772,6 +3772,25 @@ law media_cache_pinned_not_evicted:
 law media_cache_downloading_not_evicted:
   {entry_evictable(0n, True{}) == False{} : Bool}
 
+# A cache hit is Ready only when the file is present. A missing file restarts
+# the transfer instead of reporting a false Ready.
+type CacheHit is Data:
+  CachePresent{}
+  CacheMissing{}
+
+def cache_ready_state(hit: CacheHit) -> MediaState:
+  match hit:
+    case CachePresent{}:
+      MediaReady{}
+    case CacheMissing{}:
+      MediaDownloading{}
+
+law media_cache_ready_requires_file:
+  {cache_ready_state(CachePresent{}) == MediaReady{} : MediaState}
+
+law media_cache_missing_restarts:
+  {cache_ready_state(CacheMissing{}) == MediaDownloading{} : MediaState}
+
 law media_cache_lru_oldest:
   {lru_pick(MkLruEntry{1n, 3n}, MkLruEntry{2n, 7n}) == 1n : Nat}
 

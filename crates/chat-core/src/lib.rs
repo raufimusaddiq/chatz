@@ -28,7 +28,7 @@ pub use media::{
     MAX_STICKER_BYTES, MAX_VIDEO_BYTES, MAX_VOICE_BYTES, MediaError, MediaEvent, MediaFetcher,
     MediaKey, MediaKind, MediaRef, MediaService, MediaSettings, MediaSource, MediaVariant,
     SAFE_OPEN_EXTENSIONS, auto_download_allowed, cache_entry_evictable, cache_file_name,
-    cache_file_name_with_extension, cache_fits, default_auto_download, format_file_size,
+    cache_file_name_with_extension, cache_fits, cache_ready_state, default_auto_download, format_file_size,
     harmful_extension, is_openable, is_revealable, lru_victim, open_with_default_app,
     path_is_contained, reveal_in_folder, safe_extension, transition_download,
 };

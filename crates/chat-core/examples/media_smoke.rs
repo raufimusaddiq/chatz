@@ -187,6 +187,30 @@ fn service_checks(root: &Path) -> Result<(), BoxError> {
         "a cached request started another download",
     )?;
 
+    // A cached-but-missing file drops the index entry and re-downloads.
+    let cached_path = service.cached_path(&key).ok_or("cached path is missing")?;
+    std::fs::remove_file(&cached_path)?;
+    let re_download = service.request(&duplicate, MediaVariant::Full)?;
+    check(re_download == key, "re-download key")?;
+    check(
+        service.state(&key) == DownloadState::Downloading,
+        "a missing cache file must restart Downloading",
+    )?;
+    let mut fetched_again = false;
+    for _ in 0..400 {
+        while service.try_recv().is_some() {}
+        if service.state(&key) == DownloadState::Ready {
+            fetched_again = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check(fetched_again, "missing cache file never re-downloaded")?;
+    check(
+        starts.load(Ordering::Relaxed) == 2,
+        "missing cache file did not start a fetch",
+    )?;
+
     // Above the per-kind cap fails before any queueing.
     let huge = media("huge", MediaKind::Image, Some(MAX_IMAGE_BYTES + 1));
     check(
