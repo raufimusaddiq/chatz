@@ -24,11 +24,13 @@ use chat_core::{
     own_message_while_shifted, room_record, send_timeout_settle, whatsapp_backend_selection,
     whatsapp_history_missing,
 };
-use provider_sidecar::{AvatarUrlFetcher, InstagramProvider, MessengerProvider, WhatsAppProvider};
+use provider_sidecar::{
+    AvatarUrlFetcher, InstagramProvider, MessengerProvider, SidecarFetcherHandle, WhatsAppProvider,
+};
 use provider_slack::SlackProvider;
 use provider_telegram::TelegramProvider;
 use provider_whatsapp::WhatsAppProvider as NativeWhatsAppProvider;
-use rune::{AppSpec, Color, TextEdit, Tray, Tx, Waker, WindowHandle};
+use rune::{AppSpec, Color, ImageCache, TextEdit, Tray, Tx, Waker, WindowHandle};
 use rune_kit::Kit;
 use rune_kit::shell::PaneState;
 use tokio::sync::mpsc;
@@ -41,12 +43,14 @@ mod demo;
 mod auth;
 mod composer;
 mod conversation;
+pub mod media;
 mod room_list;
 mod settings;
 mod shell;
 mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
 use crate::design::feedback::{ToastDeck, ToastKind, ToastSpec};
@@ -288,6 +292,15 @@ pub struct Ui {
     pub(crate) unread_publish_due: Option<Instant>,
     /// T-47: bounded avatar download queue + disk cache worker pool.
     pub(crate) media: Option<MediaService>,
+    /// T-31: shared Rune image decoder cache (created in `AppSpec::setup`).
+    pub(crate) image_cache: Option<Arc<ImageCache>>,
+    /// T-31: user-configured media cache & auto-download preferences.
+    pub(crate) media_settings: MediaSettings,
+    pub(crate) media_settings_path: PathBuf,
+    /// T-31: inline media transfers, decoded images, video/voice players, lightbox.
+    pub(crate) media_ui: media::MediaUiState,
+    /// T-31: late-bound sidecar fetcher handle for WhatsApp media downloads.
+    pub(crate) wa_sidecar_fetcher: SidecarFetcherHandle,
     pub(crate) avatar_queue: AvatarQueue,
     pub(crate) avatar_paths: BTreeMap<(Platform, RoomId), (String, PathBuf)>,
     pub(crate) avatar_inflight: BTreeMap<MediaKey, AvatarOwner>,
@@ -476,6 +489,8 @@ fn quit_flush(s: &mut Ui, _tx: &mut Tx) {
 /// Renders the main view in `examples/ui_smoke.rs`.
 pub fn headless_spec() -> AppSpec<Ui> {
     AppSpec::<Ui> {
+        setup: Some(setup),
+        poll: Some(poll),
         on_key: Some(shell::on_key),
         ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_init, view)
     }
@@ -486,10 +501,14 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
     match screen {
         Screen::Main => headless_spec(),
         Screen::Welcome => AppSpec::<Ui> {
+            setup: Some(setup),
+            poll: Some(poll),
             on_key: Some(shell::on_key),
             ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_welcome_init, view)
         },
         Screen::Settings => AppSpec::<Ui> {
+            setup: Some(setup),
+            poll: Some(poll),
             on_key: Some(shell::on_key),
             ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_settings_init, view)
         },
@@ -501,6 +520,7 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
 ///
 /// T-29 adds the composer states: a multiline draft, the reply-to preview,
 /// the Sending/Failed+Retry send rows, and an attachment chip.
+/// T-31 adds the media lightbox snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapScreen {
     Main,
@@ -515,6 +535,7 @@ pub enum SnapScreen {
     ComposerReply,
     SendStates,
     Attachment,
+    Lightbox,
 }
 
 pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
@@ -528,6 +549,8 @@ pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
             headless_spec_for(screen)
         }
         other => AppSpec::<Ui> {
+            setup: Some(setup),
+            poll: Some(poll),
             on_key: Some(shell::on_key),
             ..AppSpec::new("ChatMux", DEFAULT_SIZE, snap_init(other), view)
         },
@@ -544,6 +567,7 @@ fn snap_init(snap: SnapScreen) -> fn() -> Ui {
         SnapScreen::ComposerDraft => headless_composer_draft_init,
         SnapScreen::ComposerReply => headless_composer_reply_init,
         SnapScreen::Attachment => headless_attachment_init,
+        SnapScreen::Lightbox => headless_lightbox_init,
         _ => headless_init,
     }
 }
@@ -604,6 +628,44 @@ fn headless_attachment_init() -> Ui {
     });
     ui.composer.text = String::from("Attaching the signed checklist:");
     ui.composer.set_caret(0);
+    ui
+}
+
+/// T-31: the full-size lightbox open on a demo image.
+fn headless_lightbox_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    #[cfg(debug_assertions)]
+    if let Some((platform, room_id)) = ui.selected.clone()
+        && let Some(room) = ui.app.room(platform, &room_id)
+        && let Some(first_image) = room.messages().find(|msg| media::is_visual_media(msg))
+    {
+        let target_id = first_image.id().clone();
+        let mut items = Vec::new();
+        for msg in room.messages() {
+            if !media::is_visual_media(msg) {
+                continue;
+            }
+            let key = msg
+                .media()
+                .map(|m| m.key(MediaVariant::Full))
+                .or_else(|| Some(MediaKey::new(msg.platform(), msg.id(), MediaVariant::Full)));
+            let display_name = msg
+                .media()
+                .and_then(|m| m.file_name.clone())
+                .unwrap_or_else(|| String::from("photo.png"));
+            items.push(media::LightboxItem {
+                message_id: msg.id().clone(),
+                media: msg.media().cloned(),
+                key,
+                display_name,
+                caption: media::message_media_caption(msg).map(str::to_owned),
+            });
+        }
+        if let Some(index) = items.iter().position(|item| item.message_id == target_id) {
+            ui.media_ui.lightbox = Some(media::LightboxState { items, index });
+        }
+    }
     ui
 }
 
@@ -759,6 +821,11 @@ fn headless_init() -> Ui {
         inbox_cache: None,
         unread_publish_due: None,
         media: None,
+        image_cache: None,
+        media_settings: MediaSettings::default(),
+        media_settings_path: PathBuf::from(".chatmux").join("media.json"),
+        media_ui: demo_media_ui(),
+        wa_sidecar_fetcher: SidecarFetcherHandle::new(),
         avatar_queue: AvatarQueue::new(),
         avatar_paths: BTreeMap::new(),
         avatar_inflight: BTreeMap::new(),
@@ -821,8 +888,11 @@ fn headless_init() -> Ui {
     }
 }
 
-fn setup(_s: &mut Ui, waker: Waker) {
-    let _ = WAKER.set(waker);
+fn setup(s: &mut Ui, waker: Waker) {
+    let _ = WAKER.set(waker.clone());
+    s.image_cache = Some(Arc::new(ImageCache::new(waker)));
+    media::seed_demo_media_images(s);
+    media::decode_inline_thumbnails(s);
 }
 
 /// Drains provider events and applies them through the single reducer. Runs
@@ -1694,41 +1764,88 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     }
     update_unread_pop(s);
     changed = drain_media_events(s) || changed;
+    media::decode_inline_thumbnails(s);
+    changed = media::poll_players_and_zoom(s, now, tx) || changed;
     tick_avatars(s);
     changed
 }
 
 fn drain_media_events(s: &mut Ui) -> bool {
-    let Some(media) = s.media.as_mut() else {
-        return false;
-    };
+    let mut events = Vec::new();
+    if let Some(media) = s.media.as_mut() {
+        while let Some(event) = media.try_recv() {
+            events.push(event);
+        }
+    }
     let mut changed = false;
-    while let Some(event) = media.try_recv() {
+    for event in events {
         match event {
             MediaEvent::Ready { key, path } => {
-                if let Some(owner) = s.avatar_inflight.remove(&key)
-                    && settle_ready_avatar(
-                        &s.app,
-                        &mut s.avatar_queue,
-                        &mut s.avatar_paths,
-                        owner,
-                        path,
-                    )
-                {
-                    changed = true;
+                if key.variant == MediaVariant::Avatar {
+                    if let Some(owner) = s.avatar_inflight.remove(&key)
+                        && settle_ready_avatar(
+                            &s.app,
+                            &mut s.avatar_queue,
+                            &mut s.avatar_paths,
+                            owner,
+                            path,
+                        )
+                    {
+                        changed = true;
+                    }
+                } else {
+                    changed = media::handle_media_event_for_chat(
+                        s,
+                        &key,
+                        media::ChatMediaUpdate::Ready(path),
+                    ) || changed;
                 }
             }
-            MediaEvent::Failed { key, .. } | MediaEvent::Cancelled { key } => {
-                if let Some(owner) = s.avatar_inflight.remove(&key)
-                    && s.app
-                        .avatar(owner.platform, &owner.room)
-                        .is_some_and(|current| current.version == owner.version)
-                {
-                    s.avatar_queue.mark_failed(&owner);
-                    changed = true;
+            MediaEvent::Failed { key, reason } => {
+                if key.variant == MediaVariant::Avatar {
+                    if let Some(owner) = s.avatar_inflight.remove(&key)
+                        && s.app
+                            .avatar(owner.platform, &owner.room)
+                            .is_some_and(|current| current.version == owner.version)
+                    {
+                        s.avatar_queue.mark_failed(&owner);
+                        changed = true;
+                    }
+                } else {
+                    changed = media::handle_media_event_for_chat(
+                        s,
+                        &key,
+                        media::ChatMediaUpdate::Failed(reason),
+                    ) || changed;
                 }
             }
-            MediaEvent::Progress { .. } => {}
+            MediaEvent::Cancelled { key } => {
+                if key.variant == MediaVariant::Avatar {
+                    if let Some(owner) = s.avatar_inflight.remove(&key)
+                        && s.app
+                            .avatar(owner.platform, &owner.room)
+                            .is_some_and(|current| current.version == owner.version)
+                    {
+                        s.avatar_queue.mark_failed(&owner);
+                        changed = true;
+                    }
+                } else {
+                    changed = media::handle_media_event_for_chat(
+                        s,
+                        &key,
+                        media::ChatMediaUpdate::Cancelled,
+                    ) || changed;
+                }
+            }
+            MediaEvent::Progress { key, done, total } => {
+                if key.variant != MediaVariant::Avatar {
+                    changed = media::handle_media_event_for_chat(
+                        s,
+                        &key,
+                        media::ChatMediaUpdate::Progress { done, total },
+                    ) || changed;
+                }
+            }
         }
     }
     changed
@@ -1990,8 +2107,9 @@ fn init() -> Ui {
         settings.whatsapp_backend,
     );
 
-    let media_settings = MediaSettings::load(&data_dir.join("media.json"));
-    let media_cap = media_settings.cache_limit_bytes().max(64 * 1024 * 1024);
+    let media_settings_path = data_dir.join("media.json");
+    let media_settings = MediaSettings::load(&media_settings_path);
+    let media_cap = media_settings.cache_limit_bytes();
     let mut fetchers: BTreeMap<Platform, Arc<dyn MediaFetcher>> = BTreeMap::new();
     if let Some(tg) = telegram.as_ref() {
         fetchers.insert(Platform::Telegram, tg.fetcher());
@@ -2001,12 +2119,13 @@ fn init() -> Ui {
     }
     let url_fetcher: Arc<dyn MediaFetcher> = Arc::new(AvatarUrlFetcher);
     let wa_fetcher = provider_whatsapp::media::WhatsAppFetcherHandle::new();
+    let wa_sidecar_fetcher = SidecarFetcherHandle::new();
     match wa_backend {
         WhatsAppBackend::Native => {
             fetchers.insert(Platform::WhatsApp, Arc::new(wa_fetcher.clone()));
         }
         WhatsAppBackend::Sidecar => {
-            fetchers.insert(Platform::WhatsApp, Arc::clone(&url_fetcher));
+            fetchers.insert(Platform::WhatsApp, Arc::new(wa_sidecar_fetcher.clone()));
         }
     }
     fetchers.insert(Platform::Instagram, Arc::clone(&url_fetcher));
@@ -2062,6 +2181,11 @@ fn init() -> Ui {
         inbox_cache: None,
         unread_publish_due: None,
         media,
+        image_cache: None,
+        media_settings,
+        media_settings_path,
+        media_ui: media::MediaUiState::default(),
+        wa_sidecar_fetcher,
         avatar_queue: AvatarQueue::new(),
         avatar_paths: BTreeMap::new(),
         avatar_inflight: BTreeMap::new(),
@@ -2273,6 +2397,17 @@ fn demo_pinned_rooms() -> BTreeSet<(Platform, RoomId)> {
     #[cfg(not(debug_assertions))]
     {
         BTreeSet::new()
+    }
+}
+
+fn demo_media_ui() -> media::MediaUiState {
+    #[cfg(debug_assertions)]
+    {
+        demo::demo_media_ui()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        media::MediaUiState::default()
     }
 }
 

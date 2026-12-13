@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use app_ui::{
-    Screen, SnapScreen, attachment_retry_check, drop_paste_file, headless_spec_for,
-    headless_spec_for_snap, settle_ready_avatar, sweep_pastes, visible_avatar_owners,
+    Screen, SnapScreen, album_continues, attachment_retry_check, drop_paste_file,
+    headless_spec_for, headless_spec_for_snap, lightbox_step, settle_ready_avatar, sweep_pastes,
+    visible_avatar_owners,
 };
 use chat_core::{
     AVATAR_TICK_BUDGET, AppState, AvatarOwner, AvatarQueue, AvatarRef, MessageContent, MessageId,
@@ -99,6 +100,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = avatar_wiring_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = media_ui_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -259,6 +264,39 @@ fn avatar_wiring_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// T-31: verify album grouping, lightbox navigation, and media Settings keys.
+fn media_ui_checks() -> Result<(), String> {
+    if !album_continues(true, 500, true, 2) {
+        return Err(String::from("T-31: album_continues rejected valid burst"));
+    }
+    if album_continues(true, 500, true, 9) {
+        return Err(String::from("T-31: album_continues exceeded 9-item cap"));
+    }
+    if album_continues(false, 500, true, 2) {
+        return Err(String::from("T-31: album_continues merged different senders"));
+    }
+    if album_continues(true, 2001, true, 2) {
+        return Err(String::from("T-31: album_continues merged past 2s window"));
+    }
+    if album_continues(true, 500, false, 2) {
+        return Err(String::from("T-31: album_continues merged non-visual message"));
+    }
+    if lightbox_step(0, 5, false) != 0 || lightbox_step(3, 5, false) != 2 {
+        return Err(String::from("T-31: lightbox_step backward clamp failed"));
+    }
+    if lightbox_step(1, 5, true) != 2 || lightbox_step(4, 5, true) != 4 {
+        return Err(String::from("T-31: lightbox_step forward clamp failed"));
+    }
+    let mut lb_rt = App::new(headless_spec_for_snap(SnapScreen::Lightbox))
+        .headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
+    lb_rt.frame(0.0);
+    lb_rt.frame(0.0);
+    if lb_rt.find("media-lightbox").is_none() {
+        return Err(String::from("T-31: lightbox overlay did not lay out"));
+    }
+    Ok(())
+}
+
 /// Settings must survive an atomic save/load without a config file existing.
 fn settings_roundtrip() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("chatmux-settings-{}", std::process::id()));
@@ -336,6 +374,7 @@ fn snapshot_screen() -> Option<SnapScreen> {
                 Some("composer-reply") => Some(SnapScreen::ComposerReply),
                 Some("send-states") => Some(SnapScreen::SendStates),
                 Some("attachment") => Some(SnapScreen::Attachment),
+                Some("lightbox") => Some(SnapScreen::Lightbox),
                 _ => None,
             };
         }
@@ -434,6 +473,11 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             "settings-toggle-notifications",
             "settings-toggle-previews",
             "settings-toggle-start-minimized",
+            "settings-media-cache-slider",
+            "settings-clear-media-cache",
+            "settings-autodl-images",
+            "settings-autodl-video",
+            "settings-autodl-files",
             "settings-open-app-folder",
             "settings-open-sidecar-folder",
             "settings-remove-telegram",

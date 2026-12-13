@@ -26,6 +26,10 @@ use crate::design::chat_fx::{self, ActionBarAction};
 use crate::design::feedback::{ToastKind, ToastSpec};
 use crate::design::icons::Icon;
 use crate::design::theme::BUBBLE_RADIUS;
+use crate::media::{
+    album_continues, is_sticker_message, is_visual_media, message_media_caption,
+    render_album_grid, render_message_media,
+};
 use crate::room_list::{clock_time, day_separator_label, full_date, local_day};
 use crate::shell::AppTheme;
 use crate::{HISTORY_PAGE, Ui, content_text, now_ms};
@@ -43,6 +47,7 @@ enum ChatItem {
     Date { key: String, label: String },
     Unread,
     Message(DisplayMessage),
+    Album(Vec<DisplayMessage>),
 }
 
 impl ChatItem {
@@ -51,6 +56,10 @@ impl ChatItem {
             Self::Date { key, .. } => key.clone(),
             Self::Unread => String::from("new-messages"),
             Self::Message(display) => format!("row-{}", display.message.id()),
+            Self::Album(items) => format!(
+                "album-{}",
+                items.first().map_or("empty", |d| d.message.id().as_str())
+            ),
         }
     }
 }
@@ -102,42 +111,6 @@ pub(crate) fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", kb / 1024.0)
     }
-}
-
-/// Typed placeholder card: a T-43 SVG icon, a title, and an optional detail line.
-fn media_card(glyph: Icon, title: &str, detail: &str, theme: &AppTheme) -> El {
-    let c = &theme.kit.c;
-    row()
-        .gap(10.0)
-        .py(2.0)
-        .center_y()
-        .child(
-            row()
-                .size(34.0, 34.0)
-                .center()
-                .radius(theme.kit.radius.md)
-                .fill(c.layer_02)
-                .border(1.0, c.border_weak)
-                .child(glyph.element(16.0, theme.roles.accent_text).a11y_hidden()),
-        )
-        .child(
-            col()
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(title.to_owned())
-                        .font(theme.kit.ty.ui_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                )
-                .child(
-                    text(detail.to_owned())
-                        .font(theme.kit.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
-                ),
-        )
 }
 
 /// Byte ranges of `http(s)://` links in `text`, with trailing sentence
@@ -299,10 +272,43 @@ pub(crate) fn chat_area(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
         let same_sender = prev_sender.as_ref() == Some(&sender) && prev_day == Some(day);
         let gap = prev_ts.map_or(i64::MAX, |prev| message.timestamp().saturating_sub(prev));
         let first_in_group = !group_continues(same_sender, gap);
-        items.push(ChatItem::Message(DisplayMessage {
+        let display = DisplayMessage {
             message: message.clone(),
             first_in_group,
-        }));
+        };
+        let visual = is_visual_media(message);
+        let mut pushed_into_album = false;
+        if let Some(last) = items.last_mut() {
+            match last {
+                ChatItem::Album(album)
+                    if album_continues(
+                        same_sender && prev_day == Some(day),
+                        gap,
+                        visual,
+                        album.len(),
+                    ) =>
+                {
+                    album.push(display.clone());
+                    pushed_into_album = true;
+                }
+                ChatItem::Message(first)
+                    if album_continues(
+                        same_sender && prev_day == Some(day),
+                        gap,
+                        is_visual_media(&first.message) && visual,
+                        1,
+                    ) =>
+                {
+                    let first_clone = first.clone();
+                    *last = ChatItem::Album(vec![first_clone, display.clone()]);
+                    pushed_into_album = true;
+                }
+                _ => {}
+            }
+        }
+        if !pushed_into_album {
+            items.push(ChatItem::Message(display));
+        }
         prev_sender = Some(sender);
         prev_ts = Some(message.timestamp());
         prev_day = Some(day);
@@ -370,6 +376,9 @@ pub(crate) fn chat_area(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
                                     date_separator_row(label, &row_theme)
                                 }
                                 ChatItem::Unread => unread_divider(&row_theme),
+                                ChatItem::Album(album) => {
+                                    album_row(s, album, &row_theme, bubble_max)
+                                }
                                 ChatItem::Message(display) => {
                                     let highlighted = s
                                         .highlight
@@ -519,21 +528,30 @@ fn message_row(
     let c = &theme.kit.c;
     let message = &display.message;
     let from_me = message.is_from_me();
+    let sticker_only = is_sticker_message(message) && message_media_caption(message).is_none();
     let fill = if from_me {
         theme.roles.bubble_out
     } else {
         theme.roles.bubble_in
     };
-    let mut bubble = col()
-        .key(format!("msg-{}", message.id()))
-        .px(12.0)
-        .py(8.0)
-        .radius(BUBBLE_RADIUS)
-        .gap(3.0)
-        .min_w(0.0)
-        .max_w(max_w)
-        .fill(fill)
-        .border(1.0, c.border_weak);
+    let mut bubble = if sticker_only {
+        col()
+            .key(format!("msg-{}", message.id()))
+            .gap(4.0)
+            .min_w(0.0)
+            .max_w(max_w)
+    } else {
+        col()
+            .key(format!("msg-{}", message.id()))
+            .px(12.0)
+            .py(8.0)
+            .radius(BUBBLE_RADIUS)
+            .gap(5.0)
+            .min_w(0.0)
+            .max_w(max_w)
+            .fill(fill)
+            .border(1.0, c.border_weak)
+    };
     if highlighted {
         bubble = bubble.child(chat_fx::highlight_flash(1, &theme.kit));
     }
@@ -547,43 +565,25 @@ fn message_row(
                 .color(name_color(sender)),
         );
     }
-    bubble = match message.content() {
-        MessageContent::Text(body) => bubble.child(message_text(body, theme, from_me)),
-        MessageContent::Image { url } => {
-            bubble.child(media_card(Icon::Image, &file_name_from_url(url), "Photo", theme))
+    if let Some(media_el) = render_message_media(s, message, theme, max_w, from_me) {
+        bubble = bubble.child(media_el);
+        if let MessageContent::Text(body) = message.content()
+            && !body.trim().is_empty()
+        {
+            bubble = bubble.child(message_text(body, theme, from_me));
         }
-        MessageContent::File { name, size, .. } => {
-            let detail = human_size(*size);
-            bubble.child(media_card(
-                Icon::File,
-                name,
-                if detail.is_empty() { "File" } else { &detail },
-                theme,
-            ))
-        }
-        MessageContent::Sticker { .. } => {
-            bubble.child(media_card(Icon::Smiley, "Sticker", "Sticker", theme))
-        }
-        MessageContent::Voice { name, size } => {
-            let detail = human_size(*size);
-            bubble.child(media_card(
-                Icon::Mic,
-                name,
-                if detail.is_empty() {
-                    "Voice message"
-                } else {
-                    &detail
-                },
-                theme,
-            ))
-        }
-        MessageContent::Unsupported => bubble.child(
-            text("Unsupported message".to_owned())
-                .font(theme.kit.ty.body)
-                .color(c.text_muted)
-                .wrap_anywhere(),
-        ),
-    };
+    } else {
+        bubble = match message.content() {
+            MessageContent::Text(body) => bubble.child(message_text(body, theme, from_me)),
+            MessageContent::Unsupported => bubble.child(
+                text("Unsupported message".to_owned())
+                    .font(theme.kit.ty.body)
+                    .color(c.text_muted)
+                    .wrap_anywhere(),
+            ),
+            _ => bubble,
+        };
+    }
     if let Some(reactions) = s.local_reactions.get(message.id())
         && !reactions.is_empty()
     {
@@ -602,7 +602,9 @@ fn message_row(
         bubble = bubble.child(pills);
     }
     // Time on every bubble (full local date on hover); ticks for our own.
-    let time_ink = if from_me {
+    let time_ink = if sticker_only {
+        c.text_faint
+    } else if from_me {
         theme.roles.accent_text.alpha(0.78)
     } else {
         c.text_faint
@@ -736,6 +738,79 @@ fn message_row(
     line.motion(motion::SNAPPY)
 }
 
+fn album_row(s: &Ui, items: &[DisplayMessage], theme: &AppTheme, max_w: f32) -> El {
+    let Some(first) = items.first() else {
+        return el();
+    };
+    let Some(last) = items.last() else {
+        return el();
+    };
+    let c = &theme.kit.c;
+    let from_me = first.message.is_from_me();
+    let fill = if from_me {
+        theme.roles.bubble_out
+    } else {
+        theme.roles.bubble_in
+    };
+    let mut bubble = col()
+        .key(format!("album-{}", first.message.id()))
+        .px(12.0)
+        .py(8.0)
+        .radius(BUBBLE_RADIUS)
+        .gap(5.0)
+        .min_w(0.0)
+        .max_w(max_w)
+        .fill(fill)
+        .border(1.0, c.border_weak);
+    let sender = first.message.sender_name().unwrap_or("Unknown");
+    if !from_me && first.first_in_group {
+        bubble = bubble.child(
+            text(sender.to_owned())
+                .font(theme.kit.ty.text_xsmall_medium)
+                .color(name_color(sender)),
+        );
+    }
+    let refs: Vec<&UnifiedMessage> = items.iter().map(|d| &d.message).collect();
+    bubble = bubble.child(render_album_grid(s, &refs, theme, max_w));
+    for item in items {
+        if let Some(caption) = message_media_caption(&item.message) {
+            bubble = bubble.child(message_text(caption, theme, from_me));
+        }
+    }
+    let time_ink = if from_me {
+        theme.roles.accent_text.alpha(0.78)
+    } else {
+        c.text_faint
+    };
+    let mut meta = row().w_full().items_end().gap(5.0).center_y().child(
+        text(clock_time(last.message.timestamp()))
+            .font(TextStyle::new(9.5, 450.0))
+            .color(time_ink)
+            .help(full_date(last.message.timestamp())),
+    );
+    if from_me {
+        meta = meta.child(status_ticks(last.message.status(), theme, true));
+    }
+    bubble = bubble.child(meta);
+
+    let mut line = row().w_full().px(20.0).gap(space::S2);
+    if from_me {
+        line = line.child(el().grow(1.0)).child(bubble);
+    } else {
+        line = line.child(if first.first_in_group {
+            Avatar::new(sender)
+                .platform(first.message.platform())
+                .size(32.0)
+                .dark(theme.dark)
+                .build()
+        } else {
+            el().w(32.0)
+        });
+        line = line.child(bubble).child(el().grow(1.0));
+    }
+    line.motion(motion::SNAPPY)
+}
+
 /// T-29: the Retry control on a failed bubble's status line: a real focusable
 /// button (Tab order, hover wash, Space or Enter presses it) that re-sends
 /// under the same row.
@@ -820,15 +895,6 @@ fn message_retry_button(
                 })
                 .child(Icon::Clear.element(12.0, c.text_muted).a11y_hidden()),
         )
-}
-
-fn file_name_from_url(url: &str) -> String {
-    let name = url.rsplit('/').next().unwrap_or(url);
-    if name.is_empty() {
-        String::from("Photo")
-    } else {
-        name.to_owned()
-    }
 }
 
 pub(crate) fn empty_hint(label: &str, theme: &AppTheme) -> El {
@@ -1160,10 +1226,14 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     };
     s.chat_search = TextEdit::new("");
     s.chat_search_open = false;
+    s.media_ui.reset_room_players();
+    s.media_ui.lightbox = None;
+    s.media_ui.lightbox_zoom.reset();
     s.app.reduce(AppAction::RoomOpened {
         platform,
         room_id: room_id.clone(),
     });
+    crate::media::decode_inline_thumbnails(s);
     if platform == Platform::Telegram {
         if let Some(telegram) = s.telegram.as_ref() {
             // Read receipt plus the first page of older history: the events it

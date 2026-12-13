@@ -141,6 +141,7 @@ fn describe_ureq_error(error: ureq::Error) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct SidecarFetcher {
     commands: mpsc::Sender<SidecarCommand>,
 }
@@ -243,5 +244,46 @@ impl MediaFetcher for SidecarFetcher {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+}
+
+/// Late-bound [`SidecarFetcher`] populated once the lazy sidecar starts.
+/// Avatars still download before the sidecar spawns via [`fetch_avatar_url`].
+#[derive(Debug, Clone, Default)]
+pub struct SidecarFetcherHandle {
+    inner: std::sync::Arc<std::sync::Mutex<Option<SidecarFetcher>>>,
+}
+
+impl SidecarFetcherHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, fetcher: Option<SidecarFetcher>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = fetcher;
+        }
+    }
+}
+
+impl MediaFetcher for SidecarFetcherHandle {
+    fn fetch(
+        &self,
+        media: &MediaRef,
+        variant: MediaVariant,
+        destination: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, MediaError> {
+        let fetcher = self.inner.lock().ok().and_then(|guard| guard.clone());
+        if let Some(fetcher) = fetcher {
+            return fetcher.fetch(media, variant, destination, progress, cancelled);
+        }
+        if variant == MediaVariant::Avatar {
+            return fetch_avatar_url(media, destination, progress, cancelled);
+        }
+        Err(MediaError::Failed(String::from(
+            "sidecar is not running yet",
+        )))
     }
 }

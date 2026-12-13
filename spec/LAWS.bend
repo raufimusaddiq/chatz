@@ -5299,3 +5299,97 @@ law wa_native_history_full_progress:
 
 law wa_native_history_partial_not_complete:
   {wa_history_window_complete(True{}, False{}, 50n) == False{} : Bool}
+
+# ---------------------------------------------------------------------------
+# T-31: Media previews in chat (album grouping, lightbox navigation)
+# ---------------------------------------------------------------------------
+# Consecutive visual media messages (image/video) from the same sender within
+# the burst window (<= 2 s) merge into one album bubble up to 9 items.
+# Rust counterpart: app_ui::media::album_continues, called from
+# app_ui::conversation::chat_area.
+
+def album_within_gap(r: Cmp) -> Bool:
+  match r:
+    case GT{}:
+      False{}
+    case _:
+      True{}
+
+def album_below_cap(r: Cmp) -> Bool:
+  match r:
+    case LT{}:
+      True{}
+    case _:
+      False{}
+
+def album_continues(same_sender: Bool, gap_ms: Nat, both_visual: Bool, count: Nat) -> Bool:
+  match same_sender:
+    case False{}:
+      False{}
+    case True{}:
+      match both_visual:
+        case False{}:
+          False{}
+        case True{}:
+          match album_within_gap(Nat.cmp(gap_ms, 2000n)):
+            case False{}:
+              False{}
+            case True{}:
+              album_below_cap(Nat.cmp(count, 9n))
+
+law album_joins_within_window:
+  {album_continues(True{}, 500n, True{}, 2n) == True{} : Bool}
+
+law album_stops_at_cap:
+  {album_continues(True{}, 500n, True{}, 9n) == False{} : Bool}
+
+law album_non_visual_breaks:
+  {album_continues(True{}, 500n, False{}, 2n) == False{} : Bool}
+
+law album_sender_change_breaks:
+  {album_continues(False{}, 500n, True{}, 2n) == False{} : Bool}
+
+law album_over_window_breaks:
+  {album_continues(True{}, 2001n, True{}, 2n) == False{} : Bool}
+
+# Lightbox image index navigation: prev/next step clamps within 0..total-1
+# and never wraps around or underflows. Rust counterpart:
+# app_ui::media::lightbox_step, called from app_ui::media::step_lightbox.
+
+type LightboxDir is Data:
+  LbPrev{}
+  LbNext{}
+
+def lightbox_clamp_next(idx: Nat, total: Nat) -> Nat:
+  match total:
+    case 0n:
+      0n
+    case 1n+last:
+      match Nat.cmp(idx, last):
+        case LT{}:
+          1n+idx
+        case _:
+          last
+
+def lightbox_step(idx: Nat, total: Nat, dir: LightboxDir) -> Nat:
+  match dir:
+    case LbPrev{}:
+      match idx:
+        case 0n:
+          0n
+        case 1n+prev:
+          prev
+    case LbNext{}:
+      lightbox_clamp_next(idx, total)
+
+law lightbox_prev_stops_at_zero:
+  {lightbox_step(0n, 5n, LbPrev{}) == 0n : Nat}
+
+law lightbox_prev_steps_back:
+  {lightbox_step(3n, 5n, LbPrev{}) == 2n : Nat}
+
+law lightbox_next_advances:
+  {lightbox_step(1n, 5n, LbNext{}) == 2n : Nat}
+
+law lightbox_next_stops_at_end:
+  {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}

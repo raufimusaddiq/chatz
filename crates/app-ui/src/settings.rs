@@ -3,16 +3,18 @@
 use std::path::Path;
 
 use chat_core::{
-    AppAction, AuthState, Platform, Settings, Store, StoreJob, ThemePreference, seed_purge_needed,
+    AppAction, AuthState, MediaKind, MediaService, Platform, Settings, Store, StoreJob,
+    ThemePreference, auto_download_allowed, format_file_size, seed_purge_needed,
 };
 use rune::tok::{self, motion};
-use rune::{Color, Cx, El, ScrollSpec, Spring, col, el, row, text};
+use rune::{Color, Cx, Drag, El, Key, Phase, ScrollSpec, Spring, col, el, row, text};
 use rune_kit::shell::Page;
 use rune_kit::{ControlSize, SegmentedControl, Switch};
 
 use crate::auth::{begin_sign_in, sign_out_platform};
 use crate::design::a11y;
 use crate::design::controls::{self, Kind, Size};
+use crate::design::feedback::{ToastKind, ToastSpec};
 use crate::design::icons::Icon;
 use crate::design::theme;
 use crate::shell::{AppTheme, platform_icon};
@@ -58,6 +60,7 @@ pub(crate) fn settings_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
         .child(motion_card(s, theme))
         .child(accounts_card(s, theme))
         .child(notifications_card(s, theme))
+        .child(media_card(s, theme))
         .child(general_card(s, theme))
         .child(data_card(s, theme))
         .child(about_card(theme));
@@ -414,6 +417,229 @@ fn notifications_card(s: &Ui, theme: &AppTheme) -> El {
         ],
         theme,
     )
+}
+
+const CACHE_MIN_MB: u64 = 128;
+const CACHE_MAX_MB: u64 = 4096;
+const CACHE_STEP_MB: u64 = 128;
+
+fn media_card(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let limit_mb = s.media_settings.cache_limit_mb.clamp(CACHE_MIN_MB, CACHE_MAX_MB);
+    let frac = ((limit_mb - CACHE_MIN_MB) as f32 / (CACHE_MAX_MB - CACHE_MIN_MB) as f32).clamp(0.0, 1.0);
+    let used_bytes = s.media.as_ref().map_or(0, MediaService::cache_used_bytes);
+    let cap_label = format_file_size(limit_mb.saturating_mul(1024 * 1024));
+    let used_label = format_file_size(used_bytes);
+
+    let slider = row()
+        .key("settings-media-cache-slider")
+        .role("slider")
+        .label("Media cache limit")
+        .focusable(true)
+        .range_value(limit_mb as f64, CACHE_MIN_MB as f64, CACHE_MAX_MB as f64)
+        .w(210.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .h(20.0)
+                .center_y()
+                .on_drag(|s: &mut Ui, drag: &mut Drag, _tx| {
+                    if matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up)
+                        && !drag.cancelled()
+                    {
+                        let t = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+                        let raw = CACHE_MIN_MB as f32
+                            + t * (CACHE_MAX_MB - CACHE_MIN_MB) as f32;
+                        let stepped = ((raw / CACHE_STEP_MB as f32).round() as u64)
+                            .saturating_mul(CACHE_STEP_MB)
+                            .clamp(CACHE_MIN_MB, CACHE_MAX_MB);
+                        set_cache_limit_mb(s, stepped);
+                    }
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(c.layer_02)
+                        .border(1.0, c.border_weak)
+                        .clip_rounded(3.0)
+                        .child(
+                            el().h_full()
+                                .w_frac(frac)
+                                .fill(theme.accent)
+                                .radius(3.0),
+                        ),
+                ),
+        )
+        .child(
+            text(cap_label)
+                .font(theme.kit.ty.small_medium)
+                .color(c.text_base)
+                .min_w(58.0),
+        )
+        .on_key(|s: &mut Ui, ev, _tx| {
+            let current = s.media_settings.cache_limit_mb.clamp(CACHE_MIN_MB, CACHE_MAX_MB);
+            match ev.key {
+                Key::Left => {
+                    set_cache_limit_mb(s, current.saturating_sub(CACHE_STEP_MB).max(CACHE_MIN_MB));
+                    true
+                }
+                Key::Right => {
+                    set_cache_limit_mb(s, current.saturating_add(CACHE_STEP_MB).min(CACHE_MAX_MB));
+                    true
+                }
+                _ => false,
+            }
+        });
+
+    let mut rows = vec![
+        setting_row(
+            "settings-row-media-cache-limit",
+            "Media cache limit",
+            Some("Maximum disk space for cached photos, videos, and files (default 1.0 GB)."),
+            slider,
+            theme,
+        ),
+        setting_row(
+            "settings-row-media-cache-clear",
+            "Cached media",
+            Some(&format!("Currently using {used_label} on disk.")),
+            controls::button(&theme.kit, Kind::Secondary, "Clear media cache", Size::Sm)
+                .on_press(clear_media_cache)
+                .build(&theme.kit)
+                .key("settings-clear-media-cache"),
+            theme,
+        ),
+        setting_toggle(
+            "settings-autodl-images",
+            "Auto-download images",
+            "Download inline photos and stickers automatically.",
+            s.media_settings.autodownload_images,
+            theme,
+            toggle_autodl_images,
+        ),
+        setting_toggle(
+            "settings-autodl-video",
+            "Auto-download videos",
+            "Download video attachments without clicking play first.",
+            s.media_settings.autodownload_video,
+            theme,
+            toggle_autodl_video,
+        ),
+        setting_toggle(
+            "settings-autodl-files",
+            "Auto-download files & voice notes",
+            "Download documents, audio, and voice clips automatically.",
+            s.media_settings.autodownload_files,
+            theme,
+            toggle_autodl_files,
+        ),
+    ];
+
+    for (idx, platform) in ALL_PLATFORMS.iter().copied().enumerate() {
+        let override_idx = match s.media_settings.autodownload_override(platform) {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        let default_img = auto_download_allowed(MediaKind::Image, platform, &s.media_settings);
+        let hint = if override_idx == 0 {
+            if default_img {
+                "Following global defaults (images on)"
+            } else {
+                "Following global defaults (images off)"
+            }
+        } else if override_idx == 1 {
+            "Always auto-download media on this platform"
+        } else {
+            "Never auto-download media on this platform"
+        };
+        let picker = SegmentedControl::new(&["Default", "On", "Off"], Some(override_idx))
+            .fit()
+            .label(format!("{} auto-download", platform_label(platform)))
+            .on_pick(move |s: &mut Ui, pick, _tx| {
+                if let Some(slot) = s.media_settings.autodownload_overrides.get_mut(idx) {
+                    *slot = match pick {
+                        1 => Some(true),
+                        2 => Some(false),
+                        _ => None,
+                    };
+                    save_media_settings(s);
+                }
+            })
+            .build(&theme.kit)
+            .key(format!("settings-autodl-{}", platform.as_str()));
+        rows.push(setting_row(
+            &format!("settings-row-autodl-{}", platform.as_str()),
+            &format!("{} media", platform_label(platform)),
+            Some(hint),
+            picker,
+            theme,
+        ));
+    }
+
+    section_card("settings-media", "Media & storage", rows, theme)
+}
+
+fn set_cache_limit_mb(s: &mut Ui, mb: u64) {
+    let mb = mb.clamp(CACHE_MIN_MB, CACHE_MAX_MB);
+    if s.media_settings.cache_limit_mb == mb {
+        return;
+    }
+    s.media_settings.cache_limit_mb = mb;
+    if let Some(service) = s.media.as_ref()
+        && let Err(error) = service.set_cache_cap(s.media_settings.cache_limit_bytes())
+    {
+        s.store_error = Some(format!("media cache update failed: {error}"));
+    }
+    save_media_settings(s);
+}
+
+fn clear_media_cache(s: &mut Ui) {
+    if let Some(service) = s.media.as_ref() {
+        match service.clear_cache() {
+            Ok(removed) => {
+                s.media_ui.clear_cached_handles();
+                s.toasts.show(
+                    ToastSpec::new(ToastKind::Success, "Cleared media cache")
+                        .description(format!("Removed {removed} cached items.")),
+                    s.toast_now,
+                );
+            }
+            Err(error) => {
+                s.toasts.show(
+                    ToastSpec::new(ToastKind::Error, format!("Clear cache failed: {error}")),
+                    s.toast_now,
+                );
+            }
+        }
+    } else {
+        s.media_ui.clear_cached_handles();
+    }
+}
+
+fn save_media_settings(s: &mut Ui) {
+    if let Err(error) = s.media_settings.save(&s.media_settings_path) {
+        s.store_error = Some(format!("media settings save failed: {error}"));
+    }
+}
+
+fn toggle_autodl_images(s: &mut Ui) {
+    s.media_settings.autodownload_images = !s.media_settings.autodownload_images;
+    save_media_settings(s);
+}
+
+fn toggle_autodl_video(s: &mut Ui) {
+    s.media_settings.autodownload_video = !s.media_settings.autodownload_video;
+    save_media_settings(s);
+}
+
+fn toggle_autodl_files(s: &mut Ui) {
+    s.media_settings.autodownload_files = !s.media_settings.autodownload_files;
+    save_media_settings(s);
 }
 
 fn general_card(s: &Ui, theme: &AppTheme) -> El {

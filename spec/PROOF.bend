@@ -1954,3 +1954,34 @@ def Laws.wa_native_history_full_progress(progress):
 
 def Laws.wa_native_history_partial_not_complete():
   {==}
+
+# ---------------------------------------------------------------------------
+# T-31: Media previews in chat (album grouping, lightbox navigation)
+# ---------------------------------------------------------------------------
+
+def Laws.album_joins_within_window():
+  {==}
+
+def Laws.album_stops_at_cap():
+  {==}
+
+def Laws.album_non_visual_breaks():
+  {==}
+
+def Laws.album_sender_change_breaks():
+  {==}
+
+def Laws.album_over_window_breaks():
+  {==}
+
+def Laws.lightbox_prev_stops_at_zero():
+  {==}
+
+def Laws.lightbox_prev_steps_back():
+  {==}
+
+def Laws.lightbox_next_advances():
+  {==}
+
+def Laws.lightbox_next_stops_at_end():
+  {==}
