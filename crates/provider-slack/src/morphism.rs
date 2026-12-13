@@ -4,14 +4,14 @@
 //! models into owned chat-core values so the rest of the app sees the same
 //! `ProviderEvent` stream as every other provider.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
+    AvatarRef, MessageContent, MessageId, MessageStatus, Platform, Room, RoomId, UnifiedMessage,
 };
 use slack_morphism::errors::{SlackClientError, SlackClientProtocolError};
 use slack_morphism::prelude::*;
@@ -28,7 +28,10 @@ type SlackSocketListener = SlackClientSocketModeListener<SlackClientHyperHttpsCo
 /// Everything the socket layer can hand back to `run_with`.
 #[allow(clippy::large_enum_variant)]
 enum TransportSignal {
-    Message(UnifiedMessage),
+    Message {
+        message: UnifiedMessage,
+        avatar: Option<AvatarRef>,
+    },
     Failed(SlackError),
 }
 
@@ -85,6 +88,12 @@ impl IgnoredEvents {
     }
 }
 
+/// Max distinct users remembered for avatar fetches per session.
+const MAX_KNOWN_USERS: usize = 2048;
+
+/// Max queued avatar updates before older unseen items are dropped.
+const MAX_PENDING_AVATARS: usize = 1024;
+
 /// Real transport. The token is held in memory only.
 pub struct MorphismTransport {
     client: Arc<SlackHyperClient>,
@@ -96,6 +105,10 @@ pub struct MorphismTransport {
     incoming: mpsc::Receiver<TransportSignal>,
     dropped: Arc<AtomicU64>,
     listener: Option<SlackSocketListener>,
+    team_info: Option<SlackTeamInfo>,
+    dm_rooms: BTreeSet<String>,
+    known_users: BTreeSet<String>,
+    pending_avatars: Vec<AvatarRef>,
 }
 
 impl std::fmt::Debug for MorphismTransport {
@@ -132,7 +145,50 @@ impl MorphismTransport {
             incoming,
             dropped: Arc::new(AtomicU64::new(0)),
             listener: None,
+            team_info: None,
+            dm_rooms: BTreeSet::new(),
+            known_users: BTreeSet::new(),
+            pending_avatars: Vec::new(),
         })
+    }
+
+    fn push_avatar(&mut self, avatar: AvatarRef) {
+        if self.pending_avatars.len() >= MAX_PENDING_AVATARS {
+            return;
+        }
+        self.pending_avatars.push(avatar);
+    }
+
+    fn record_user_avatar(&mut self, avatar: AvatarRef, room: Option<&RoomId>) {
+        if self.known_users.len() >= MAX_KNOWN_USERS {
+            self.known_users.clear();
+        }
+        self.known_users.insert(avatar.owner.as_str().to_owned());
+        if let Some(room_id) = room
+            && self.dm_rooms.contains(room_id.as_str())
+        {
+            let mut dm_avatar = avatar.clone();
+            dm_avatar.owner = room_id.clone();
+            self.push_avatar(dm_avatar);
+        }
+        self.push_avatar(avatar);
+    }
+
+    async fn fetch_user_avatar(&mut self, user_id: &str, room: Option<&RoomId>) {
+        if user_id.is_empty() || self.known_users.contains(user_id) {
+            return;
+        }
+        if self.known_users.len() >= MAX_KNOWN_USERS {
+            self.known_users.clear();
+        }
+        self.known_users.insert(user_id.to_owned());
+        let session = self.client.open_session(&self.token);
+        let request = SlackApiUsersInfoRequest::new(SlackUserId(user_id.to_owned()));
+        if let Ok(response) = session.users_info(&request).await
+            && let Some(avatar) = media::user_avatar(&response.user)
+        {
+            self.record_user_avatar(avatar, room);
+        }
     }
 
     async fn start_socket(&mut self) -> Result<(), SlackError> {
@@ -185,6 +241,11 @@ impl SlackTransport for MorphismTransport {
 
     async fn rooms(&mut self) -> Result<Vec<Room>, SlackError> {
         let session = self.client.open_session(&self.token);
+        if self.team_info.is_none()
+            && let Ok(team) = session.team_info(&SlackApiTeamInfoRequest::new()).await
+        {
+            self.team_info = Some(team.team);
+        }
         let request = SlackApiConversationsListRequest::new()
             .with_limit(200_u16)
             .with_exclude_archived(true)
@@ -198,18 +259,27 @@ impl SlackTransport for MorphismTransport {
             .conversations_list(&request)
             .await
             .map_err(map_error)?;
-        Ok(response
-            .channels
-            .iter()
-            .map(|channel| {
-                let id = channel.id.0.clone();
-                Room {
-                    id: RoomId::new(id.clone()),
-                    platform: Platform::Slack,
-                    name: channel.name.clone().unwrap_or(id),
+        let mut rooms = Vec::with_capacity(response.channels.len());
+        for channel in &response.channels {
+            let id = channel.id.0.clone();
+            let room_id = RoomId::new(id.clone());
+            if channel.flags.is_im == Some(true) {
+                if self.dm_rooms.len() >= MAX_KNOWN_USERS {
+                    self.dm_rooms.clear();
                 }
-            })
-            .collect())
+                self.dm_rooms.insert(id.clone());
+            } else if let Some(team) = self.team_info.as_ref()
+                && let Some(avatar) = media::team_avatar(room_id.clone(), team)
+            {
+                self.push_avatar(avatar);
+            }
+            rooms.push(Room {
+                id: room_id,
+                platform: Platform::Slack,
+                name: channel.name.clone().unwrap_or(id),
+            });
+        }
+        Ok(rooms)
     }
 
     async fn history(
@@ -229,13 +299,33 @@ impl SlackTransport for MorphismTransport {
             .conversations_history(&request)
             .await
             .map_err(map_error)?;
-        let self_user = self.self_user.as_deref();
-        let self_bot = self.self_bot.as_deref();
-        Ok(response
-            .messages
-            .iter()
-            .filter_map(|message| history_message(room, message, self_user, self_bot))
-            .collect())
+        let self_user = self.self_user.clone();
+        let self_bot = self.self_bot.clone();
+        let mut out = Vec::with_capacity(response.messages.len());
+        let mut missing_users = Vec::new();
+        for message in &response.messages {
+            let (unified, inline_avatar) =
+                match history_message(room, message, self_user.as_deref(), self_bot.as_deref()) {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+            if let Some(avatar) = inline_avatar {
+                self.record_user_avatar(avatar, Some(room));
+            } else if let Some(sender_id) = unified.sender_id()
+                && !self.known_users.contains(sender_id.as_str())
+                && !missing_users
+                    .iter()
+                    .any(|id: &String| id == sender_id.as_str())
+                && missing_users.len() < 8
+            {
+                missing_users.push(sender_id.as_str().to_owned());
+            }
+            out.push(unified);
+        }
+        for user_id in missing_users {
+            self.fetch_user_avatar(&user_id, Some(room)).await;
+        }
+        Ok(out)
     }
 
     async fn send_text(
@@ -310,10 +400,23 @@ impl SlackTransport for MorphismTransport {
 
     async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
         match self.incoming.recv().await {
-            Some(TransportSignal::Message(message)) => Ok(Some(message)),
+            Some(TransportSignal::Message { message, avatar }) => {
+                let room_id = message.room_id().clone();
+                if let Some(avatar) = avatar {
+                    self.record_user_avatar(avatar, Some(&room_id));
+                } else if let Some(sender_id) = message.sender_id().cloned() {
+                    self.fetch_user_avatar(sender_id.as_str(), Some(&room_id))
+                        .await;
+                }
+                Ok(Some(message))
+            }
             Some(TransportSignal::Failed(error)) => Err(error),
             None => Ok(None),
         }
+    }
+
+    async fn take_avatars(&mut self) -> Vec<AvatarRef> {
+        std::mem::take(&mut self.pending_avatars)
     }
 }
 
@@ -436,14 +539,18 @@ async fn push_event(
     let Some(context) = context else {
         return Ok(());
     };
-    if let Some(message) = event_message(
+    if let Some((message, avatar)) = event_message(
         &event.event,
         context.self_user.as_deref(),
         context.self_bot.as_deref(),
     ) {
         // Never await / block the ACK path. A full queue drops the event; the
         // L2 upsert makes Slack's redelivery harmless.
-        if context.signals.try_send(TransportSignal::Message(message)).is_err() {
+        if context
+            .signals
+            .try_send(TransportSignal::Message { message, avatar })
+            .is_err()
+        {
             note_drop(&context.dropped, "event");
         }
     }
@@ -459,7 +566,7 @@ fn event_message(
     body: &SlackEventCallbackBody,
     self_user: Option<&str>,
     self_bot: Option<&str>,
-) -> Option<UnifiedMessage> {
+) -> Option<(UnifiedMessage, Option<AvatarRef>)> {
     let SlackEventCallbackBody::Message(event) = body else {
         return None;
     };
@@ -471,8 +578,9 @@ fn event_message(
         .and_then(|content| content.text.clone())
         .unwrap_or_default();
     let files = event.content.as_ref().and_then(|content| content.files.as_deref());
+    let sender_user = event.sender.user.as_ref().map(|user| user.0.as_str());
     let is_from_me = sender_is_me(
-        event.sender.user.as_ref().map(|user| user.0.as_str()),
+        sender_user,
         event.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
         self_user,
         self_bot,
@@ -487,8 +595,18 @@ fn event_message(
         is_from_me,
         text_content(text),
     );
+    if !is_from_me && let Some(user_id) = sender_user {
+        unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
+    }
     unified.set_media(media::media_ref(Platform::Slack, &room, &id, files));
-    Some(unified)
+    let inline_avatar = sender_user.and_then(|user_id| {
+        event
+            .sender
+            .user_profile
+            .as_ref()
+            .and_then(|profile| media::user_profile_avatar(user_id, profile))
+    });
+    Some((unified, inline_avatar))
 }
 
 fn history_message(
@@ -496,12 +614,13 @@ fn history_message(
     message: &SlackHistoryMessage,
     self_user: Option<&str>,
     self_bot: Option<&str>,
-) -> Option<UnifiedMessage> {
+) -> Option<(UnifiedMessage, Option<AvatarRef>)> {
     let timestamp = message.origin.ts.0.clone();
     let text = message.content.text.clone().unwrap_or_default();
     let files = message.content.files.as_deref();
+    let sender_user = message.sender.user.as_ref().map(|user| user.0.as_str());
     let is_from_me = sender_is_me(
-        message.sender.user.as_ref().map(|user| user.0.as_str()),
+        sender_user,
         message.sender.bot_id.as_ref().map(|bot| bot.0.as_str()),
         self_user,
         self_bot,
@@ -515,8 +634,18 @@ fn history_message(
         is_from_me,
         text_content(text),
     );
+    if !is_from_me && let Some(user_id) = sender_user {
+        unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
+    }
     unified.set_media(media::media_ref(Platform::Slack, room, &id, files));
-    Some(unified)
+    let inline_avatar = sender_user.and_then(|user_id| {
+        message
+            .sender
+            .user_profile
+            .as_ref()
+            .and_then(|profile| media::user_profile_avatar(user_id, profile))
+    });
+    Some((unified, inline_avatar))
 }
 
 fn sender_is_me(

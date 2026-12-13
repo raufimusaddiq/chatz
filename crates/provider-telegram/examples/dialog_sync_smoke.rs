@@ -262,5 +262,60 @@ fn main() {
         Some(SyncPhase::UpToDate)
     );
 
+    // T-47: Telegram user/chat photo extraction + stripped_thumb expansion.
+    let tg_user = RoomId::new("42");
+    let user_photo = grammers_client::tl::enums::UserProfilePhoto::Photo(
+        grammers_client::tl::types::UserProfilePhoto {
+            has_video: false,
+            personal: false,
+            photo_id: 987_654_321,
+            stripped_thumb: Some(vec![0x01, 4, 4, 0xaa, 0xbb]),
+            dc_id: 2,
+        },
+    );
+    let u_extracted = provider_telegram::media::avatar_from_user_photo(&tg_user, &user_photo);
+    assert!(u_extracted.is_some());
+    if let Some((u_av, u_thumb)) = u_extracted {
+        assert_eq!(u_av.platform, Platform::Telegram);
+        assert_eq!(u_av.version, "987654321");
+        assert!(u_av.url.is_none());
+        let expanded = u_thumb
+            .as_deref()
+            .and_then(provider_telegram::media::expand_stripped_thumb);
+        assert!(expanded.is_some());
+        if let Some(jpeg) = expanded {
+            assert_eq!(chat_core::sniff_image_extension(&jpeg), Some("jpg"));
+        }
+    }
+    assert!(
+        provider_telegram::media::avatar_from_user_photo(
+            &tg_user,
+            &grammers_client::tl::enums::UserProfilePhoto::Empty,
+        )
+        .is_none()
+    );
+    let tg_chat = RoomId::new("9001");
+    let chat_photo = grammers_client::tl::enums::ChatPhoto::Photo(
+        grammers_client::tl::types::ChatPhoto {
+            has_video: false,
+            photo_id: 112_233,
+            stripped_thumb: None,
+            dc_id: 4,
+        },
+    );
+    let c_extracted = provider_telegram::media::avatar_from_chat_photo(&tg_chat, &chat_photo);
+    assert!(c_extracted.is_some());
+    if let Some((c_av, _)) = c_extracted {
+        assert_eq!(c_av.version, "112233");
+    }
+    assert!(
+        provider_telegram::media::avatar_from_chat_photo(
+            &tg_chat,
+            &grammers_client::tl::enums::ChatPhoto::Empty,
+        )
+        .is_none()
+    );
+    assert!(provider_telegram::media::expand_stripped_thumb(&[0x02, 1, 1, 0]).is_none());
+
     println!("dialog_sync_smoke OK");
 }

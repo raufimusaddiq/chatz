@@ -35,6 +35,7 @@ pub mod cookies;
 pub mod ipc;
 pub mod logs;
 pub mod media;
+pub use media::AvatarUrlFetcher;
 
 #[cfg(target_os = "linux")]
 mod linux_job;
@@ -1059,6 +1060,10 @@ impl<M: PlatformMark> SidecarProvider<M> {
             before_id,
             limit,
         })
+    }
+
+    pub fn fetch_avatar(&self, owner: RoomId) -> Result<(), SidecarError> {
+        self.send(SidecarCommand::FetchAvatar { owner })
     }
 
     /// Requests a clean stop. The supervisor still emits one Disconnected event

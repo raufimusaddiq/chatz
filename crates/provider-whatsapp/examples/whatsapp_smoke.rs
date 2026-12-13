@@ -7,10 +7,11 @@ use chat_core::{
 };
 use provider_sidecar::logs::redact_log_line;
 use provider_whatsapp::{
-    HistoryWindow, NameBook, content_of, history_sync_events, jid_label, live_message_events,
-    receipt_status, room_title, send_ack_event, send_failed_event, sender_label, truncate_text,
-    wa_history_window_complete, wa_native_auth_start,
+    HistoryWindow, NameBook, avatar_event_from_lookup, content_of, history_sync_events,
+    jid_label, live_message_events, receipt_status, room_title, send_ack_event, send_failed_event,
+    sender_label, truncate_text, wa_history_window_complete, wa_native_auth_start,
 };
+use whatsapp_rust::{ProfilePicture, ProfilePictureLookup};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
@@ -188,7 +189,7 @@ fn main() {
         "LIVE1",
         1_700_000_000_000,
         false,
-        "99@s.whatsapp.net",
+        "99:2@s.whatsapp.net",
         "Grace",
         MessageContent::Text(String::from("yo")),
         &names,
@@ -215,10 +216,11 @@ fn main() {
                     event,
                     ProviderEvent::MessageReceived { message }
                         if message.sender_name() == Some("Grace")
+                            && message.sender_id() == Some(&chat_core::RoomId::new("99@s.whatsapp.net"))
                             && message.status() == MessageStatus::Read
                 )
             }),
-        "the push name labels the sender and incoming is Read",
+        "the push name labels the sender, incoming is Read, and device JID is normalized",
     );
 
     // --- content mapping + labels + truncation ---
@@ -292,6 +294,45 @@ fn main() {
     check(
         !qr_line.contains("yIca") && qr_line.contains("redacted"),
         "log lines never echo a QR payload",
+    );
+
+    // --- T-47: profile picture lookup mapping & privacy handling ---
+    let found = ProfilePictureLookup::Found(ProfilePicture {
+        id: String::from("170001"),
+        url: String::from("https://pps.whatsapp.net/v/pic.jpg?oh=PRIVATE"),
+        direct_path: None,
+        hash: None,
+    });
+    match avatar_event_from_lookup(&room, &found) {
+        Some(ProviderEvent::AvatarUpserted {
+            avatar: Some(av), ..
+        }) => {
+            check(av.version == "170001", "found pic keeps id version");
+            let dbg = format!("{av:?}");
+            check(
+                dbg.contains("<redacted>") && !dbg.contains("PRIVATE"),
+                "found WhatsApp AvatarRef redacts signed query",
+            );
+        }
+        _ => check(false, "Found picture emits AvatarUpserted(Some)"),
+    }
+    check(
+        matches!(
+            avatar_event_from_lookup(&room, &ProfilePictureLookup::NotFound),
+            Some(ProviderEvent::AvatarUpserted { avatar: None, .. })
+        ),
+        "NotFound emits AvatarUpserted(None)",
+    );
+    check(
+        matches!(
+            avatar_event_from_lookup(&room, &ProfilePictureLookup::NotAuthorized),
+            Some(ProviderEvent::AvatarUpserted { avatar: None, .. })
+        ),
+        "NotAuthorized clears privacy-hidden avatar",
+    );
+    check(
+        avatar_event_from_lookup(&room, &ProfilePictureLookup::Unchanged).is_none(),
+        "Unchanged emits no event",
     );
 
     // --- the marker type is the L4 token's platform key ---

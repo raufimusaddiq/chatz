@@ -3,7 +3,9 @@
 use std::error::Error;
 
 use chat_core::{MediaKind, MediaSource, MessageId, Platform, RoomId};
-use provider_slack::media::{media_ref, slack_url_allowed};
+use provider_slack::media::{
+    media_ref, should_send_bearer, slack_url_allowed, team_avatar, user_avatar,
+};
 use slack_morphism::prelude::*;
 use url::Url;
 
@@ -89,6 +91,55 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(
         !slack_url_allowed("https://slack.com.evil.example/x"),
         "an evil redirect target must be refused",
+    )?;
+
+    // T-47: users.info + team.info avatar extraction and bearer-header isolation.
+    let users_info_json = r#"{
+        "user": {
+            "id": "U01ABC",
+            "profile": {
+                "avatar_hash": "g1234567890",
+                "image_48": "https://avatars.slack-edge.com/2026-01-01/48.png",
+                "image_72": "https://avatars.slack-edge.com/2026-01-01/72.png"
+            }
+        }
+    }"#;
+    let user_resp: SlackApiUsersInfoResponse = serde_json::from_str(users_info_json)?;
+    let user_av = user_avatar(&user_resp.user).ok_or("Slack user avatar not extracted")?;
+    check(user_av.owner == RoomId::new("U01ABC"), "user avatar owner")?;
+    check(user_av.version == "g1234567890", "user avatar_hash version")?;
+    check(
+        user_av.url.as_deref() == Some("https://avatars.slack-edge.com/2026-01-01/48.png"),
+        "user prefers image_48",
+    )?;
+
+    let team_info_json = r#"{
+        "team": {
+            "id": "T01XYZ",
+            "name": "ChatMux",
+            "icon": {
+                "image_68": "https://a.slack-edge.com/team/68.png",
+                "image_88": "https://a.slack-edge.com/team/88.png"
+            }
+        }
+    }"#;
+    let team_resp: SlackApiTeamInfoResponse = serde_json::from_str(team_info_json)?;
+    let chan_av =
+        team_avatar(RoomId::new("C01CHAN"), &team_resp.team).ok_or("team icon not extracted")?;
+    check(
+        chan_av.url.as_deref() == Some("https://a.slack-edge.com/team/68.png"),
+        "channel uses workspace icon",
+    )?;
+    check(
+        should_send_bearer(
+            "https://avatars.slack-edge.com/2026-01-01/48.png",
+            "xoxb-secret",
+        ),
+        "bearer allowed on slack-edge",
+    )?;
+    check(
+        !should_send_bearer("https://secure.gravatar.com/avatar/abc", "xoxb-secret"),
+        "bearer never sent to non-Slack avatar hosts",
     )?;
 
     println!("slack media_smoke: OK");

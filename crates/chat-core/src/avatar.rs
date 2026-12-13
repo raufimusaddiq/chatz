@@ -127,6 +127,21 @@ impl AvatarRef {
     }
 }
 
+/// Stable version hash from an avatar URL, stripping any signed query string
+/// (`?...`) so rotating CDN tokens on the same image never trigger a refetch
+/// and query secrets never enter a version or log line.
+pub fn url_path_version(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let path = url.split('?').next().unwrap_or(url);
+    let digest = Sha256::digest(path.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// Visible-only, budgeted, version-deduped avatar fetch planner.
 ///
 /// `tick` is called with the owners visible in the room list (plus the open

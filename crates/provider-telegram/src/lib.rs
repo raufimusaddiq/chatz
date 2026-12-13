@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chat_core::{
-    AuthInput, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId, MessageStatus,
-    PeerKind, Platform, ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage, sync_complete,
-    sync_done, sync_phase_for,
+    AuthInput, AvatarRef, ChatProvider, ConnectedToken, CoreError, MediaError, MediaFetcher,
+    MediaRef, MediaVariant, MessageContent, MessageId, MessageStatus, PeerKind, Platform,
+    ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage, sync_complete, sync_done,
+    sync_phase_for,
 };
 use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStream};
 use grammers_client::message::{InputMessage, Message};
@@ -400,15 +401,74 @@ fn app_data_dir() -> PathBuf {
     PathBuf::from(".chatmux")
 }
 
+/// Shared slot populated with the live [`media::TelegramFetcher`] once the
+/// client is constructed inside [`run_with_fetcher`].
+#[derive(Clone, Default)]
+pub struct TelegramFetcherHandle {
+    inner: Arc<std::sync::Mutex<Option<media::TelegramFetcher>>>,
+}
+
+impl std::fmt::Debug for TelegramFetcherHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramFetcherHandle").finish()
+    }
+}
+
+impl TelegramFetcherHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn set(&self, fetcher: media::TelegramFetcher) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(fetcher);
+        }
+    }
+}
+
+impl MediaFetcher for TelegramFetcherHandle {
+    fn fetch(
+        &self,
+        media: &MediaRef,
+        variant: MediaVariant,
+        destination: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, MediaError> {
+        let fetcher = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| MediaError::Failed(String::from("Telegram client is not ready yet")))?;
+        fetcher.fetch(media, variant, destination, progress, cancelled)
+    }
+}
+
 /// UI-side handle. Cheap to clone; all calls enqueue on the bounded channel.
 #[derive(Debug, Clone)]
 pub struct TelegramProvider {
     commands: mpsc::Sender<TelegramCommand>,
+    fetcher: TelegramFetcherHandle,
 }
 
 impl TelegramProvider {
     pub fn new(commands: mpsc::Sender<TelegramCommand>) -> Self {
-        Self { commands }
+        Self {
+            commands,
+            fetcher: TelegramFetcherHandle::new(),
+        }
+    }
+
+    pub fn with_fetcher(
+        commands: mpsc::Sender<TelegramCommand>,
+        fetcher: TelegramFetcherHandle,
+    ) -> Self {
+        Self { commands, fetcher }
+    }
+
+    pub fn fetcher(&self) -> Arc<dyn MediaFetcher> {
+        Arc::new(self.fetcher.clone())
     }
 
     pub fn send_auth_input(&self, input: AuthInput) -> Result<(), TelegramError> {
@@ -679,8 +739,20 @@ struct AuthSession {
 pub async fn run(
     config: TelegramConfig,
     events: mpsc::Sender<ProviderEvent>,
+    commands: mpsc::Receiver<TelegramCommand>,
+    wake: Wake,
+) -> Result<(), TelegramError> {
+    run_with_fetcher(config, events, commands, wake, None).await
+}
+
+/// Drive the provider and publish the live [`media::TelegramFetcher`] into
+/// `fetcher_handle` so `MediaService` can download avatars and attachments.
+pub async fn run_with_fetcher(
+    config: TelegramConfig,
+    events: mpsc::Sender<ProviderEvent>,
     mut commands: mpsc::Receiver<TelegramCommand>,
     wake: Wake,
+    fetcher_handle: Option<TelegramFetcherHandle>,
 ) -> Result<(), TelegramError> {
     if let Some(parent) = config.session_path().parent() {
         std::fs::create_dir_all(parent).map_err(|error| TelegramError::Io(error.to_string()))?;
@@ -694,11 +766,18 @@ pub async fn run(
         handle,
     } = SenderPool::new(Arc::new(session), config.api_id);
     let client = Client::new(handle);
+    if let Some(slot) = fetcher_handle.as_ref() {
+        slot.set(media::TelegramFetcher::new(
+            client.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+    }
     let pool_task = tokio::spawn(runner.run());
 
     let mut updates = Some(updates);
     let mut stream: Option<UpdateStream> = None;
     let mut peers: BTreeMap<RoomId, PeerRef> = BTreeMap::new();
+    let mut seen_avatars = AvatarSeen::default();
     let mut auth = AuthSession {
         login: None,
         password: None,
@@ -721,7 +800,7 @@ pub async fn run(
             .await
             {
                 ensure_stream(&client, &mut updates, &mut stream).await;
-                load_dialogs(&client, &events, &wake, &mut peers).await;
+                load_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars).await;
             }
         }
         Ok(false) => {
@@ -809,7 +888,17 @@ pub async fn run(
                         send_typing(&client, &peers, &room, typing).await;
                     }
                     TelegramCommand::FetchHistory { room, before, limit } => {
-                        fetch_history(&client, &events, &wake, &peers, &room, before, limit).await;
+                        fetch_history(
+                            &client,
+                            &events,
+                            &wake,
+                            &peers,
+                            &mut seen_avatars,
+                            &room,
+                            before,
+                            limit,
+                        )
+                        .await;
                     }
                     TelegramCommand::MarkRead { room } => {
                         if let Some(peer) = peers.get(&room).copied() {
@@ -820,7 +909,7 @@ pub async fn run(
             }
             result = update_future => {
                 if let Ok(update) = result {
-                    handle_update(update, &events, &wake, &mut peers).await;
+                    handle_update(update, &events, &wake, &mut peers, &mut seen_avatars).await;
                 }
             }
         }
@@ -828,7 +917,7 @@ pub async fn run(
         if auth.pending_connect {
             auth.pending_connect = false;
             ensure_stream(&client, &mut updates, &mut stream).await;
-            load_dialogs(&client, &events, &wake, &mut peers).await;
+            load_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars).await;
         }
     }
 
@@ -903,11 +992,68 @@ async fn emit_sync(
 /// appear in the list. The `SyncProgress` shape has no detail field, so a
 /// flood-wait is surfaced as `Syncing` (the UI's generic label) rather than
 /// "Syncing (rate limited)".
+const AVATAR_SEEN_CAP: usize = 4096;
+
+/// Bounded per-session dedup so repeated messages from the same sender/room do
+/// not flood the bounded event channel with identical `AvatarUpserted` events.
+#[derive(Default)]
+struct AvatarSeen {
+    versions: BTreeMap<RoomId, Option<String>>,
+}
+
+impl AvatarSeen {
+    fn record(&mut self, owner: &RoomId, version: Option<&str>) -> bool {
+        let next = version.map(str::to_owned);
+        if self.versions.get(owner) == Some(&next) {
+            return false;
+        }
+        self.versions.insert(owner.clone(), next);
+        while self.versions.len() > AVATAR_SEEN_CAP {
+            let Some(oldest) = self.versions.keys().next().cloned() else {
+                break;
+            };
+            self.versions.remove(&oldest);
+        }
+        true
+    }
+}
+
+async fn emit_peer_avatar(
+    peer: &Peer,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    seen: &mut AvatarSeen,
+) -> bool {
+    let owner = RoomId::new(peer.id().to_string());
+    let extracted = media::peer_avatar(peer);
+    if let Some((_, photo_id, ref stripped)) = extracted
+        && let Ok(Some(reference)) = peer.to_ref().await
+    {
+        media::remember_avatar(&owner, reference, photo_id, stripped.clone());
+    }
+    let avatar: Option<AvatarRef> = extracted.map(|(avatar, _, _)| avatar);
+    let version = avatar.as_ref().map(|item| item.version.as_str());
+    if !seen.record(&owner, version) {
+        return true;
+    }
+    emit(
+        events,
+        wake,
+        ProviderEvent::AvatarUpserted {
+            platform: Platform::Telegram,
+            owner,
+            avatar,
+        },
+    )
+    .await
+}
+
 async fn load_dialogs(
     client: &Client,
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
     peers: &mut BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
 ) {
     let _ = emit_sync(events, wake, SyncPhase::Connecting, 0, None).await;
     let mut dialogs = client.iter_dialogs();
@@ -931,6 +1077,18 @@ async fn load_dialogs(
                         if !emit(events, wake, event).await {
                             return;
                         }
+                    }
+                    if !emit_peer_avatar(&dialog.peer, events, wake, seen_avatars).await {
+                        return;
+                    }
+                    if let Some(sender) = dialog
+                        .last_message
+                        .as_ref()
+                        .and_then(|message| message.sender())
+                        && sender.id() != dialog.peer.id()
+                        && !emit_peer_avatar(sender, events, wake, seen_avatars).await
+                    {
+                        return;
                     }
                 }
                 let phase = sync_progress_phase(done, total);
@@ -962,6 +1120,7 @@ async fn push_room(
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
     peers: &mut BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
 ) {
     let room_id = RoomId::new(peer.id().to_string());
     // Never fall back to the raw peer id as a display name.
@@ -981,6 +1140,7 @@ async fn push_room(
         },
     )
     .await;
+    let _ = emit_peer_avatar(peer, events, wake, seen_avatars).await;
 }
 
 async fn handle_update(
@@ -988,11 +1148,15 @@ async fn handle_update(
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
     peers: &mut BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
 ) {
     match update {
         Update::NewMessage(message) | Update::MessageEdited(message) => {
             if let Some(peer) = message.peer() {
-                push_room(peer, events, wake, peers).await;
+                push_room(peer, events, wake, peers, seen_avatars).await;
+            }
+            if let Some(sender) = message.sender() {
+                let _ = emit_peer_avatar(sender, events, wake, seen_avatars).await;
             }
             if let Some(event) = message_event(&message) {
                 let _ = emit(events, wake, event).await;
@@ -1104,9 +1268,12 @@ fn message_body(message: &Message) -> Option<UnifiedMessage> {
     if outgoing {
         // Telegram accepted the send; delivery/read arrive as receipt updates.
         unified.advance_status(MessageStatus::Sent);
-    } else if let Some(name) = message.sender().and_then(peer_sender_name) {
-        // Group/channel authors are shown by name, never by a raw id.
-        unified.set_sender_name(Some(name));
+    } else if let Some(sender) = message.sender() {
+        unified.set_sender_id(Some(RoomId::new(sender.id().to_string())));
+        if let Some(name) = peer_sender_name(sender) {
+            // Group/channel authors are shown by name, never by a raw id.
+            unified.set_sender_name(Some(name));
+        }
     }
     Some(unified)
 }
@@ -1424,11 +1591,13 @@ async fn send_typing(
     let _ = result;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_history(
     client: &Client,
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
     peers: &BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
     room: &RoomId,
     before: Option<MessageId>,
     limit: u32,
@@ -1456,6 +1625,11 @@ async fn fetch_history(
     while emitted < limit {
         match iterator.next().await {
             Ok(Some(message)) => {
+                if let Some(sender) = message.sender()
+                    && !emit_peer_avatar(sender, events, wake, seen_avatars).await
+                {
+                    return;
+                }
                 if let Some(event) = message_event(&message) {
                     if !emit(events, wake, event).await {
                         return;

@@ -18,25 +18,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, ChatProvider, CoreError, Drafts, EchoDecision,
-    EchoHolds, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus, Platform,
-    PlatformStatus, ProviderEvent, Room, RoomId, RoomRecord, SEARCH_PAGE_MAX, Settings, Store,
-    StoreJob, StoreWriter, SyncPhase, UnifiedMessage, WindowState, burst_individual,
-    burst_summary, compact_badge_label, date_separator, echo_matches_otid,
-    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
-    history_fetch_allowed, inbox_cmp, is_live_message, local_id, local_send_message,
-    notifications_allowed, notify_decision, notify_on_new_row, open_writer,
-    own_message_while_shifted, platform_status, relink_clears_local, relink_next_auth,
-    relink_notifies_removal, room_record, row_badge_label, seed_purge_needed,
+    AVATAR_TICK_BUDGET, AppAction, AppState, AuthInput, AuthState, AvatarOwner, AvatarQueue,
+    AvatarRef, ChatProvider, CoreError, DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome,
+    HistoryShift, MediaEvent, MediaFetcher, MediaKey, MediaService, MediaSettings, MediaVariant,
+    MessageContent, MessageId, MessageStatus, Platform, PlatformStatus, ProviderEvent, Room, RoomId,
+    RoomRecord, SEARCH_PAGE_MAX, Settings, Store, StoreJob, StoreWriter, SyncPhase, UnifiedMessage,
+    WhatsAppBackend, WindowState, burst_individual, burst_summary, compact_badge_label,
+    date_separator, echo_matches_otid, exhausted_after_fetch, fetch_history_settles,
+    fetch_history_throttled, group_continues, history_fetch_allowed, inbox_cmp, is_live_message,
+    local_id, local_send_message, notifications_allowed, notify_decision, notify_on_new_row,
+    open_writer, own_message_while_shifted, platform_status, relink_clears_local,
+    relink_next_auth, relink_notifies_removal, room_record, row_badge_label, seed_purge_needed,
     send_timeout_settle, toast_body, toast_preview, typing_emits, whatsapp_backend_selection,
-    whatsapp_history_missing, window_capacity, WhatsAppBackend,
+    whatsapp_history_missing, window_capacity,
 };
 use provider_sidecar::{
-    InstagramMark, InstagramProvider, MessengerMark, MessengerProvider, SidecarConfig,
-    WhatsAppMark, WhatsAppProvider,
+    AvatarUrlFetcher, InstagramMark, InstagramProvider, MessengerMark, MessengerProvider,
+    SidecarConfig, WhatsAppMark, WhatsAppProvider,
 };
-use provider_slack::{SlackAppConfig, SlackCommand, SlackMark, SlackProvider};
-use provider_telegram::{TelegramCommand, TelegramConfig, TelegramMark, TelegramProvider};
+use provider_slack::{SlackAppConfig, SlackCommand, SlackFetcherHandle, SlackMark, SlackProvider};
+use provider_telegram::{
+    TelegramCommand, TelegramConfig, TelegramFetcherHandle, TelegramMark, TelegramProvider,
+};
 use provider_whatsapp::{
     WhatsAppCommand as NativeWhatsAppCommand, WhatsAppProvider as NativeWhatsAppProvider,
 };
@@ -131,6 +134,19 @@ enum PendingJob {
     Message(UnifiedMessage),
     /// A room record whose queue push failed; queued on retry.
     Room(RoomRecord),
+    /// A contact metadata upsert whose queue push failed.
+    Contact {
+        platform: Platform,
+        owner: RoomId,
+        full_name: Option<String>,
+        push_name: Option<String>,
+    },
+    /// An avatar upsert whose queue push failed.
+    Avatar {
+        platform: Platform,
+        owner: RoomId,
+        avatar: Option<AvatarRef>,
+    },
     /// A status update whose queue push failed.
     Status(Platform, RoomId, MessageId, MessageStatus),
     /// A platform purge whose queue push failed.
@@ -155,6 +171,26 @@ impl PendingJob {
         match self {
             PendingJob::Message(message) => StoreJob::Message(message),
             PendingJob::Room(record) => StoreJob::Room(record),
+            PendingJob::Contact {
+                platform,
+                owner,
+                full_name,
+                push_name,
+            } => StoreJob::Contact {
+                platform,
+                owner,
+                full_name,
+                push_name,
+            },
+            PendingJob::Avatar {
+                platform,
+                owner,
+                avatar,
+            } => StoreJob::Avatar {
+                platform,
+                owner,
+                avatar,
+            },
             PendingJob::Status(platform, room_id, message_id, status) => StoreJob::Status {
                 platform,
                 room_id,
@@ -313,6 +349,12 @@ pub struct Ui {
     /// T-36: earliest time the tray/taskbar total may be recomputed during
     /// bulk sync (coalescing, not per message).
     unread_publish_due: Option<Instant>,
+    /// T-47: bounded avatar download queue + disk cache worker pool.
+    media: Option<MediaService>,
+    avatar_queue: AvatarQueue,
+    avatar_paths: BTreeMap<(Platform, RoomId), (String, PathBuf)>,
+    avatar_inflight: BTreeMap<MediaKey, AvatarOwner>,
+    wa_avatar_queried: BTreeSet<RoomId>,
     /// T-36 FIX: writer jobs held while the queue is full. Retried FIFO at
     /// the top of each frame: nothing is dropped, the UI never blocks.
     pending_jobs: VecDeque<PendingJob>,
@@ -851,6 +893,11 @@ fn headless_init() -> Ui {
         store_writer: None,
         inbox_cache: None,
         unread_publish_due: None,
+        media: None,
+        avatar_queue: AvatarQueue::new(),
+        avatar_paths: BTreeMap::new(),
+        avatar_inflight: BTreeMap::new(),
+        wa_avatar_queried: BTreeSet::new(),
         pending_jobs: VecDeque::new(),
         deferred_events: VecDeque::new(),
         store_error: None,
@@ -1025,6 +1072,75 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                                 && let Err(error) = store.upsert_room(&record)
                             {
                                 let text = format!("store room write failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Contact {
+                    platform,
+                    owner,
+                    full_name,
+                    push_name,
+                } => {
+                    match queue_job(s, || StoreJob::Contact {
+                        platform,
+                        owner: owner.clone(),
+                        full_name: full_name.clone(),
+                        push_name: push_name.clone(),
+                    }) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Contact {
+                                platform,
+                                owner,
+                                full_name,
+                                push_name,
+                            });
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) = store.upsert_contact(
+                                    platform,
+                                    &owner,
+                                    full_name.as_deref(),
+                                    push_name.as_deref(),
+                                )
+                            {
+                                let text = format!("store contact write failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Avatar {
+                    platform,
+                    owner,
+                    avatar,
+                } => {
+                    match queue_job(s, || StoreJob::Avatar {
+                        platform,
+                        owner: owner.clone(),
+                        avatar: avatar.clone(),
+                    }) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Avatar {
+                                platform,
+                                owner,
+                                avatar,
+                            });
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) =
+                                    store.upsert_avatar(platform, &owner, avatar.as_ref())
+                            {
+                                let text = format!("store avatar write failed: {error}");
                                 eprintln!("chatmux: {text}");
                                 s.store_error = Some(text);
                             }
@@ -1495,6 +1611,31 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
             ProviderEvent::ContactUpserted { platform, room_id, .. } => {
                 Some((*platform, room_id.clone()))
             }
+            ProviderEvent::AvatarUpserted {
+                platform, owner, ..
+            } => Some((*platform, owner.clone())),
+            _ => None,
+        };
+        let contact_job = match &event {
+            ProviderEvent::ContactUpserted {
+                platform,
+                room_id,
+                full_name,
+                push_name,
+            } => Some((
+                *platform,
+                room_id.clone(),
+                full_name.clone(),
+                push_name.clone(),
+            )),
+            _ => None,
+        };
+        let avatar_job = match &event {
+            ProviderEvent::AvatarUpserted {
+                platform,
+                owner,
+                avatar,
+            } => Some((*platform, owner.clone(), avatar.clone())),
             _ => None,
         };
         // `reduce` reports whether this message was a first delivery. A
@@ -1528,6 +1669,62 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
                         && let Err(error) = store.upsert_room(&record)
                     {
                         let text = format!("store room write failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
+                }
+            }
+        }
+        if let Some((platform, owner, full_name, push_name)) = contact_job {
+            match queue_job(s, || StoreJob::Contact {
+                platform,
+                owner: owner.clone(),
+                full_name: full_name.clone(),
+                push_name: push_name.clone(),
+            }) {
+                JobPlaced::Queued => {}
+                JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Contact {
+                    platform,
+                    owner,
+                    full_name,
+                    push_name,
+                }),
+                JobPlaced::SyncNow => {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) = store.upsert_contact(
+                            platform,
+                            &owner,
+                            full_name.as_deref(),
+                            push_name.as_deref(),
+                        )
+                    {
+                        let text = format!("store contact write failed: {error}");
+                        eprintln!("chatmux: {text}");
+                        s.store_error = Some(text);
+                    }
+                }
+            }
+        }
+        if let Some((platform, owner, avatar)) = avatar_job {
+            if avatar.is_none() {
+                s.avatar_paths.remove(&(platform, owner.clone()));
+            }
+            match queue_job(s, || StoreJob::Avatar {
+                platform,
+                owner: owner.clone(),
+                avatar: avatar.clone(),
+            }) {
+                JobPlaced::Queued => {}
+                JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Avatar {
+                    platform,
+                    owner,
+                    avatar,
+                }),
+                JobPlaced::SyncNow => {
+                    if let Some(store) = s.store.as_ref()
+                        && let Err(error) = store.upsert_avatar(platform, &owner, avatar.as_ref())
+                    {
+                        let text = format!("store avatar write failed: {error}");
                         eprintln!("chatmux: {text}");
                         s.store_error = Some(text);
                     }
@@ -1614,7 +1811,149 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         s.unread_publish_due = None;
         s.inbox_cache = None;
     }
+    changed = drain_media_events(s) || changed;
+    tick_avatars(s);
     changed
+}
+
+fn drain_media_events(s: &mut Ui) -> bool {
+    let Some(media) = s.media.as_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    while let Some(event) = media.try_recv() {
+        match event {
+            MediaEvent::Ready { key, path } => {
+                if let Some(owner) = s.avatar_inflight.remove(&key) {
+                    s.avatar_queue.confirm(&owner);
+                    s.avatar_paths
+                        .insert((owner.platform, owner.room), (owner.version, path));
+                    changed = true;
+                }
+            }
+            MediaEvent::Failed { key, .. } | MediaEvent::Cancelled { key } => {
+                if let Some(owner) = s.avatar_inflight.remove(&key) {
+                    s.avatar_queue.mark_failed(&owner);
+                    changed = true;
+                }
+            }
+            MediaEvent::Progress { .. } => {}
+        }
+    }
+    changed
+}
+
+fn collect_visible_avatar_owners(s: &Ui) -> Vec<AvatarOwner> {
+    let mut owners: Vec<AvatarOwner> = Vec::with_capacity(AVATAR_TICK_BUDGET);
+    let mut seen: BTreeSet<(Platform, RoomId)> = BTreeSet::new();
+    let push_owner = |platform: Platform,
+                      room_id: &RoomId,
+                      owners: &mut Vec<AvatarOwner>,
+                      seen: &mut BTreeSet<(Platform, RoomId)>| {
+        if owners.len() >= AVATAR_TICK_BUDGET {
+            return;
+        }
+        let key = (platform, room_id.clone());
+        if !seen.insert(key) {
+            return;
+        }
+        if let Some(avatar) = s.app.avatar(platform, room_id) {
+            owners.push(AvatarOwner {
+                platform,
+                room: room_id.clone(),
+                version: avatar.version.clone(),
+            });
+        }
+    };
+    let entries = s
+        .inbox_cache
+        .as_ref()
+        .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
+    for entry in entries.iter().take(AVATAR_TICK_BUDGET) {
+        push_owner(entry.room.platform, &entry.room.id, &mut owners, &mut seen);
+    }
+    if let Some((platform, room_id)) = s.selected.as_ref()
+        && let Some(room_state) = s.app.room(*platform, room_id)
+    {
+        let messages: Vec<_> = room_state.messages().collect();
+        for message in messages.into_iter().rev().take(30) {
+            if owners.len() >= AVATAR_TICK_BUDGET {
+                break;
+            }
+            if let Some(sender_id) = message.sender_id() {
+                push_owner(*platform, sender_id, &mut owners, &mut seen);
+            }
+        }
+    }
+    owners
+}
+
+fn tick_avatars(s: &mut Ui) {
+    if s.app.auth_state(Platform::WhatsApp) == AuthState::Connected {
+        let mut to_query: Vec<RoomId> = Vec::new();
+        let entries = s
+            .inbox_cache
+            .as_ref()
+            .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
+        for entry in entries.iter().take(AVATAR_TICK_BUDGET) {
+            if entry.room.platform == Platform::WhatsApp
+                && s.app.avatar(Platform::WhatsApp, &entry.room.id).is_none()
+                && !s.wa_avatar_queried.contains(&entry.room.id)
+            {
+                to_query.push(entry.room.id.clone());
+            }
+        }
+        if let Some((Platform::WhatsApp, room_id)) = s.selected.as_ref()
+            && let Some(room_state) = s.app.room(Platform::WhatsApp, room_id)
+        {
+            let messages: Vec<_> = room_state.messages().collect();
+            for message in messages.into_iter().rev().take(30) {
+                if to_query.len() >= AVATAR_TICK_BUDGET {
+                    break;
+                }
+                if let Some(sender_id) = message.sender_id()
+                    && s.app.avatar(Platform::WhatsApp, sender_id).is_none()
+                    && !s.wa_avatar_queried.contains(sender_id)
+                    && !to_query.contains(sender_id)
+                {
+                    to_query.push(sender_id.clone());
+                }
+            }
+        }
+        for owner in to_query.into_iter().take(AVATAR_TICK_BUDGET) {
+            if s.wa_avatar_queried.len() >= 2048 {
+                s.wa_avatar_queried.clear();
+            }
+            s.wa_avatar_queried.insert(owner.clone());
+            if let Some(wa) = s.wa_native.as_ref() {
+                let _ = wa.fetch_avatar(owner);
+            } else if let Some(wa) = s.whatsapp.as_ref() {
+                let _ = wa.fetch_avatar(owner);
+            }
+        }
+    }
+    let visible = collect_visible_avatar_owners(s);
+    if visible.is_empty() {
+        return;
+    }
+    let to_fetch = s.avatar_queue.tick(&visible);
+    let Some(media) = s.media.as_ref() else {
+        return;
+    };
+    for owner in to_fetch {
+        let Some(avatar) = s.app.avatar(owner.platform, &owner.room) else {
+            continue;
+        };
+        let media_ref = avatar.media_ref();
+        match media.request(&media_ref, MediaVariant::Avatar) {
+            Ok(key) => {
+                s.avatar_inflight.insert(key, owner);
+            }
+            Err(_) => {
+                s.avatar_queue.mark_failed(&owner);
+            }
+        }
+    }
 }
 
 /// T-34: a mute end must refresh the tray total even when nothing else emits.
@@ -1861,6 +2200,29 @@ fn init() -> Ui {
         settings.whatsapp_backend,
     );
 
+    let media_settings = MediaSettings::load(&data_dir.join("media.json"));
+    let media_cap = media_settings.cache_limit_bytes().max(64 * 1024 * 1024);
+    let mut fetchers: BTreeMap<Platform, Arc<dyn MediaFetcher>> = BTreeMap::new();
+    if let Some(tg) = telegram.as_ref() {
+        fetchers.insert(Platform::Telegram, tg.fetcher());
+    }
+    if let Some(sl) = slack.as_ref() {
+        fetchers.insert(Platform::Slack, sl.fetcher());
+    }
+    let url_fetcher: Arc<dyn MediaFetcher> = Arc::new(AvatarUrlFetcher);
+    fetchers.insert(Platform::WhatsApp, Arc::clone(&url_fetcher));
+    fetchers.insert(Platform::Instagram, Arc::clone(&url_fetcher));
+    fetchers.insert(Platform::Messenger, url_fetcher);
+    let media = match DiskCache::new(data_dir.join("media"), media_cap)
+        .and_then(|cache| MediaService::spawn(cache, fetchers, 2))
+    {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("chatmux: media service unavailable: {error}");
+            None
+        }
+    };
+
     let mut ui = Ui {
         app,
         screen: if welcome_start(settings.welcome_done, false) {
@@ -1900,6 +2262,11 @@ fn init() -> Ui {
         store_writer,
         inbox_cache: None,
         unread_publish_due: None,
+        media,
+        avatar_queue: AvatarQueue::new(),
+        avatar_paths: BTreeMap::new(),
+        avatar_inflight: BTreeMap::new(),
+        wa_avatar_queried: BTreeSet::new(),
         pending_jobs: VecDeque::new(),
         deferred_events: VecDeque::new(),
         store_error,
@@ -1964,6 +2331,16 @@ fn init() -> Ui {
             }
             Err(error) => {
                 let text = format!("room restore failed: {error}");
+                eprintln!("chatmux: {text}");
+                ui.store_error = Some(text);
+            }
+        }
+        match store.load_contacts() {
+            Ok(contacts) => {
+                ui.app.reduce(AppAction::ContactsRestored { contacts });
+            }
+            Err(error) => {
+                let text = format!("contact restore failed: {error}");
                 eprintln!("chatmux: {text}");
                 ui.store_error = Some(text);
             }
@@ -2382,7 +2759,8 @@ fn spawn_telegram(
     };
     let (command_tx, command_rx) =
         mpsc::channel::<TelegramCommand>(provider_telegram::CHANNEL_CAPACITY);
-    let provider = TelegramProvider::new(command_tx);
+    let fetcher = TelegramFetcherHandle::new();
+    let provider = TelegramProvider::with_fetcher(command_tx, fetcher.clone());
     let wake: provider_telegram::Wake = Arc::new(|| {
         if let Some(waker) = WAKER.get() {
             waker();
@@ -2408,7 +2786,10 @@ fn spawn_telegram(
             }
         };
         runtime.block_on(async move {
-            if let Err(error) = provider_telegram::run(config, events, command_rx, wake).await {
+            if let Err(error) =
+                provider_telegram::run_with_fetcher(config, events, command_rx, wake, Some(fetcher))
+                    .await
+            {
                 let text = format!("telegram provider stopped: {error}");
                 eprintln!("chatmux: {text}");
                 let _ = report_events
@@ -2452,7 +2833,8 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
         }
     };
     let (command_tx, command_rx) = mpsc::channel::<SlackCommand>(provider_slack::CHANNEL_CAPACITY);
-    let provider = SlackProvider::new(command_tx);
+    let fetcher = SlackFetcherHandle::new();
+    let provider = SlackProvider::with_fetcher(command_tx, fetcher.clone());
     let wake: provider_slack::Wake = Arc::new(|| {
         if let Some(waker) = WAKER.get() {
             waker();
@@ -2479,7 +2861,9 @@ fn spawn_slack(events: mpsc::Sender<ProviderEvent>) -> Option<SlackProvider> {
             }
         };
         runtime.block_on(async move {
-            if let Err(error) = provider_slack::run(app, events, command_rx, wake).await {
+            if let Err(error) =
+                provider_slack::run_with_fetcher(app, events, command_rx, wake, fetcher).await
+            {
                 eprintln!("chatmux: slack provider stopped: {error}");
                 let text = error.to_string();
                 let _ = report_events
@@ -3415,6 +3799,12 @@ fn remove_platform_data(s: &mut Ui, platform: Platform) {
     }
     sign_out_platform(s, platform);
     s.app.reduce(AppAction::PlatformPurged { platform });
+    s.avatar_paths.retain(|(p, _), _| *p != platform);
+    s.avatar_inflight
+        .retain(|_, owner| owner.platform != platform);
+    if platform == Platform::WhatsApp {
+        s.wa_avatar_queried.clear();
+    }
     if s.selected.as_ref().is_some_and(|(p, _)| *p == platform) {
         s.selected = None;
     }
@@ -3427,6 +3817,8 @@ fn held_job_platform(job: &PendingJob) -> Platform {
     match job {
         PendingJob::Message(message) => message.platform(),
         PendingJob::Room(record) => record.platform,
+        PendingJob::Contact { platform, .. } => *platform,
+        PendingJob::Avatar { platform, .. } => *platform,
         PendingJob::Status(platform, ..) => *platform,
         PendingJob::Purge(platform) => *platform,
     }
