@@ -1824,15 +1824,24 @@ fn drain_media_events(s: &mut Ui) -> bool {
     while let Some(event) = media.try_recv() {
         match event {
             MediaEvent::Ready { key, path } => {
-                if let Some(owner) = s.avatar_inflight.remove(&key) {
-                    s.avatar_queue.confirm(&owner);
-                    s.avatar_paths
-                        .insert((owner.platform, owner.room), (owner.version, path));
+                if let Some(owner) = s.avatar_inflight.remove(&key)
+                    && settle_ready_avatar(
+                        &s.app,
+                        &mut s.avatar_queue,
+                        &mut s.avatar_paths,
+                        owner,
+                        path,
+                    )
+                {
                     changed = true;
                 }
             }
             MediaEvent::Failed { key, .. } | MediaEvent::Cancelled { key } => {
-                if let Some(owner) = s.avatar_inflight.remove(&key) {
+                if let Some(owner) = s.avatar_inflight.remove(&key)
+                    && s.app
+                        .avatar(owner.platform, &owner.room)
+                        .is_some_and(|current| current.version == owner.version)
+                {
                     s.avatar_queue.mark_failed(&owner);
                     changed = true;
                 }
@@ -1843,21 +1852,46 @@ fn drain_media_events(s: &mut Ui) -> bool {
     changed
 }
 
-fn collect_visible_avatar_owners(s: &Ui) -> Vec<AvatarOwner> {
-    let mut owners: Vec<AvatarOwner> = Vec::with_capacity(AVATAR_TICK_BUDGET);
+/// Applies a completed `MediaEvent::Ready` only if `app` still holds the same
+/// avatar version for `owner` (preventing deleted or superseded in-flight
+/// downloads from resurrecting stale entries).
+pub fn settle_ready_avatar(
+    app: &AppState,
+    queue: &mut AvatarQueue,
+    paths: &mut BTreeMap<(Platform, RoomId), (String, PathBuf)>,
+    owner: AvatarOwner,
+    path: PathBuf,
+) -> bool {
+    let is_current = app
+        .avatar(owner.platform, &owner.room)
+        .is_some_and(|current| current.version == owner.version);
+    if !is_current {
+        return false;
+    }
+    queue.confirm(&owner);
+    paths.insert((owner.platform, owner.room), (owner.version, path));
+    true
+}
+
+/// Collects all visible room avatars and the open room's recent sender avatars
+/// without pre-truncating at `AVATAR_TICK_BUDGET`, so `AvatarQueue::tick` skips
+/// already-confirmed owners and still fetches unconfirmed sender avatars.
+pub fn visible_avatar_owners(
+    app: &AppState,
+    rooms: &[(Platform, RoomId)],
+    selected: Option<&(Platform, RoomId)>,
+) -> Vec<AvatarOwner> {
+    let mut owners: Vec<AvatarOwner> = Vec::with_capacity(rooms.len());
     let mut seen: BTreeSet<(Platform, RoomId)> = BTreeSet::new();
     let push_owner = |platform: Platform,
                       room_id: &RoomId,
                       owners: &mut Vec<AvatarOwner>,
                       seen: &mut BTreeSet<(Platform, RoomId)>| {
-        if owners.len() >= AVATAR_TICK_BUDGET {
-            return;
-        }
         let key = (platform, room_id.clone());
         if !seen.insert(key) {
             return;
         }
-        if let Some(avatar) = s.app.avatar(platform, room_id) {
+        if let Some(avatar) = app.avatar(platform, room_id) {
             owners.push(AvatarOwner {
                 platform,
                 room: room_id.clone(),
@@ -1865,27 +1899,32 @@ fn collect_visible_avatar_owners(s: &Ui) -> Vec<AvatarOwner> {
             });
         }
     };
-    let entries = s
-        .inbox_cache
-        .as_ref()
-        .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
-    for entry in entries.iter().take(AVATAR_TICK_BUDGET) {
-        push_owner(entry.room.platform, &entry.room.id, &mut owners, &mut seen);
+    for (platform, room_id) in rooms {
+        push_owner(*platform, room_id, &mut owners, &mut seen);
     }
-    if let Some((platform, room_id)) = s.selected.as_ref()
-        && let Some(room_state) = s.app.room(*platform, room_id)
+    if let Some((platform, room_id)) = selected
+        && let Some(room_state) = app.room(*platform, room_id)
     {
         let messages: Vec<_> = room_state.messages().collect();
         for message in messages.into_iter().rev().take(30) {
-            if owners.len() >= AVATAR_TICK_BUDGET {
-                break;
-            }
             if let Some(sender_id) = message.sender_id() {
                 push_owner(*platform, sender_id, &mut owners, &mut seen);
             }
         }
     }
     owners
+}
+
+fn collect_visible_avatar_owners(s: &Ui) -> Vec<AvatarOwner> {
+    let entries = s
+        .inbox_cache
+        .as_ref()
+        .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
+    let rooms: Vec<(Platform, RoomId)> = entries
+        .iter()
+        .map(|entry| (entry.room.platform, entry.room.id.clone()))
+        .collect();
+    visible_avatar_owners(&s.app, &rooms, s.selected.as_ref())
 }
 
 fn tick_avatars(s: &mut Ui) {
@@ -1895,10 +1934,14 @@ fn tick_avatars(s: &mut Ui) {
             .inbox_cache
             .as_ref()
             .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
-        for entry in entries.iter().take(AVATAR_TICK_BUDGET) {
+        for entry in &entries {
+            if to_query.len() >= AVATAR_TICK_BUDGET {
+                break;
+            }
             if entry.room.platform == Platform::WhatsApp
                 && s.app.avatar(Platform::WhatsApp, &entry.room.id).is_none()
                 && !s.wa_avatar_queried.contains(&entry.room.id)
+                && !to_query.contains(&entry.room.id)
             {
                 to_query.push(entry.room.id.clone());
             }

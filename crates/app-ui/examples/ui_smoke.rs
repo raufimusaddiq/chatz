@@ -6,14 +6,19 @@
 //! Fails when a frame is empty, a screen key did not lay out, or the Welcome
 //! screen is missing one of the five platform sign-in actions.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use app_ui::{
     Screen, SnapScreen, attachment_retry_check, drop_paste_file, headless_spec_for,
-    headless_spec_for_snap, sweep_pastes,
+    headless_spec_for_snap, settle_ready_avatar, sweep_pastes, visible_avatar_owners,
 };
-use chat_core::{Settings, ThemePreference, WhatsAppBackend};
+use chat_core::{
+    AVATAR_TICK_BUDGET, AppState, AvatarOwner, AvatarQueue, AvatarRef, MessageContent, MessageId,
+    Platform, ProviderEvent, Room, RoomId, Settings, ThemePreference, UnifiedMessage,
+    WhatsAppBackend,
+};
 use rune::{App, Env};
 
 /// T-29 review: paste temp files live for one session (dispatch deletes them,
@@ -93,9 +98,165 @@ fn main() -> ExitCode {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
+    if let Err(reason) = avatar_wiring_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
     screenshots();
     println!("ui_smoke: main, welcome and settings OK");
     ExitCode::SUCCESS
+}
+
+/// T-47 review: sender avatars still get fetched even when >=16 rooms are
+/// already confirmed, and stale Ready completions cannot overwrite deleted or
+/// superseded avatar versions.
+fn avatar_wiring_checks() -> Result<(), String> {
+    let mut app = AppState::default();
+    let mut rooms: Vec<(Platform, RoomId)> = Vec::new();
+    let room_count = AVATAR_TICK_BUDGET + 2;
+    for index in 0..room_count {
+        let room_id = RoomId::new(format!("room-{index}"));
+        app.reduce(ProviderEvent::RoomUpserted {
+            room: Room {
+                id: room_id.clone(),
+                platform: Platform::Telegram,
+                name: format!("Room {index}"),
+            },
+        });
+        app.reduce(ProviderEvent::AvatarUpserted {
+            platform: Platform::Telegram,
+            owner: room_id.clone(),
+            avatar: Some(AvatarRef {
+                platform: Platform::Telegram,
+                owner: room_id.clone(),
+                version: format!("v1-{index}"),
+                url: None,
+            }),
+        });
+        rooms.push((Platform::Telegram, room_id));
+    }
+
+    let Some(open_room) = rooms.first().map(|(_, id)| id.clone()) else {
+        return Err(String::from("T-47: missing open room"));
+    };
+    let sender_id = RoomId::new("sender-open");
+    app.reduce(ProviderEvent::AvatarUpserted {
+        platform: Platform::Telegram,
+        owner: sender_id.clone(),
+        avatar: Some(AvatarRef {
+            platform: Platform::Telegram,
+            owner: sender_id.clone(),
+            version: String::from("sender-v1"),
+            url: None,
+        }),
+    });
+    let mut msg = UnifiedMessage::new(
+        Platform::Telegram,
+        open_room.clone(),
+        MessageId::new("m-open-1"),
+        1_700_000_000_000,
+        false,
+        MessageContent::Text(String::from("hi")),
+    );
+    msg.set_sender_id(Some(sender_id.clone()));
+    app.reduce(ProviderEvent::MessageReceived { message: msg });
+
+    let visible = visible_avatar_owners(&app, &rooms, Some(&(Platform::Telegram, open_room)));
+    if visible.len() != room_count + 1 || !visible.iter().any(|owner| owner.room == sender_id) {
+        return Err(String::from(
+            "T-47: visible_avatar_owners truncated open-room sender before queue tick",
+        ));
+    }
+
+    // Confirm all 18 room avatars first so only the open-room sender remains stale.
+    let mut queue = AvatarQueue::new();
+    for (index, (_, room_id)) in rooms.iter().enumerate() {
+        queue.confirm(&AvatarOwner {
+            platform: Platform::Telegram,
+            room: room_id.clone(),
+            version: format!("v1-{index}"),
+        });
+    }
+    let next_fetch = queue.tick(&visible);
+    if next_fetch.len() != 1 || next_fetch.first().map(|o| &o.room) != Some(&sender_id) {
+        return Err(format!(
+            "T-47: expected open-room sender fetch after 18 confirmed rooms, got {next_fetch:?}"
+        ));
+    }
+
+    // Deleted avatar while download in flight must not resurrect in paths/queue.
+    let mut paths: BTreeMap<(Platform, RoomId), (String, PathBuf)> = BTreeMap::new();
+    app.reduce(ProviderEvent::AvatarUpserted {
+        platform: Platform::Telegram,
+        owner: sender_id.clone(),
+        avatar: None,
+    });
+    let stale_sender = AvatarOwner {
+        platform: Platform::Telegram,
+        room: sender_id.clone(),
+        version: String::from("sender-v1"),
+    };
+    if settle_ready_avatar(
+        &app,
+        &mut queue,
+        &mut paths,
+        stale_sender,
+        PathBuf::from("/tmp/deleted.jpg"),
+    ) {
+        return Err(String::from("T-47: Ready after AvatarUpserted(None) resurrected deleted avatar"));
+    }
+    if paths.contains_key(&(Platform::Telegram, sender_id.clone()))
+        || queue.known_version(Platform::Telegram, &sender_id).is_some()
+    {
+        return Err(String::from("T-47: deleted avatar left entry in paths or queue"));
+    }
+
+    // Superseded version update while v1 is in flight must not overwrite v2.
+    let Some((_, room_1)) = rooms.get(1).cloned() else {
+        return Err(String::from("T-47: missing room 1"));
+    };
+    app.reduce(ProviderEvent::AvatarUpserted {
+        platform: Platform::Telegram,
+        owner: room_1.clone(),
+        avatar: Some(AvatarRef {
+            platform: Platform::Telegram,
+            owner: room_1.clone(),
+            version: String::from("v2-1"),
+            url: None,
+        }),
+    });
+    let stale_room = AvatarOwner {
+        platform: Platform::Telegram,
+        room: room_1.clone(),
+        version: String::from("v1-1"),
+    };
+    if settle_ready_avatar(
+        &app,
+        &mut queue,
+        &mut paths,
+        stale_room,
+        PathBuf::from("/tmp/old.jpg"),
+    ) {
+        return Err(String::from("T-47: stale Ready accepted after newer version arrived"));
+    }
+    let fresh_room = AvatarOwner {
+        platform: Platform::Telegram,
+        room: room_1.clone(),
+        version: String::from("v2-1"),
+    };
+    if !settle_ready_avatar(
+        &app,
+        &mut queue,
+        &mut paths,
+        fresh_room,
+        PathBuf::from("/tmp/new.jpg"),
+    ) {
+        return Err(String::from("T-47: current Ready was rejected"));
+    }
+    if paths.get(&(Platform::Telegram, room_1)) != Some(&(String::from("v2-1"), PathBuf::from("/tmp/new.jpg"))) {
+        return Err(String::from("T-47: paths missing fresh avatar version"));
+    }
+    Ok(())
 }
 
 /// Settings must survive an atomic save/load without a config file existing.

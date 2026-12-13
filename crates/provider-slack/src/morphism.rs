@@ -166,9 +166,8 @@ impl MorphismTransport {
         self.known_users.insert(avatar.owner.as_str().to_owned());
         if let Some(room_id) = room
             && self.dm_rooms.contains(room_id.as_str())
+            && let Some(dm_avatar) = dm_partner_avatar(self.self_user.as_deref(), room_id, &avatar)
         {
-            let mut dm_avatar = avatar.clone();
-            dm_avatar.owner = room_id.clone();
             self.push_avatar(dm_avatar);
         }
         self.push_avatar(avatar);
@@ -562,7 +561,37 @@ fn note_drop(dropped: &AtomicU64, what: &str) {
     eprintln!("chatmux: slack {what} dropped (queue full, total {total})");
 }
 
-fn event_message(
+/// Copies a partner's avatar onto a 1:1 DM `room_id`, returning `None` if the
+/// avatar belongs to `self_user` so an own message never overwrites the partner.
+pub fn dm_partner_avatar(
+    self_user: Option<&str>,
+    dm_room: &RoomId,
+    avatar: &AvatarRef,
+) -> Option<AvatarRef> {
+    if self_user.is_some_and(|me| me == avatar.owner.as_str()) {
+        return None;
+    }
+    let mut dm_avatar = avatar.clone();
+    dm_avatar.owner = dm_room.clone();
+    Some(dm_avatar)
+}
+
+fn inline_sender_avatar(
+    sender: &SlackMessageSender,
+    sender_user: Option<&str>,
+    is_from_me: bool,
+) -> Option<AvatarRef> {
+    if is_from_me {
+        return None;
+    }
+    let user_id = sender_user?;
+    sender
+        .user_profile
+        .as_ref()
+        .and_then(|profile| media::user_profile_avatar(user_id, profile))
+}
+
+pub fn event_message(
     body: &SlackEventCallbackBody,
     self_user: Option<&str>,
     self_bot: Option<&str>,
@@ -599,17 +628,11 @@ fn event_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, &room, &id, files));
-    let inline_avatar = sender_user.and_then(|user_id| {
-        event
-            .sender
-            .user_profile
-            .as_ref()
-            .and_then(|profile| media::user_profile_avatar(user_id, profile))
-    });
+    let inline_avatar = inline_sender_avatar(&event.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }
 
-fn history_message(
+pub fn history_message(
     room: &RoomId,
     message: &SlackHistoryMessage,
     self_user: Option<&str>,
@@ -638,13 +661,7 @@ fn history_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, room, &id, files));
-    let inline_avatar = sender_user.and_then(|user_id| {
-        message
-            .sender
-            .user_profile
-            .as_ref()
-            .and_then(|profile| media::user_profile_avatar(user_id, profile))
-    });
+    let inline_avatar = inline_sender_avatar(&message.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }
 

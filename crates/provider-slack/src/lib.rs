@@ -20,7 +20,9 @@ mod morphism;
 mod oauth;
 
 pub use app::{SlackAppConfig, SlackAppError, SlackCredSource, slack_cred_source};
-pub use morphism::{MorphismTransport, classify_socket_error};
+pub use morphism::{
+    MorphismTransport, classify_socket_error, dm_partner_avatar, event_message, history_message,
+};
 pub use oauth::{
     CALLBACK_READ_TIMEOUT, LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, RELAY_REDIRECT_URI,
     RedirectMode, StoredTokens, callback_counts, default_redirect_mode, delete_tokens,
