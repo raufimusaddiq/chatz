@@ -249,27 +249,25 @@ pub(crate) fn sign_out_platform(s: &mut Ui, platform: Platform) {
         Platform::WhatsApp => {
             match s.wa_backend {
                 WhatsAppBackend::Native => {
-                    // Dropping the handle closes the command channel: the
-                    // worker sees `commands.recv()` return None and shuts
-                    // down cleanly.
-                    s.wa_native = None;
+                    if let Some(provider) = s.wa_native.take() {
+                        // Queue SignOut before dropping the sender so the worker
+                        // drains it, runs bounded `client.logout()`, emits a Notice
+                        // if deregistration fails, and removes wa-native.sqlite*.
+                        let _ = provider.sign_out();
+                    } else {
+                        remove_native_session_files(&s.data_dir);
+                    }
                 }
                 WhatsAppBackend::Sidecar => {
                     if let Some(provider) = s.whatsapp.take() {
                         provider.stop();
                     }
+                    let dir = sidecar_data_dir();
+                    for name in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
+                        remove_file(&dir.join(name));
+                    }
+                    remove_native_session_files(&s.data_dir);
                 }
-            }
-            let dir = sidecar_data_dir();
-            for name in ["whatsapp.db", "whatsapp.db-wal", "whatsapp.db-shm"] {
-                remove_file(&dir.join(name));
-            }
-            for name in [
-                "wa-native.sqlite",
-                "wa-native.sqlite-wal",
-                "wa-native.sqlite-shm",
-            ] {
-                remove_file(&s.data_dir.join(name));
             }
         }
         Platform::Instagram => {
@@ -364,7 +362,7 @@ fn relink_whatsapp(s: &mut Ui) {
         match s.wa_backend {
             WhatsAppBackend::Native => {
                 if let Some(provider) = s.wa_native.as_ref() {
-                    let _ = provider.logout();
+                    let _ = provider.relink();
                 }
             }
             WhatsAppBackend::Sidecar => {
@@ -374,6 +372,9 @@ fn relink_whatsapp(s: &mut Ui) {
             }
         }
     } else {
+        if s.wa_backend == WhatsAppBackend::Native {
+            remove_native_session_files(&s.data_dir);
+        }
         ensure_whatsapp(s);
     }
     // The local session is always cleared; a network logout failure arrives
@@ -719,7 +720,17 @@ pub(crate) fn ensure_whatsapp(s: &mut Ui) {
     }
 }
 
-/// T-49: starts the native whatsapp-rust worker. Same shape as
+fn remove_native_session_files(data_dir: &std::path::Path) {
+    for name in [
+        "wa-native.sqlite",
+        "wa-native.sqlite-wal",
+        "wa-native.sqlite-shm",
+    ] {
+        remove_file(&data_dir.join(name));
+    }
+}
+
+/// T-49/T-50: starts the native whatsapp-rust worker. Same shape as
 /// [`spawn_telegram`]: a dedicated thread with its own runtime, bounded
 /// channels, and owned events upward. A running worker is kept; Retry drops
 /// the handle (closing the command channel) and calls this again.
@@ -728,7 +739,7 @@ fn ensure_whatsapp_native(s: &mut Ui) {
         return;
     }
     let config = match provider_whatsapp::WhatsAppConfig::load() {
-        Ok(config) => config,
+        Ok(config) => config.with_logs_dir(s.sidecar_dir.join("logs")),
         Err(error) => {
             report_whatsapp_error(s, &format!("whatsapp native: {error}"));
             return;
@@ -744,6 +755,7 @@ fn ensure_whatsapp_native(s: &mut Ui) {
     });
     let report_events = s.events_tx.clone();
     let report_wake = wake.clone();
+    let fetcher = s.wa_fetcher.clone();
     let _handle = std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -762,8 +774,14 @@ fn ensure_whatsapp_native(s: &mut Ui) {
             }
         };
         runtime.block_on(async move {
-            if let Err(error) =
-                provider_whatsapp::run(config, report_events, command_rx, report_wake).await
+            if let Err(error) = provider_whatsapp::run_with_fetcher(
+                config,
+                report_events,
+                command_rx,
+                report_wake,
+                Some(fetcher),
+            )
+            .await
             {
                 eprintln!("chatmux: whatsapp native provider stopped: {error}");
             }
@@ -891,14 +909,14 @@ pub(crate) fn whatsapp_auth_area(s: &Ui, theme: &AppTheme) -> El {
             "WhatsApp sign-in error",
             s.auth_error
                 .as_deref()
-                .unwrap_or("The WhatsApp sidecar could not start."),
+                .unwrap_or("WhatsApp could not connect."),
         ),
         AuthState::Disconnected => (
             "WhatsApp disconnected",
-            "The sidecar reconnects with backoff. Select WhatsApp again to retry now.",
+            "WhatsApp reconnects with backoff. Select WhatsApp again to retry now.",
         ),
         AuthState::Connected => ("WhatsApp", "Connected."),
-        _ => ("WhatsApp", "Waiting for the sidecar."),
+        _ => ("WhatsApp", "Connecting to WhatsApp."),
     };
     let mut content = col().key("wa-auth-content").gap(space::S3).center();
     if let Some(qr) = s.wa_qr.as_ref() {

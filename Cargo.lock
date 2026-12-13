@@ -4127,7 +4127,9 @@ dependencies = [
 name = "provider-whatsapp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chat-core",
+ "log",
  "provider-sidecar",
  "thiserror 2.0.21",
  "tokio",

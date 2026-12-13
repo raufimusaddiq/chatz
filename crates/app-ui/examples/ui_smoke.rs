@@ -282,8 +282,8 @@ fn settings_roundtrip() -> Result<(), String> {
     }
 
     // An unknown theme name defaults to System; an unknown backend name
-    // defaults to Sidecar; the other settings survive and the file is not
-    // quarantined (T-37 review, T-49).
+    // defaults to Native; the other settings survive and the file is not
+    // quarantined (T-37 review, T-49, T-50).
     std::fs::write(
         &path,
         br#"{"notifications":false,"previews":true,"start_minimized":false,"welcome_done":true,"demo_purged":true,"theme":"HighContrast","whatsapp_backend":"Quantum"}"#,
@@ -293,9 +293,9 @@ fn settings_roundtrip() -> Result<(), String> {
     if lenient.theme != ThemePreference::System || !lenient.previews {
         return Err(format!("unknown theme must default to System: {lenient:?}"));
     }
-    if lenient.whatsapp_backend != WhatsAppBackend::Sidecar {
+    if lenient.whatsapp_backend != WhatsAppBackend::Native {
         return Err(format!(
-            "unknown backend must default to Sidecar: {lenient:?}"
+            "unknown backend must default to Native: {lenient:?}"
         ));
     }
     if !path.exists() {
