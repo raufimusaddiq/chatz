@@ -79,7 +79,13 @@ pub(crate) fn platform_icon(platform: Platform) -> Icon {
 /// - `Cmd/Ctrl+,`: toggle Settings screen
 /// - `Escape`: dismiss overlays (quick reactions, emoji picker, in-chat search)
 pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if crate::media::handle_lightbox_key(s, ev) {
+        return true;
+    }
     if ev.key == Key::Escape {
+        if s.media_ui.context_menu.take().is_some() {
+            return true;
+        }
         if s.quick_react_for.take().is_some() {
             return true;
         }
@@ -132,7 +138,12 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         |s: &mut Ui, id, _msg| s.toasts.dismiss(Some(id), s.toast_now),
         |s: &mut Ui, inside| s.toasts.hover(inside, s.toast_now),
     );
-    window::backdrop(
+    let mut overlays: Vec<El> = Vec::new();
+    if let Some(lightbox) = crate::media::render_lightbox(s, cx, &theme) {
+        overlays.push(lightbox);
+    }
+    crate::media::render_media_context_menu(s, &theme, &mut overlays);
+    let base = window::backdrop(
         col()
             .key("root")
             .w_full()
@@ -140,7 +151,8 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             .child(content)
             .child(toasts),
         theme.kit.c.bg_deep,
-    )
+    );
+    rune_kit::root(base, overlays)
 }
 
 pub(crate) fn main_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {

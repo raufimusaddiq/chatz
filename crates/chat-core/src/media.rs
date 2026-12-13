@@ -870,6 +870,13 @@ impl DiskCache {
         self.used_bytes = 0;
         Ok(removed)
     }
+
+    /// Updates the size cap and immediately evicts LRU entries to satisfy `used <= cap`.
+    pub fn set_cap_bytes(&mut self, cap_bytes: u64) -> Result<(), MediaError> {
+        self.cap_bytes = cap_bytes;
+        self.enforce_cap();
+        self.save_index()
+    }
 }
 
 impl Drop for DiskCache {
@@ -1159,7 +1166,28 @@ impl MediaService {
 
     pub fn clear_cache(&self) -> Result<usize, MediaError> {
         let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
-        shared.cache.clear()
+        let removed = shared.cache.clear()?;
+        shared
+            .states
+            .retain(|_, state| *state == DownloadState::Downloading);
+        Ok(removed)
+    }
+
+    pub fn cache_used_bytes(&self) -> u64 {
+        self.shared
+            .lock()
+            .map_or(0, |shared| shared.cache.used_bytes())
+    }
+
+    pub fn cache_cap_bytes(&self) -> u64 {
+        self.shared
+            .lock()
+            .map_or(0, |shared| shared.cache.cap_bytes())
+    }
+
+    pub fn set_cache_cap(&self, cap_bytes: u64) -> Result<(), MediaError> {
+        let mut shared = self.shared.lock().map_err(|_| MediaError::Poisoned)?;
+        shared.cache.set_cap_bytes(cap_bytes)
     }
 
     pub fn try_recv(&mut self) -> Option<MediaEvent> {

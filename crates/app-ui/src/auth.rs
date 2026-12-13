@@ -267,6 +267,7 @@ pub(crate) fn sign_out_platform(s: &mut Ui, platform: Platform) {
                         remove_file(&dir.join(name));
                     }
                     remove_native_session_files(&s.data_dir);
+                    s.wa_sidecar_fetcher.set(None);
                 }
             }
         }
@@ -321,6 +322,7 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
                     if let Some(provider) = s.whatsapp.take() {
                         provider.stop();
                     }
+                    s.wa_sidecar_fetcher.set(None);
                 }
             }
             ensure_whatsapp(s);
@@ -714,6 +716,7 @@ pub(crate) fn ensure_whatsapp(s: &mut Ui) {
             if let Err(error) = started {
                 report_whatsapp_error(s, &format!("whatsapp sidecar start: {error}"));
             }
+            s.wa_sidecar_fetcher.set(Some(provider.fetcher()));
             s.whatsapp = Some(provider);
         }
         Err(error) => report_whatsapp_error(s, &format!("whatsapp sidecar: {error}")),

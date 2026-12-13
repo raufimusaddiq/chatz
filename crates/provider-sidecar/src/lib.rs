@@ -35,7 +35,7 @@ pub mod cookies;
 pub mod ipc;
 pub mod logs;
 pub mod media;
-pub use media::AvatarUrlFetcher;
+pub use media::{AvatarUrlFetcher, SidecarFetcherHandle};
 
 #[cfg(target_os = "linux")]
 mod linux_job;
@@ -1111,6 +1111,11 @@ impl<M: PlatformMark> SidecarProvider<M> {
     /// Mirrors `should_attach`: only a stopped supervisor needs reattaching.
     pub fn should_reattach(&self) -> bool {
         should_attach(Some(self.phase()))
+    }
+
+    /// Media download adapter bound to this sidecar's command channel.
+    pub fn fetcher(&self) -> media::SidecarFetcher {
+        media::SidecarFetcher::new(self.commands.clone())
     }
 }
 
