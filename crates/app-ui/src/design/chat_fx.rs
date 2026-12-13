@@ -47,8 +47,8 @@
 
 use std::rc::Rc;
 
-use chat_core::MessageStatus;
-use rune::{Beat, Color, Cycle, Edge, El, Sequence, Shadow, Transition, TextStyle, row, text};
+use chat_core::{MessageStatus, row_badge_label};
+use rune::{Beat, Color, Cycle, Edge, El, Sequence, Shadow, Transition, TextStyle, Tx, row, text};
 use rune_kit::Kit;
 
 use super::icons::Icon;
@@ -165,7 +165,7 @@ pub fn unread_badge(count: u32, prev: u32, held: u32, kit: &Kit) -> El {
         .center()
         .radius(9.0)
         .fill(r.badge)
-        .child(text(count.to_string()).font(kit.ty.text_xsmall_medium).color(r.accent_text))
+        .child(text(row_badge_label(count)).font(kit.ty.text_xsmall_medium).color(r.accent_text))
         .sequence(Sequence::new(&POP))
 }
 
@@ -268,6 +268,16 @@ pub fn message_action_bar<S: 'static>(
     motion: &Motion,
     on_action: impl Fn(&mut S, ActionBarAction) + 'static,
 ) -> El {
+    message_action_bar_tx(kit, motion, move |s: &mut S, action, _tx| on_action(s, action))
+}
+
+/// `Tx`-aware variant of [`message_action_bar`] for handlers that copy to the
+/// clipboard or move focus alongside updating UI state.
+pub fn message_action_bar_tx<S: 'static>(
+    kit: &Kit,
+    motion: &Motion,
+    on_action: impl Fn(&mut S, ActionBarAction, &mut Tx) + 'static,
+) -> El {
     let r = Roles::of(kit);
     let on_action = Rc::new(on_action);
     let button = |glyph: Icon, label: &'static str, action: ActionBarAction| {
@@ -279,7 +289,7 @@ pub fn message_action_bar<S: 'static>(
                 .center()
                 .radius(7.0)
                 .child(glyph.element(15.0, r.text_secondary))
-                .on_press(move |s: &mut S| on_action(s, action)),
+                .on_press_tx(move |s: &mut S, tx| on_action(s, action, tx)),
             r.surface3,
             r.border,
         )
