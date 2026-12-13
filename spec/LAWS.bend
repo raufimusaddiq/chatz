@@ -5308,13 +5308,6 @@ law wa_native_history_partial_not_complete:
 # Rust counterpart: app_ui::media::album_continues, called from
 # app_ui::conversation::chat_area.
 
-def album_within_gap_then(r: Cmp, count: Nat) -> Bool:
-  match r:
-    case GT{}:
-      False{}
-    case _:
-      album_below_cap(Nat.cmp(count, 9n))
-
 def album_below_cap(r: Cmp) -> Bool:
   match r:
     case LT{}:
@@ -5322,16 +5315,26 @@ def album_below_cap(r: Cmp) -> Bool:
     case _:
       False{}
 
+def album_within_gap_then(r: Cmp, count: Nat) -> Bool:
+  match r:
+    case GT{}:
+      False{}
+    case _:
+      album_below_cap(Nat.cmp(count, 9n))
+
+def album_check_visual(both_visual: Bool, gap_ms: Nat, count: Nat) -> Bool:
+  match both_visual:
+    case False{}:
+      False{}
+    case True{}:
+      album_within_gap_then(Nat.cmp(gap_ms, 2000n), count)
+
 def album_continues(same_sender: Bool, gap_ms: Nat, both_visual: Bool, count: Nat) -> Bool:
   match same_sender:
     case False{}:
       False{}
     case True{}:
-      match both_visual:
-        case False{}:
-          False{}
-        case True{}:
-          album_within_gap_then(Nat.cmp(gap_ms, 2000n), count)
+      album_check_visual(both_visual, gap_ms, count)
 
 law album_joins_within_window:
   {album_continues(True{}, 500n, True{}, 2n) == True{} : Bool}
@@ -5356,6 +5359,13 @@ type LightboxDir is Data:
   LbPrev{}
   LbNext{}
 
+def lightbox_prev(idx: Nat) -> Nat:
+  match idx:
+    case 0n:
+      0n
+    case 1n+prev:
+      prev
+
 def lightbox_last(total: Nat) -> Nat:
   match total:
     case 0n:
@@ -5373,16 +5383,15 @@ def lightbox_advance_cmp(r: Cmp, +idx: Nat, +total: Nat) -> Nat:
 def lightbox_clamp_next(+idx: Nat, +total: Nat) -> Nat:
   lightbox_advance_cmp(Nat.cmp(1n+idx, total), idx, total)
 
-def lightbox_step(idx: Nat, +total: Nat, dir: LightboxDir) -> Nat:
+def lightbox_step_dir(dir: LightboxDir, +idx: Nat, +total: Nat) -> Nat:
   match dir:
     case LbPrev{}:
-      match idx:
-        case 0n:
-          0n
-        case 1n+prev:
-          prev
+      lightbox_prev(idx)
     case LbNext{}:
       lightbox_clamp_next(idx, total)
+
+def lightbox_step(+idx: Nat, +total: Nat, dir: LightboxDir) -> Nat:
+  lightbox_step_dir(dir, idx, total)
 
 law lightbox_prev_stops_at_zero:
   {lightbox_step(0n, 5n, LbPrev{}) == 0n : Nat}
