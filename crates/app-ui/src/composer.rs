@@ -12,13 +12,15 @@ use chat_core::{
 use provider_sidecar::{InstagramMark, MessengerMark, WhatsAppMark};
 use provider_slack::SlackMark;
 use provider_telegram::TelegramMark;
-use rune::tok::{self, Theme, radius, space, type_};
 use rune::{
-    ClipboardContent, El, FileDialogOptions, TextStyle, Tx, auto_grow, col, el, row, text,
-    text_input,
+    ClipboardContent, El, FileDialogOptions, Tx, auto_grow, col, el, row, text, text_input,
 };
+use rune_kit::{ControlSize, IconButton, IconButtonVariant};
 
 use crate::conversation::human_size;
+use crate::design::controls::{self, Kind, Size};
+use crate::design::icons::Icon;
+use crate::shell::AppTheme;
 use crate::{Ui, now_ms, platform_label};
 
 /// T-29: a send with no provider ack within this window fails its row.
@@ -94,18 +96,31 @@ pub(crate) struct TypingState {
 /// panel sit above the multiline input; Attach/Emoji/Send stay bottom
 /// aligned while the field auto-grows (rune `auto_grow`, 1..6 lines, then
 /// scrolls). Enter sends, Shift+Enter breaks a line (rune text_input).
-pub(crate) fn composer_stack(s: &Ui, t: Theme) -> El {
-    let mut composer_stack = col().key("composer-stack").w_full().gap(space::S2);
+pub(crate) fn composer_stack(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let mut composer_stack = col()
+        .key("composer-stack")
+        .w_full()
+        .px(16.0)
+        .pt(6.0)
+        .pb(14.0)
+        .gap(8.0);
     if let Some(notice) = s.composer_notice.as_ref() {
         composer_stack = composer_stack.child(
             row()
                 .key("composer-notice")
                 .w_full()
-                .px(16.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .center_y()
+                .radius(theme.kit.radius.md)
+                .fill(theme.roles.warn_bg)
+                .child(Icon::Error.element(14.0, theme.roles.warn).a11y_hidden())
                 .child(
                     text(notice.clone())
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
+                        .font(theme.kit.ty.small)
+                        .color(c.text_base),
                 ),
         );
     }
@@ -116,10 +131,14 @@ pub(crate) fn composer_stack(s: &Ui, t: Theme) -> El {
             row()
                 .key("reply-bar")
                 .w_full()
-                .px(16.0)
-                .gap(space::S2)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
                 .center_y()
-                .child(el().w(3.0).h(30.0).fill(tok::accent(0, true)).radius(radius::SM))
+                .radius(theme.kit.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(el().w(3.0).h(28.0).fill(theme.accent).radius(1.5))
                 .child(
                     col()
                         .key("reply-quote")
@@ -129,30 +148,27 @@ pub(crate) fn composer_stack(s: &Ui, t: Theme) -> El {
                         .gap(1.0)
                         .child(
                             text(format!("Replying to {label}"))
-                                .font(TextStyle::new(10.5, 560.0))
-                                .color(t.text_secondary)
+                                .font(theme.kit.ty.text_xsmall_medium)
+                                .color(theme.roles.accent_text)
                                 .truncate(),
                         )
                         .child(
                             text(preview)
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
+                                .font(theme.kit.ty.small)
+                                .color(c.text_muted)
                                 .truncate(),
                         ),
                 )
                 .child(
-                    row()
-                        .key("reply-cancel")
-                        .role("button")
+                    IconButton::new(Icon::Clear.glyph())
+                        .control_size(ControlSize::Small)
+                        .variant(IconButtonVariant::GhostMuted)
                         .label("Cancel reply")
                         .on_press(|s: &mut Ui| {
                             s.reply_to = None;
                         })
-                        .child(
-                            text("✕")
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        ),
+                        .build(&theme.kit)
+                        .key("reply-cancel"),
                 ),
         );
     }
@@ -162,200 +178,175 @@ pub(crate) fn composer_stack(s: &Ui, t: Theme) -> El {
         let name = attachment.name.clone();
         let size = human_size(attachment.size);
         composer_stack = composer_stack.child(
-            row()
-                .key("attachment-tray")
-                .w_full()
-                .px(16.0)
-                .child(
-                    row()
-                        .key("attachment-chip")
-                        .gap(space::S2)
-                        .center_y()
-                        .px(space::S3)
-                        .py(6.0)
-                        .radius(radius::MD)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .child(text("📄").font(type_::BODY).color(t.text))
-                        .child(
-                            text(name)
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate()
-                                .max_w(320.0),
-                        )
-                        .child(
-                            text(size)
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        )
-                        .child(
-                            row()
-                                .key("attachment-remove")
-                                .role("button")
-                                .label("Remove attachment")
-                                .focusable(true)
-                                .on_press(|s: &mut Ui| {
-                                    // T-29 review: discarding the chip drops
-                                    // its paste temp file.
-                                    if let Some(attachment) = s.attachment.take() {
-                                        drop_paste_file(&s.data_dir, &attachment.path);
-                                    }
-                                })
-                                .child(
-                                    text("✕")
-                                        .font(type_::LABEL)
-                                        .color(t.text_secondary),
-                                ),
-                        ),
-                ),
+            row().key("attachment-tray").w_full().child(
+                row()
+                    .key("attachment-chip")
+                    .gap(8.0)
+                    .center_y()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(theme.kit.radius.md)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+                    .child(Icon::File.element(15.0, theme.roles.accent_text).a11y_hidden())
+                    .child(
+                        text(name)
+                            .font(theme.kit.ty.small_medium)
+                            .color(c.text_base)
+                            .truncate()
+                            .max_w(320.0),
+                    )
+                    .child(
+                        text(size)
+                            .font(theme.kit.ty.small)
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        IconButton::new(Icon::Clear.glyph())
+                            .control_size(ControlSize::Small)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Remove attachment")
+                            .on_press(|s: &mut Ui| {
+                                // T-29 review: discarding the chip drops
+                                // its paste temp file.
+                                if let Some(attachment) = s.attachment.take() {
+                                    drop_paste_file(&s.data_dir, &attachment.path);
+                                }
+                            })
+                            .build(&theme.kit)
+                            .key("attachment-remove"),
+                    ),
+            ),
         );
     }
     if s.emoji_open {
         let mut panel = row()
             .key("emoji-panel")
             .w_full()
-            .px(16.0)
+            .padding(8.0)
             .flex_wrap()
-            .gap(space::S2);
+            .gap(4.0)
+            .radius(theme.kit.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak);
         for emoji in EMOJI {
-            panel = panel.child(
+            panel = panel.child(theme.motion.control(
                 row()
                     .key(format!("emoji-{emoji}"))
                     .role("button")
                     .label(format!("Insert {emoji}"))
-                    .px(6.0)
+                    .size(28.0, 28.0)
                     .center()
-                    .radius(radius::SM)
-                    .hover(t.hover)
+                    .radius(theme.kit.radius.sm)
                     .on_press(move |s: &mut Ui| {
                         s.composer.insert(emoji);
                     })
-                    .child(text(emoji).font(type_::BODY).color(t.text)),
-            );
+                    .child(text(emoji).font(theme.kit.ty.body).color(c.text_base)),
+                c.layer_02,
+                c.border_weak,
+            ));
         }
-        composer_stack = composer_stack.child(panel);
+        composer_stack = composer_stack.child(theme.motion.overlay(panel));
     }
-    let field = text_input(&s.composer, type_::BODY)
+
+    let field = text_input(&s.composer, theme.kit.ty.body)
         .key("composer")
         .w_full()
         .label("Message")
-        .placeholder("Message", t.text_secondary)
-        .color(t.text)
+        .placeholder("Message", c.text_faint)
+        .color(c.text_base)
         .on_edit(|s: &mut Ui| &mut s.composer)
         .on_submit(|s: &mut Ui, _tx| send_from_composer(s))
         .on_input_change(|s: &mut Ui, tx: &mut Tx| on_composer_change(s, tx))
         .on_input_paste(|s: &mut Ui, content: &ClipboardContent, _tx| {
             paste_into_composer(s, content)
         });
-    let composer_shell = el()
-        .key("composer-shell")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        // T-29 polish: the input is never shorter than the action buttons;
-        // multiline drafts grow it to ~6 lines, then it scrolls.
-        .min_h(40.0)
-        .center_y()
-        .px(space::S3)
-        .py(4.0)
-        .radius(radius::MD)
-        .fill(t.card)
+
+    let send_empty = s.composer.text.trim().is_empty() && s.attachment.is_none();
+    let composer_card = row()
+        .key("composer-bar")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_end()
+        .radius(14.0)
+        .fill(c.layer_01)
         .border(
             1.0,
             if s.drop_hover {
-                tok::accent(0, true)
+                theme.accent
             } else {
-                t.card_border
+                c.border_weak
             },
         )
-        .on_drop_files(|s: &mut Ui, paths: &[PathBuf], _tx| {
-            if let Some(path) = paths.first() {
-                let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
-                accept_attachment(s, path.clone(), size);
-            }
-        })
-        .accepts_files(|path: &Path| path.is_file())
-        .on_drop_hover(|s: &mut Ui, hovering: bool, _tx| {
-            s.drop_hover = hovering;
-        })
-        .child(auto_grow(field, 1, 6));
-    let send_empty = s.composer.text.trim().is_empty() && s.attachment.is_none();
-    composer_stack.child(
-        row()
-            .key("composer-bar")
-            .w_full()
-            .px(16.0)
-            .py(space::S3)
-            .gap(space::S2)
-            .items_end()
-            .fill(t.card.alpha(0.5))
-            .child(composer_shell)
-            .child(
-                row()
-                    .key("attach-button")
-                    .role("button")
-                    .label("Attach file")
-                    .help("Attach a file")
-                    .h(40.0)
-                    .px(10.0)
-                    .center()
-                    .radius(radius::MD)
-                    .fill(t.card)
-                    .hover(t.hover)
-                    .on_press_tx(|_s: &mut Ui, tx: &mut Tx| {
-                        let options = FileDialogOptions {
-                            title: String::from("Attach a file"),
-                            ..Default::default()
-                        };
-                        tx.open_file(options, |s: &mut Ui, result, _tx| match result {
-                            Ok(Some(path)) => {
-                                let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-                                accept_attachment(s, path, size);
-                            }
-                            Ok(None) => {}
-                            Err(error) => s.composer_notice = Some(error.to_string()),
-                        });
-                    })
-                    .child(text("📎").font(type_::BODY).color(t.text_secondary)),
-            )
-            .child(
-                row()
-                    .key("emoji-button")
-                    .role("button")
-                    .label("Emoji picker")
-                    .help("Emoji")
-                    .h(40.0)
-                    .px(10.0)
-                    .center()
-                    .radius(radius::MD)
-                    .fill(t.card)
-                    .hover(t.hover)
-                    .on_press(|s: &mut Ui| {
-                        s.emoji_open = !s.emoji_open;
-                    })
-                    .child(text("😊").font(type_::BODY).color(t.text_secondary)),
-            )
-            .child(
-                row()
-                    .key("send")
-                    .role("button")
-                    .label("Send")
-                    .disabled(send_empty)
-                    .h(40.0)
-                    .px(16.0)
-                    .center()
-                    .radius(radius::MD)
-                    .fill(if send_empty {
-                        tok::accent(0, true).alpha(0.45)
-                    } else {
-                        tok::accent(0, true)
-                    })
-                    .hover(t.hover)
-                    .on_press(send_from_composer)
-                    .child(text("Send").font(type_::LABEL).color(rune::Color::WHITE)),
-            ),
-    )
+        .child(
+            el().key("composer-shell")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(32.0)
+                .center_y()
+                .px(4.0)
+                .py(2.0)
+                .on_drop_files(|s: &mut Ui, paths: &[PathBuf], _tx| {
+                    if let Some(path) = paths.first() {
+                        let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+                        accept_attachment(s, path.clone(), size);
+                    }
+                })
+                .accepts_files(|path: &Path| path.is_file())
+                .on_drop_hover(|s: &mut Ui, hovering: bool, _tx| {
+                    s.drop_hover = hovering;
+                })
+                .child(auto_grow(field, 1, 6)),
+        )
+        .child(
+            IconButton::new(Icon::Paperclip.glyph())
+                .control_size(ControlSize::Regular)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Attach file")
+                .help("Attach a file")
+                .on_press_tx(|_s: &mut Ui, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: String::from("Attach a file"),
+                        ..Default::default()
+                    };
+                    tx.open_file(options, |s: &mut Ui, result, _tx| match result {
+                        Ok(Some(path)) => {
+                            let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                            accept_attachment(s, path, size);
+                        }
+                        Ok(None) => {}
+                        Err(error) => s.composer_notice = Some(error.to_string()),
+                    });
+                })
+                .build(&theme.kit)
+                .key("attach-button"),
+        )
+        .child(
+            IconButton::new(Icon::Smiley.glyph())
+                .control_size(ControlSize::Regular)
+                .variant(IconButtonVariant::GhostMuted)
+                .expanded(s.emoji_open)
+                .label("Emoji picker")
+                .help("Emoji")
+                .on_press(|s: &mut Ui| {
+                    s.emoji_open = !s.emoji_open;
+                })
+                .build(&theme.kit)
+                .key("emoji-button"),
+        )
+        .child(
+            controls::button(&theme.kit, Kind::Primary, "Send", Size::Sm)
+                .icon(Icon::Send.glyph())
+                .disabled(send_empty)
+                .on_press(send_from_composer)
+                .build(&theme.kit)
+                .key("send"),
+        );
+
+    composer_stack.child(composer_card)
 }
 
 /// T-29: composer send: an optimistic Sending row per part (text, then the

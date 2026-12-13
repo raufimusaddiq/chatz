@@ -4,9 +4,15 @@ use chat_core::{
     AppState, MessageContent, Settings, UnifiedMessage, burst_individual, burst_summary,
     toast_body, toast_preview,
 };
-use rune::{Taskbar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowHandle};
+use rune::{Taskbar, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowHandle, WindowOptions};
+use rune_kit::shell::TOOLBAR_HEIGHT;
 
-use crate::{Ui, app_spec, now_ms, quit_flush};
+use crate::design::window::{
+    DEFAULT_SIZE, MIN_SIZE, WindowGeometry, WorkArea, pick_work_area, restored_geometry,
+};
+use crate::{Ui, app_data_dir, app_spec, now_ms, quit_flush};
+
+const WINDOW_FILE: &str = "window.json";
 
 /// Runs the real app on this machine's window server.
 ///
@@ -14,12 +20,24 @@ use crate::{Ui, app_spec, now_ms, quit_flush};
 /// the tray (or the menu) ends the loop, which drops the supervisors so the
 /// sidecar's job object kills it (BLUEPRINT 8C).
 pub fn run() {
+    let saved_geometry = WindowGeometry::load(&app_data_dir().join(WINDOW_FILE));
     let app = rune::App::new(app_spec())
+        .titlebar(Titlebar::new(TOOLBAR_HEIGHT).traffic_lights(16.0, 25.0))
+        .tab_visits_controls(true)
+        .window_options(WindowOptions {
+            min_size: Some(MIN_SIZE),
+            ..WindowOptions::default()
+        })
+        .maximized(saved_geometry.is_some_and(|geom| geom.maximized))
         .keep_running()
         // T-29 + T-36: quitting writes the composer's draft book, then
         // flushes the batched writer with held jobs drained.
-        .on_quit(quit_flush)
+        .on_quit(|s: &mut Ui, tx| {
+            save_window_geometry(s);
+            quit_flush(s, tx);
+        })
         .on_close(|s: &mut Ui, _tx| {
+            save_window_geometry(s);
             if let Some(window) = s.window.as_ref() {
                 window.hide();
             }
@@ -27,6 +45,11 @@ pub fn run() {
     let app_handle = app.handle();
     let ready = app_handle.clone();
     let app = app.on_ready(move |window: &WindowHandle| {
+        if let Some(saved) = saved_geometry
+            && !saved.maximized
+        {
+            apply_restored_geometry(window, saved);
+        }
         let owned = window.clone();
         ready.update(move |s, _| {
             s.window = Some(owned.clone());
@@ -54,6 +77,69 @@ pub fn run() {
         });
     });
     app.run();
+}
+
+fn apply_restored_geometry(window: &WindowHandle, saved: WindowGeometry) {
+    let Some(placement) = window.placement() else {
+        return;
+    };
+    let scale = if placement.scale > 0.0 {
+        placement.scale as f32
+    } else {
+        1.0
+    };
+    let work_areas: Vec<WorkArea> = placement
+        .display
+        .map(|((x, y), (w, h))| {
+            vec![WorkArea {
+                x: i64::from(x),
+                y: i64::from(y),
+                width: w,
+                height: h,
+            }]
+        })
+        .unwrap_or_default();
+    let fallback = WorkArea {
+        x: 0,
+        y: 0,
+        width: (DEFAULT_SIZE.0 * scale) as u32,
+        height: (DEFAULT_SIZE.1 * scale) as u32,
+    };
+    let area = pick_work_area(&saved, &work_areas).unwrap_or(&fallback);
+    let min_px = ((MIN_SIZE.0 * scale) as u32, (MIN_SIZE.1 * scale) as u32);
+    let default_geom = WindowGeometry {
+        x: area.x,
+        y: area.y,
+        width: (DEFAULT_SIZE.0 * scale) as u32,
+        height: (DEFAULT_SIZE.1 * scale) as u32,
+        maximized: false,
+    };
+    let rect = restored_geometry(Some(&saved), area, min_px, &default_geom);
+    if let (Ok(x), Ok(y)) = (i32::try_from(rect.x), i32::try_from(rect.y)) {
+        window.set_position((x, y));
+    }
+    if rect.width > 0 && rect.height > 0 {
+        window.resize_instant((rect.width as f32 / scale, rect.height as f32 / scale));
+    }
+}
+
+fn save_window_geometry(s: &Ui) {
+    let Some(placement) = s.window.as_ref().and_then(WindowHandle::placement) else {
+        return;
+    };
+    let (pos, size) = placement
+        .restore
+        .unwrap_or((placement.position, placement.content_size));
+    let geom = WindowGeometry {
+        x: i64::from(pos.0),
+        y: i64::from(pos.1),
+        width: size.0,
+        height: size.1,
+        maximized: placement.maximized,
+    };
+    if let Err(error) = geom.save(&s.data_dir.join(WINDOW_FILE)) {
+        eprintln!("chatmux: window geometry save failed: {error}");
+    }
 }
 
 /// Builds the system tray: primary click and "Show" reopen, "Quit" exits.

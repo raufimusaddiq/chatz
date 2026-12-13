@@ -28,8 +28,9 @@ use provider_sidecar::{AvatarUrlFetcher, InstagramProvider, MessengerProvider, W
 use provider_slack::SlackProvider;
 use provider_telegram::TelegramProvider;
 use provider_whatsapp::WhatsAppProvider as NativeWhatsAppProvider;
-use rune::tok::{self, Theme};
-use rune::{AppSpec, TextEdit, Tray, Tx, Waker, WindowHandle};
+use rune::{AppSpec, Color, TextEdit, Tray, Tx, Waker, WindowHandle};
+use rune_kit::Kit;
+use rune_kit::shell::PaneState;
 use tokio::sync::mpsc;
 
 pub mod design;
@@ -48,6 +49,9 @@ mod tray;
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
 pub use tray::run;
 
+use crate::design::feedback::{ToastDeck, ToastKind, ToastSpec};
+use crate::design::theme::Roles;
+use crate::design::window::DEFAULT_SIZE;
 use auth::{
     AuthContext, AuthField, clear_auth_secrets, focus_auth_input, spawn_slack, spawn_telegram,
     sync_auth_context, welcome_start,
@@ -384,6 +388,24 @@ pub struct Ui {
     /// T-29 review round 2: bounded index of otid -> invented ack id, waiting
     /// for the echo that carries the REAL server id.
     pub(crate) otid_index: VecDeque<(MessageId, MessageId)>,
+    /// T-46: collapsible sidebar width/open state for `rune_kit::shell::SplitView`.
+    pub(crate) sidebar_pane: PaneState,
+    /// T-46: stacked in-app toast notifications (`T-41`).
+    pub(crate) toasts: ToastDeck,
+    /// T-46: latest frame timestamp in seconds (passed to `ToastDeck::build`).
+    pub(crate) toast_now: f64,
+    /// T-46: tracks `(prev_unread, pop_generation)` per room for `chat_fx::unread_badge`.
+    pub(crate) unread_pop: BTreeMap<(Platform, RoomId), (u32, u32)>,
+    /// T-46: active room row cursor for keyboard roving navigation (`T-44`).
+    pub(crate) room_cursor: usize,
+    /// T-46: message id whose quick-reaction picker is currently open.
+    pub(crate) quick_react_for: Option<MessageId>,
+    /// T-46: local emoji reactions attached to messages in this session.
+    pub(crate) local_reactions: BTreeMap<MessageId, Vec<&'static str>>,
+}
+
+fn default_sidebar_pane() -> PaneState {
+    PaneState::new(224.0).range(168.0, 320.0)
 }
 
 impl std::fmt::Debug for Ui {
@@ -402,7 +424,8 @@ pub fn app_spec() -> AppSpec<Ui> {
     AppSpec::<Ui> {
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("ChatMux", (1280.0, 800.0), init, view)
+        on_key: Some(shell::on_key),
+        ..AppSpec::new("ChatMux", DEFAULT_SIZE, init, view)
     }
 }
 
@@ -449,15 +472,24 @@ fn quit_flush(s: &mut Ui, _tx: &mut Tx) {
 /// The same layout with no window: seeded state only, no providers, no store.
 /// Renders the main view in `examples/ui_smoke.rs`.
 pub fn headless_spec() -> AppSpec<Ui> {
-    AppSpec::new("ChatMux", (1280.0, 800.0), headless_init, view)
+    AppSpec::<Ui> {
+        on_key: Some(shell::on_key),
+        ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_init, view)
+    }
 }
 
 /// The main, Welcome or Settings screen for the headless smoke and snapshots.
 pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
     match screen {
         Screen::Main => headless_spec(),
-        Screen::Welcome => AppSpec::new("ChatMux", (1280.0, 800.0), headless_welcome_init, view),
-        Screen::Settings => AppSpec::new("ChatMux", (1280.0, 800.0), headless_settings_init, view),
+        Screen::Welcome => AppSpec::<Ui> {
+            on_key: Some(shell::on_key),
+            ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_welcome_init, view)
+        },
+        Screen::Settings => AppSpec::<Ui> {
+            on_key: Some(shell::on_key),
+            ..AppSpec::new("ChatMux", DEFAULT_SIZE, headless_settings_init, view)
+        },
     }
 }
 
@@ -492,7 +524,10 @@ pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
             };
             headless_spec_for(screen)
         }
-        other => AppSpec::new("ChatMux", (1280.0, 800.0), snap_init(other), view),
+        other => AppSpec::<Ui> {
+            on_key: Some(shell::on_key),
+            ..AppSpec::new("ChatMux", DEFAULT_SIZE, snap_init(other), view)
+        },
     }
 }
 
@@ -772,6 +807,13 @@ fn headless_init() -> Ui {
         launch_nonce: now_ms(),
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
+        sidebar_pane: default_sidebar_pane(),
+        toasts: ToastDeck::new(),
+        toast_now: 0.0,
+        unread_pop: BTreeMap::new(),
+        room_cursor: 0,
+        quick_react_for: None,
+        local_reactions: BTreeMap::new(),
     }
 }
 
@@ -781,13 +823,20 @@ fn setup(_s: &mut Ui, waker: Waker) {
 
 /// Drains provider events and applies them through the single reducer. Runs
 /// between frames, never inside `view`.
-fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
     sync_auth_context(s);
     let mut changed = false;
+    s.toast_now = now;
+    if s.toasts.tick(now) {
+        changed = true;
+    }
     // T-36: writer failures stay visible.
     if let Some(writer) = s.store_writer.as_mut() {
         for error in writer.drain_errors() {
+            s.toasts
+                .show(ToastSpec::new(ToastKind::Error, format!("Storage error: {error}")), now);
             s.store_error = Some(error);
+            changed = true;
         }
     }
     // T-33: a linked WhatsApp device whose one-time history was missed cannot
@@ -1639,6 +1688,7 @@ fn poll(s: &mut Ui, _now: f64, tx: &mut Tx) -> bool {
         s.unread_publish_due = None;
         s.inbox_cache = None;
     }
+    update_unread_pop(s);
     changed = drain_media_events(s) || changed;
     tick_avatars(s);
     changed
@@ -1822,6 +1872,34 @@ fn tick_avatars(s: &mut Ui) {
             }
             Err(_) => {
                 s.avatar_queue.mark_failed(&owner);
+            }
+        }
+    }
+}
+
+fn update_unread_pop(s: &mut Ui) {
+    let rooms: Vec<(Platform, RoomId, u32)> = s
+        .app
+        .rooms()
+        .filter_map(|room| {
+            let unread = s
+                .app
+                .room(room.platform, &room.id)
+                .map_or(0, chat_core::RoomState::unread_count);
+            (unread > 0).then(|| (room.platform, room.id.clone(), unread))
+        })
+        .collect();
+    for (platform, room_id, unread) in rooms {
+        let key = (platform, room_id);
+        match s.unread_pop.get_mut(&key) {
+            Some((prev, held)) => {
+                if crate::design::chat_fx::badge_replays(*prev, unread) {
+                    *held = held.saturating_add(1);
+                }
+                *prev = unread;
+            }
+            None => {
+                s.unread_pop.insert(key, (unread, 1));
             }
         }
     }
@@ -2023,6 +2101,13 @@ fn init() -> Ui {
         launch_nonce: now_ms(),
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
+        sidebar_pane: default_sidebar_pane(),
+        toasts: ToastDeck::new(),
+        toast_now: 0.0,
+        unread_pop: BTreeMap::new(),
+        room_cursor: 0,
+        quick_react_for: None,
+        local_reactions: BTreeMap::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -2127,7 +2212,7 @@ fn open_store(dir: &Path) -> Result<Store, String> {
 
 /// `%APPDATA%\ChatMux` (or the OS equivalent), where the store, settings and
 /// the Telegram session live. OS-provided, never a file the user must edit.
-fn app_data_dir() -> PathBuf {
+pub(crate) fn app_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
@@ -2193,15 +2278,13 @@ pub(crate) fn platform_label(platform: Platform) -> &'static str {
 }
 
 /// Colour of a platform status. Purely derived from the status value.
-pub(crate) fn status_color(status: PlatformStatus, t: Theme) -> rune::Color {
+pub(crate) fn status_color(status: PlatformStatus, roles: &Roles, kit: &Kit) -> Color {
     match status {
-        PlatformStatus::UpToDate => tok::accent(4, true),
-        PlatformStatus::Connecting | PlatformStatus::Syncing => tok::accent(3, true),
-        PlatformStatus::HistoryMissing => tok::accent(1, true),
-        PlatformStatus::Error => tok::accent(2, true),
-        // T-27: text_secondary is a readable grey (>4.5:1 on the sidebar);
-        // `control_off` (8.5% white) was effectively invisible.
-        PlatformStatus::SignedOut => t.text_secondary,
+        PlatformStatus::UpToDate => roles.success,
+        PlatformStatus::Connecting | PlatformStatus::Syncing => roles.warn,
+        PlatformStatus::HistoryMissing => roles.warn,
+        PlatformStatus::Error => roles.danger,
+        PlatformStatus::SignedOut => kit.c.text_muted,
     }
 }
 

@@ -79,10 +79,23 @@ pub struct Settings {
     /// parse, so the other settings survive.
     #[serde(default, deserialize_with = "stored_theme")]
     pub theme: ThemePreference,
+    /// T-46: index of the chosen accent colour swatch (`0..6`), synced with `tok::accent`.
+    #[serde(default)]
+    pub accent: u8,
+    /// T-46: explicit reduce-motion toggle (ORed with the OS reduced-motion setting).
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// T-46: UI text zoom percentage (`90..=150`, default `100`).
+    #[serde(default = "default_text_zoom")]
+    pub text_zoom: u16,
     /// T-49: the WhatsApp backend. An unknown stored name defaults to
     /// Sidecar; the env `CHATMUX_WHATSAPP_BACKEND` overrides at selection.
     #[serde(default, deserialize_with = "stored_backend")]
     pub whatsapp_backend: WhatsAppBackend,
+}
+
+fn default_text_zoom() -> u16 {
+    100
 }
 
 /// Deserialises the stored backend leniently: [`backend_from_preference`]
@@ -129,6 +142,9 @@ impl Default for Settings {
             welcome_done: false,
             demo_purged: false,
             theme: ThemePreference::System,
+            accent: 0,
+            reduce_motion: false,
+            text_zoom: default_text_zoom(),
             whatsapp_backend: WhatsAppBackend::Sidecar,
         }
     }

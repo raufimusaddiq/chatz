@@ -2,36 +2,292 @@
 
 use std::path::Path;
 
-use chat_core::{AppAction, AuthState, Platform, Settings, Store, StoreJob, seed_purge_needed};
-use rune::tok::{self, Theme, radius, space, type_};
-use rune::{El, ScrollSpec, SystemMaterial, col, el, row, text};
+use chat_core::{
+    AppAction, AuthState, Platform, Settings, Store, StoreJob, ThemePreference, seed_purge_needed,
+};
+use rune::tok::{self, motion};
+use rune::{Color, Cx, El, ScrollSpec, Spring, col, el, row, text};
+use rune_kit::shell::Page;
+use rune_kit::{ControlSize, SegmentedControl, Switch};
 
 use crate::auth::{begin_sign_in, sign_out_platform};
+use crate::design::a11y;
+use crate::design::controls::{self, Kind, Size};
+use crate::design::icons::Icon;
+use crate::design::theme;
+use crate::shell::{AppTheme, platform_icon};
 use crate::{
     ALL_PLATFORMS, JobPlaced, PendingJob, Screen, Ui, held_job_platform, platform_label,
     prune_buffered_events, queue_job,
 };
 
-pub(crate) fn settings_view(s: &Ui, t: Theme) -> El {
-    let mut body = col()
+const ZOOM_PRESETS: [(u16, &str); 4] = [(90, "90%"), (100, "100%"), (115, "115%"), (130, "130%")];
+
+fn theme_index(pref: ThemePreference) -> usize {
+    match pref {
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
+    }
+}
+
+fn theme_from_index(idx: usize) -> ThemePreference {
+    match idx {
+        1 => ThemePreference::Light,
+        2 => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+fn zoom_index(zoom: u16) -> usize {
+    let clamped = a11y::clamp_zoom(zoom);
+    ZOOM_PRESETS
+        .iter()
+        .position(|(pct, _)| *pct == clamped)
+        .unwrap_or(1)
+}
+
+pub(crate) fn settings_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let body = col()
         .key("settings-body")
-        .w(720.0)
+        .w_full()
+        .max_w(680.0)
+        .gap(18.0)
+        .child(appearance_card(s, theme))
+        .child(motion_card(s, theme))
+        .child(accounts_card(s, theme))
+        .child(notifications_card(s, theme))
+        .child(general_card(s, theme))
+        .child(data_card(s, theme))
+        .child(about_card(theme));
+
+    let scroll = col()
+        .key("settings-scroll")
+        .w_full()
         .h_full()
         .min_h(0.0)
-        .gap(space::S2)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .scroll_edge_fade(16.0)
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(20.0)
+                .child(el().grow(1.0))
+                .child(body)
+                .child(el().grow(1.0)),
+        );
 
-    let mut accounts = col()
-        .key("settings-accounts")
+    let back = controls::button(&theme.kit, Kind::Ghost, "Back", Size::Sm)
+        .icon(Icon::ChevronLeft.glyph())
+        .on_press(|s: &mut Ui| s.screen = Screen::Main)
+        .build(&theme.kit)
+        .key("settings-back");
+
+    let mut page = Page::new(scroll)
+        .title("Settings")
+        .leading(back)
+        .titlebar_inset(cx.titlebar_inset())
+        .frame_inset(8.0)
+        .toolbar_in_panel();
+    if cx.chrome_insets().trailing > 0.0 {
+        page = page.trailing(el().w(cx.chrome_insets().trailing).h(1.0).a11y_hidden());
+    }
+
+    el().key("settings-screen")
         .w_full()
-        .padding(12.0)
-        .gap(space::S2)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(text("Accounts").font(type_::TITLE).color(t.text));
+        .h_full()
+        .fill(c.bg_deep)
+        .child(page.build(&theme.kit))
+}
+
+fn section_card(key: &'static str, title: &'static str, rows: Vec<El>, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let mut card = col()
+        .w_full()
+        .radius(theme.kit.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak);
+    let total = rows.len();
+    for (idx, item) in rows.into_iter().enumerate() {
+        card = card.child(item);
+        if idx + 1 < total {
+            card = card.child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .child(el().w_full().h(1.0).fill(c.border_weak)),
+            );
+        }
+    }
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .child(
+            row().px(4.0).child(
+                text(title)
+                    .font(theme.kit.ty.small_medium)
+                    .color(c.text_muted),
+            ),
+        )
+        .child(card)
+}
+
+fn setting_row(key: &str, title: &str, hint: Option<&str>, control: El, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let mut labels = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(title.to_owned()).font(theme.kit.ty.ui).color(c.text_base));
+    if let Some(hint) = hint {
+        labels = labels.child(
+            text(hint.to_owned())
+                .font(theme.kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(labels)
+        .child(control)
+}
+
+fn appearance_card(s: &Ui, theme: &AppTheme) -> El {
+    let theme_picker = SegmentedControl::new(&["Auto", "Light", "Dark"], Some(theme_index(s.settings.theme)))
+        .fit()
+        .label("Theme")
+        .on_pick(|s: &mut Ui, idx, tx| {
+            s.settings.theme = theme_from_index(idx);
+            tx.color_motion(motion::CALM);
+            save_settings(s);
+        })
+        .build(&theme.kit)
+        .key("settings-theme");
+
+    let zoom_labels: Vec<&str> = ZOOM_PRESETS.iter().map(|(_, label)| *label).collect();
+    let zoom_picker = SegmentedControl::new(&zoom_labels, Some(zoom_index(s.settings.text_zoom)))
+        .fit()
+        .label("Text size")
+        .on_pick(|s: &mut Ui, idx, _tx| {
+            if let Some((pct, _)) = ZOOM_PRESETS.get(idx) {
+                s.settings.text_zoom = a11y::clamp_zoom(*pct);
+                save_settings(s);
+            }
+        })
+        .build(&theme.kit)
+        .key("settings-zoom");
+
+    section_card(
+        "settings-appearance",
+        "Appearance",
+        vec![
+            setting_row(
+                "settings-row-theme",
+                "Theme",
+                Some("Follow system appearance or force Light / Dark."),
+                theme_picker,
+                theme,
+            ),
+            setting_row(
+                "settings-row-accent",
+                "Accent colour",
+                Some("Highlights active selections, send controls, and focus rings."),
+                accent_swatches(s.settings.accent, theme),
+                theme,
+            ),
+            setting_row(
+                "settings-row-zoom",
+                "Text size",
+                Some("Scale UI labels and message text cleanly."),
+                zoom_picker,
+                theme,
+            ),
+        ],
+        theme,
+    )
+}
+
+fn accent_swatches(current: u8, theme: &AppTheme) -> El {
+    let selected = usize::from(current).min(5);
+    let (d, gap, ring_w) = (18.0, 10.0, 2.0);
+    let ring = d + 2.0 * (ring_w + 2.0);
+    let mut r = row()
+        .key("settings-accent-swatches")
+        .role("radiogroup")
+        .label("Accent colour")
+        .gap(gap)
+        .center_y()
+        .motion(motion::SNAPPY);
+    r = r.child(
+        el().key("accent-ring")
+            .size(ring, ring)
+            .absolute(
+                selected as f32 * (d + gap) - (ring - d) / 2.0,
+                -(ring - d) / 2.0,
+            )
+            .radius(ring / 2.0)
+            .border(ring_w, theme.accent)
+            .lead(Spring::new(0.22, 0.0), Spring::new(0.28, 0.0))
+            .a11y_hidden(),
+    );
+    for i in 0..6 {
+        let name = tok::ACCENT_NAMES.get(i).copied().unwrap_or("Accent");
+        let idx = u8::try_from(i).unwrap_or(0);
+        r = r.child(
+            el().key(format!("accent-swatch-{i}"))
+                .role("radio")
+                .label(name)
+                .checked(i == selected)
+                .focusable(true)
+                .size(d, d)
+                .radius(d / 2.0)
+                .fill(tok::accent(i, theme.dark))
+                .border(
+                    1.0,
+                    Color::BLACK.alpha(if theme.dark { 0.0 } else { 0.08 }),
+                )
+                .on_press_tx(move |s: &mut Ui, tx| {
+                    s.settings.accent = idx;
+                    tx.color_motion(motion::CALM);
+                    save_settings(s);
+                }),
+        );
+    }
+    r
+}
+
+fn motion_card(s: &Ui, theme: &AppTheme) -> El {
+    section_card(
+        "settings-motion",
+        "Motion",
+        vec![setting_toggle(
+            "settings-toggle-reduce-motion",
+            "Reduce motion",
+            "Replace sliding and spring animations with short fades.",
+            s.settings.reduce_motion,
+            theme,
+            toggle_reduce_motion,
+        )],
+        theme,
+    )
+}
+
+fn accounts_card(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let mut rows = Vec::new();
     for platform in ALL_PLATFORMS {
         let connected = s.app.auth_state(platform) == AuthState::Connected;
         let status = if connected {
@@ -39,13 +295,20 @@ pub(crate) fn settings_view(s: &Ui, t: Theme) -> El {
         } else {
             "Not signed in"
         };
-        accounts = accounts.child(
+        rows.push(
             row()
                 .key(format!("settings-account-{}", platform.as_str()))
                 .w_full()
-                .h(38.0)
-                .gap(space::S2)
+                .min_h(52.0)
+                .px(14.0)
+                .py(8.0)
+                .gap(12.0)
                 .center_y()
+                .child(
+                    platform_icon(platform)
+                        .element(18.0, theme::brand(platform))
+                        .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)
@@ -54,264 +317,179 @@ pub(crate) fn settings_view(s: &Ui, t: Theme) -> El {
                         .gap(1.0)
                         .child(
                             text(platform_label(platform))
-                                .font(type_::BODY)
-                                .color(t.text),
+                                .font(theme.kit.ty.ui_medium)
+                                .color(c.text_base),
                         )
                         .child(
                             text(status.to_owned())
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
+                                .font(theme.kit.ty.small)
+                                .color(c.text_muted),
                         ),
                 )
                 .child(
-                    row()
-                        .key(format!("settings-remove-{}", platform.as_str()))
-                        .role("button")
-                        .label("Remove data")
-                        .h(30.0)
-                        .px(12.0)
-                        .center()
-                        .radius(radius::MD)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .hover(t.hover)
+                    controls::button(&theme.kit, Kind::Secondary, "Remove data", Size::Sm)
                         .on_press(move |s: &mut Ui| s.purge_confirm = Some(platform))
-                        .child(
-                            text("Remove data")
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        ),
+                        .build(&theme.kit)
+                        .key(format!("settings-remove-{}", platform.as_str())),
                 )
                 .child(
-                    row()
-                        .key(format!("settings-action-{}", platform.as_str()))
-                        .role("button")
-                        .label(if connected { "Sign out" } else { "Sign in" })
-                        .h(30.0)
-                        .px(12.0)
-                        .center()
-                        .radius(radius::MD)
-                        .fill(if connected {
-                            t.bg
+                    controls::button(
+                        &theme.kit,
+                        if connected { Kind::Secondary } else { Kind::Primary },
+                        if connected { "Sign out" } else { "Sign in" },
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut Ui| {
+                        if s.app.auth_state(platform) == AuthState::Connected {
+                            sign_out_platform(s, platform);
                         } else {
-                            tok::accent(0, true)
-                        })
-                        .hover(t.hover)
-                        .on_press(move |s: &mut Ui| {
-                            if s.app.auth_state(platform) == AuthState::Connected {
-                                sign_out_platform(s, platform);
-                            } else {
-                                begin_sign_in(s, platform);
-                            }
-                        })
-                        .child(
-                            text(if connected { "Sign out" } else { "Sign in" })
-                                .font(type_::LABEL)
-                                .color(if connected {
-                                    t.text_secondary
-                                } else {
-                                    rune::Color::WHITE
-                                }),
-                        ),
+                            begin_sign_in(s, platform);
+                        }
+                    })
+                    .build(&theme.kit)
+                    .key(format!("settings-action-{}", platform.as_str())),
                 ),
         );
         if s.purge_confirm == Some(platform) {
-            accounts = accounts.child(
+            rows.push(
                 row()
                     .key(format!("settings-confirm-{}", platform.as_str()))
                     .w_full()
-                    .padding(8.0)
-                    .gap(space::S2)
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
                     .center_y()
-                    .radius(radius::MD)
-                    .fill(tok::accent(2, true).alpha(0.15))
+                    .fill(theme.roles.danger_bg)
+                    .child(Icon::Error.element(15.0, theme.roles.danger))
                     .child(
                         text(format!(
                             "Delete every {} room and message on this device?",
                             platform_label(platform)
                         ))
-                        .font(type_::LABEL)
-                        .color(tok::accent(2, true))
+                        .font(theme.kit.ty.small)
+                        .color(theme.roles.danger)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .wrap(),
                     )
-                    .child(el().grow(1.0))
                     .child(
-                        row()
-                            .key(format!("settings-confirm-delete-{}", platform.as_str()))
-                            .role("button")
-                            .label("Delete")
-                            .h(28.0)
-                            .px(10.0)
-                            .center()
-                            .radius(radius::MD)
-                            .fill(tok::accent(2, true))
+                        controls::button(&theme.kit, Kind::Danger, "Delete", Size::Sm)
                             .on_press(move |s: &mut Ui| remove_platform_data(s, platform))
-                            .child(text("Delete").font(type_::LABEL).color(rune::Color::WHITE)),
+                            .build(&theme.kit)
+                            .key(format!("settings-confirm-delete-{}", platform.as_str())),
                     )
                     .child(
-                        row()
-                            .key(format!("settings-confirm-cancel-{}", platform.as_str()))
-                            .role("button")
-                            .label("Cancel")
-                            .h(28.0)
-                            .px(10.0)
-                            .center()
-                            .radius(radius::MD)
-                            .fill(t.card)
+                        controls::button(&theme.kit, Kind::Secondary, "Cancel", Size::Sm)
                             .on_press(|s: &mut Ui| s.purge_confirm = None)
-                            .child(text("Cancel").font(type_::LABEL).color(t.text_secondary)),
+                            .build(&theme.kit)
+                            .key(format!("settings-confirm-cancel-{}", platform.as_str())),
                     ),
             );
         }
     }
-    body = body.child(accounts);
+    section_card("settings-accounts", "Accounts", rows, theme)
+}
 
-    let mut notifications = col()
-        .key("settings-notifications")
-        .w_full()
-        .padding(12.0)
-        .gap(space::S2)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(text("Notifications").font(type_::TITLE).color(t.text));
-    notifications = notifications
-        .child(setting_toggle(
-            "settings-toggle-notifications",
-            "Desktop notifications",
-            "Show a native toast for new messages.",
-            s.settings.notifications,
-            t,
-            toggle_notifications,
-        ))
-        .child(setting_toggle(
-            "settings-toggle-previews",
-            "Message previews",
-            "Off shows the sender only, never the message body.",
-            s.settings.previews,
-            t,
-            toggle_previews,
-        ));
-    body = body.child(notifications);
+fn notifications_card(s: &Ui, theme: &AppTheme) -> El {
+    section_card(
+        "settings-notifications",
+        "Notifications",
+        vec![
+            setting_toggle(
+                "settings-toggle-notifications",
+                "Desktop notifications",
+                "Show a native toast for new messages.",
+                s.settings.notifications,
+                theme,
+                toggle_notifications,
+            ),
+            setting_toggle(
+                "settings-toggle-previews",
+                "Message previews",
+                "Off shows the sender only, never the message body.",
+                s.settings.previews,
+                theme,
+                toggle_previews,
+            ),
+        ],
+        theme,
+    )
+}
 
-    body = body.child(
-        col()
-            .key("settings-general")
-            .w_full()
-            .padding(12.0)
-            .gap(space::S2)
-            .radius(radius::LG)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .child(text("General").font(type_::TITLE).color(t.text))
-            .child(setting_toggle(
-                "settings-toggle-start-minimized",
-                "Start minimized to tray",
-                "Open without a window; use the tray icon to show ChatMux.",
-                s.settings.start_minimized,
-                t,
-                toggle_start_minimized,
-            )),
-    );
+fn general_card(s: &Ui, theme: &AppTheme) -> El {
+    section_card(
+        "settings-general",
+        "General",
+        vec![setting_toggle(
+            "settings-toggle-start-minimized",
+            "Start minimized to tray",
+            "Open without a window; use the tray icon to show ChatMux.",
+            s.settings.start_minimized,
+            theme,
+            toggle_start_minimized,
+        )],
+        theme,
+    )
+}
 
-    body = body.child(
-        col()
-            .key("settings-data")
-            .w_full()
-            .padding(12.0)
-            .gap(space::S2)
-            .radius(radius::LG)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .child(text("Data location").font(type_::TITLE).color(t.text))
-            .child(data_path_row(
+fn data_card(s: &Ui, theme: &AppTheme) -> El {
+    section_card(
+        "settings-data",
+        "Data location",
+        vec![
+            data_path_row(
                 "settings-open-app-folder",
                 "App data (settings, database, Telegram session)",
                 &s.data_dir,
-                t,
+                theme,
                 open_data_folder,
-            ))
-            .child(data_path_row(
+            ),
+            data_path_row(
                 "settings-open-sidecar-folder",
                 "Sidecar data (WhatsApp, Instagram, Messenger)",
                 &s.sidecar_dir,
-                t,
+                theme,
                 open_sidecar_folder,
-            ))
-            .child(data_path_row(
+            ),
+            data_path_row(
                 "settings-open-logs-folder",
                 "Logs (sidecar + provider/sync events)",
                 &s.sidecar_dir.join("logs"),
-                t,
+                theme,
                 open_logs_folder,
-            )),
-    );
-
-    body = body.child(
-        col()
-            .key("settings-about")
-            .w_full()
-            .padding(12.0)
-            .gap(2.0)
-            .radius(radius::LG)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .child(text("About").font(type_::TITLE).color(t.text))
-            .child(
-                text(format!("ChatMux {}", env!("CARGO_PKG_VERSION")))
-                    .font(type_::LABEL)
-                    .color(t.text)
-                    .key("settings-version"),
-            )
-            .child(
-                text(format!("Laws proven: {}", laws_proven()))
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .key("settings-laws"),
             ),
-    );
+        ],
+        theme,
+    )
+}
 
-    col()
-        .key("settings-screen")
-        .w_full()
-        .h_full()
-        .system_material(SystemMaterial::Glass)
-        .fill(t.bg.alpha(0.94))
-        .child(
-            row()
-                .key("settings-header")
-                .w_full()
-                .h(58.0)
-                .px(16.0)
-                .gap(space::S2)
-                .center_y()
-                .fill(t.card.alpha(0.4))
-                .child(
-                    row()
-                        .key("settings-back")
-                        .role("button")
-                        .label("Back")
-                        .h(30.0)
-                        .px(12.0)
-                        .center()
-                        .radius(radius::MD)
-                        .hover(t.hover)
-                        .on_press(|s: &mut Ui| s.screen = Screen::Main)
-                        .child(text("Back").font(type_::LABEL).color(t.text_secondary)),
-                )
-                .child(text("Settings").font(type_::TITLE).color(t.text)),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            row()
-                .key("settings-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(col().grow(1.0).h_full())
-                .child(body)
-                .child(col().grow(1.0).h_full()),
-        )
+fn about_card(theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    section_card(
+        "settings-about",
+        "About",
+        vec![
+            setting_row(
+                "settings-version",
+                "Version",
+                None,
+                text(format!("ChatMux {}", env!("CARGO_PKG_VERSION")))
+                    .font(theme.kit.ty.small_medium)
+                    .color(c.text_muted),
+                theme,
+            ),
+            setting_row(
+                "settings-laws",
+                "Verified state laws",
+                Some("Formally proved in spec/LAWS.bend and mirrored 1-to-1 in Rust."),
+                text(format!("Laws proven: {}", laws_proven()))
+                    .font(theme.kit.ty.small_medium)
+                    .color(theme.roles.accent_text),
+                theme,
+            ),
+        ],
+        theme,
+    )
 }
 
 fn setting_toggle(
@@ -319,51 +497,17 @@ fn setting_toggle(
     title: &'static str,
     hint: &'static str,
     value: bool,
-    t: Theme,
+    theme: &AppTheme,
     action: fn(&mut Ui),
 ) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(44.0)
-        .gap(space::S2)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(text(title).font(type_::BODY).color(t.text))
-                .child(
-                    text(hint.to_owned())
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                ),
-        )
-        .child(
-            row()
-                .key(format!("{key}-value"))
-                .role("button")
-                .label(if value { "On" } else { "Off" })
-                .h(28.0)
-                .px(12.0)
-                .center()
-                .radius(radius::MD)
-                .fill(if value { tok::accent(0, true) } else { t.bg })
-                .border(1.0, t.card_border)
-                .hover(t.hover)
-                .on_press(action)
-                .child(
-                    text(if value { "On" } else { "Off" })
-                        .font(type_::LABEL)
-                        .color(if value {
-                            rune::Color::WHITE
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-        )
+    let switch = Switch::new(value)
+        .label(title)
+        .hide_label()
+        .control_size(ControlSize::Regular)
+        .on_toggle(action)
+        .build(&theme.kit)
+        .key(format!("{key}-value"));
+    setting_row(key, title, Some(hint), switch, theme)
 }
 
 /// Settings > Remove data: purge that platform's SQLite rows (transaction, FTS
@@ -436,6 +580,11 @@ pub(crate) fn purge_demo_rows(store: &Store, settings: &mut Settings, settings_p
     }
 }
 
+fn toggle_reduce_motion(s: &mut Ui) {
+    s.settings.reduce_motion = !s.settings.reduce_motion;
+    save_settings(s);
+}
+
 fn toggle_notifications(s: &mut Ui) {
     s.settings.notifications = !s.settings.notifications;
     save_settings(s);
@@ -482,42 +631,38 @@ fn data_path_row(
     key: &'static str,
     label: &'static str,
     path: &Path,
-    t: Theme,
+    theme: &AppTheme,
     action: fn(&mut Ui),
 ) -> El {
+    let c = &theme.kit.c;
     row()
         .key(key)
         .w_full()
-        .gap(space::S2)
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(12.0)
         .center_y()
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(1.0)
-                .child(text(label).font(type_::LABEL).color(t.text))
+                .gap(2.0)
+                .child(text(label).font(theme.kit.ty.ui).color(c.text_base))
                 .child(
                     text(path.display().to_string())
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
+                        .font(theme.kit.ty.small)
+                        .color(c.text_muted)
                         .truncate(),
                 ),
         )
         .child(
-            row()
-                .key(format!("{key}-open"))
-                .role("button")
-                .label("Open")
-                .h(28.0)
-                .px(10.0)
-                .center()
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .hover(t.hover)
+            controls::button(&theme.kit, Kind::Secondary, "Open", Size::Sm)
+                .icon(Icon::Logs.glyph())
                 .on_press(action)
-                .child(text("Open").font(type_::LABEL).color(t.text_secondary)),
+                .build(&theme.kit)
+                .key(format!("{key}-open")),
         )
 }
 

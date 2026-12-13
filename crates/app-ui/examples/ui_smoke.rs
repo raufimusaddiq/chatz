@@ -270,6 +270,9 @@ fn settings_roundtrip() -> Result<(), String> {
         welcome_done: true,
         demo_purged: true,
         theme: ThemePreference::Dark,
+        accent: 2,
+        reduce_motion: true,
+        text_zoom: 110,
         whatsapp_backend: WhatsAppBackend::Sidecar,
     };
     saved.save(&path)?;

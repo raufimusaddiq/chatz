@@ -16,13 +16,18 @@ use provider_whatsapp::{
     WhatsAppCommand as NativeWhatsAppCommand, WhatsAppProvider as NativeWhatsAppProvider,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
-use rune::tok::{self, Theme, radius, space, type_};
-use rune::{El, SystemMaterial, TextStyle, Tx, col, el, row, text, text_input};
+use rune::tok::{radius, space};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune_kit::Spinner;
+use rune_kit::shell::Page;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
-use crate::room_list::{platform_accent, platform_short};
+use crate::design::controls::{self, Kind, Size};
+use crate::design::icons::Icon;
+use crate::design::theme;
 use crate::settings::save_settings;
+use crate::shell::{AppTheme, platform_icon};
 use crate::{
     ALL_PLATFORMS, SIDECAR_IMAGE, Screen, Ui, WAKER, now_ms, platform_label, remove_file,
     sidecar_data_dir,
@@ -52,21 +57,35 @@ pub(crate) fn welcome_start(welcome_done: bool, connected: bool) -> bool {
     !welcome_done && !connected
 }
 
-pub(crate) fn welcome_view(_s: &Ui, t: Theme) -> El {
-    let mut list = col().key("welcome-list").w(620.0).gap(space::S2);
+pub(crate) fn welcome_view(_s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let mut list = col().key("welcome-list").w_full().gap(8.0);
     for platform in ALL_PLATFORMS {
         let action = sign_in_action_label(platform);
         list = list.child(
             row()
                 .key(format!("welcome-{}", platform.as_str()))
                 .w_full()
-                .h(58.0)
+                .min_h(58.0)
                 .px(16.0)
-                .gap(space::S3)
+                .py(10.0)
+                .gap(12.0)
                 .center_y()
-                .radius(radius::LG)
-                .fill(t.card)
-                .border(1.0, t.card_border)
+                .radius(theme.kit.radius.lg)
+                .fill(c.bg_base)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .size(34.0, 34.0)
+                        .radius(17.0)
+                        .center()
+                        .fill(c.layer_02)
+                        .child(
+                            platform_icon(platform)
+                                .element(18.0, theme::brand(platform))
+                                .a11y_hidden(),
+                        ),
+                )
                 .child(
                     col()
                         .key(format!("welcome-name-{}", platform.as_str()))
@@ -76,95 +95,103 @@ pub(crate) fn welcome_view(_s: &Ui, t: Theme) -> El {
                         .gap(2.0)
                         .child(
                             text(platform_label(platform))
-                                .font(type_::BODY)
-                                .color(t.text),
+                                .font(theme.kit.ty.ui_medium)
+                                .color(c.text_base),
                         )
                         .child(
                             text(platform_hint(platform))
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
+                                .font(theme.kit.ty.small)
+                                .color(c.text_muted),
                         ),
                 )
                 .child(
-                    row()
-                        .key(format!("welcome-signin-{}", platform.as_str()))
-                        .role("button")
-                        .label(action)
-                        .h(34.0)
-                        .px(14.0)
-                        .center()
-                        .radius(radius::MD)
-                        .fill(tok::accent(0, true))
-                        .hover(t.hover)
+                    controls::button(&theme.kit, Kind::Primary, action, Size::Sm)
                         .on_press(move |s: &mut Ui| begin_sign_in(s, platform))
-                        .child(text(action).font(type_::LABEL).color(rune::Color::WHITE)),
+                        .build(&theme.kit)
+                        .key(format!("welcome-signin-{}", platform.as_str())),
                 ),
         );
     }
-    col()
-        .key("welcome-screen")
+
+    let card = col()
+        .key("welcome-card")
         .w_full()
-        .h_full()
-        .system_material(SystemMaterial::Glass)
-        .fill(t.bg.alpha(0.94))
-        .center()
+        .max_w(640.0)
+        .padding(24.0)
+        .gap(16.0)
+        .radius(theme.kit.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
         .child(
             col()
-                .key("welcome-card")
-                .w(680.0)
-                .padding(28.0)
-                .gap(space::S3)
-                .radius(radius::LG)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(text("Welcome to ChatMux").font(type_::TITLE).color(t.text))
+                .gap(4.0)
+                .child(
+                    text("Welcome to ChatMux")
+                        .font(theme.kit.ty.body_medium)
+                        .color(c.text_base),
+                )
                 .child(
                     text("Sign in to one or more services. Messages stay on this device.")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
-                .child(list)
-                .child(
-                    row()
-                        .key("welcome-actions")
-                        .w_full()
-                        .gap(space::S2)
-                        .center_y()
-                        .child(
-                            row()
-                                .key("welcome-settings")
-                                .role("button")
-                                .label("Settings")
-                                .h(32.0)
-                                .px(12.0)
-                                .center()
-                                .radius(radius::MD)
-                                .fill(t.bg)
-                                .border(1.0, t.card_border)
-                                .hover(t.hover)
-                                .on_press(|s: &mut Ui| s.screen = Screen::Settings)
-                                .child(text("Settings").font(type_::LABEL).color(t.text_secondary)),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            row()
-                                .key("welcome-skip")
-                                .role("button")
-                                .label("Skip for now")
-                                .h(32.0)
-                                .px(12.0)
-                                .center()
-                                .radius(radius::MD)
-                                .hover(t.hover)
-                                .on_press(skip_welcome)
-                                .child(
-                                    text("Skip for now")
-                                        .font(type_::LABEL)
-                                        .color(t.text_secondary),
-                                ),
-                        ),
+                        .font(theme.kit.ty.ui)
+                        .color(c.text_muted),
                 ),
         )
+        .child(list)
+        .child(
+            row()
+                .key("welcome-actions")
+                .w_full()
+                .pt(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    controls::button(&theme.kit, Kind::Secondary, "Settings", Size::Md)
+                        .icon(Icon::Settings.glyph())
+                        .on_press(|s: &mut Ui| s.screen = Screen::Settings)
+                        .build(&theme.kit)
+                        .key("welcome-settings"),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    controls::button(&theme.kit, Kind::Ghost, "Skip for now", Size::Md)
+                        .on_press(skip_welcome)
+                        .build(&theme.kit)
+                        .key("welcome-skip"),
+                ),
+        );
+
+    let scroll = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(16.0)
+        .child(
+            row()
+                .w_full()
+                .min_h(520.0)
+                .px(24.0)
+                .py(24.0)
+                .center()
+                .child(card),
+        );
+
+    let mut page = Page::new(scroll)
+        .title("Welcome")
+        .titlebar_inset(cx.titlebar_inset())
+        .frame_inset(8.0)
+        .toolbar_in_panel();
+    if cx.chrome_insets().trailing > 0.0 {
+        page = page.trailing(el().w(cx.chrome_insets().trailing).h(1.0).a11y_hidden());
+    }
+
+    el().key("welcome-screen")
+        .w_full()
+        .h_full()
+        .fill(c.bg_deep)
+        .child(page.build(&theme.kit))
 }
 
 fn skip_welcome(s: &mut Ui) {
@@ -316,19 +343,12 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
     }
 }
 
-pub(crate) fn retry_button(platform: Platform, t: Theme) -> El {
-    row()
-        .key("chat-retry")
-        .role("button")
-        .label("Retry")
-        .h(30.0)
-        .px(12.0)
-        .center()
-        .radius(radius::MD)
-        .fill(t.card)
-        .hover(t.hover)
+pub(crate) fn retry_button(platform: Platform, theme: &AppTheme) -> El {
+    controls::button(&theme.kit, Kind::Secondary, "Retry", Size::Sm)
+        .icon(Icon::Retry.glyph())
         .on_press(move |s: &mut Ui| retry_platform(s, platform))
-        .child(text("Retry").font(type_::LABEL).color(t.text))
+        .build(&theme.kit)
+        .key("chat-retry")
 }
 
 /// T-33: one press logs the WhatsApp device out cleanly, deletes the local
@@ -380,22 +400,13 @@ fn relink_whatsapp(s: &mut Ui) {
     });
 }
 
-pub(crate) fn relink_button(t: Theme) -> El {
-    row()
-        .key("wa-relink")
-        .role("button")
-        .label("Re-link to import history")
-        .h(20.0)
-        .px(6.0)
-        .center()
-        .radius(radius::MD)
-        .fill(tok::accent(1, true).alpha(0.25))
+pub(crate) fn relink_button(theme: &AppTheme) -> El {
+    controls::button(&theme.kit, Kind::Secondary, "Re-link", Size::Sm)
+        .icon(Icon::Retry.glyph())
+        .help("Re-link to import history")
         .on_press(relink_whatsapp)
-        .child(
-            text("Re-link")
-                .font(TextStyle::new(9.5, 600.0))
-                .color(t.text),
-        )
+        .build(&theme.kit)
+        .key("wa-relink")
 }
 
 fn any_connected(app: &AppState) -> bool {
@@ -868,7 +879,8 @@ fn send_auth_error(s: &Ui, platform: Platform, text: &str) {
     });
 }
 
-pub(crate) fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
+pub(crate) fn whatsapp_auth_area(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
     let state = s.app.auth_state(Platform::WhatsApp);
     let (title, hint) = match state {
         AuthState::WaitingForQr => (
@@ -895,16 +907,22 @@ pub(crate) fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
             Err(_) => {
                 content = content.child(
                     text("QR payload could not be encoded")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
+                        .font(theme.kit.ty.small)
+                        .color(theme.roles.danger),
                 );
             }
         }
     } else if state == AuthState::WaitingForQr {
         content = content.child(
-            text("Fetching QR code...")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(14.0).color(c.icon_muted).build(&theme.kit))
+                .child(
+                    text("Fetching QR code...")
+                        .font(theme.kit.ty.small)
+                        .color(c.text_muted),
+                ),
         );
     }
     col()
@@ -913,38 +931,32 @@ pub(crate) fn whatsapp_auth_area(s: &Ui, t: Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg.alpha(0.25))
+        .center()
+        .px(24.0)
         .child(
-            row()
-                .key("auth-header")
+            col()
+                .key("wa-auth-panel")
                 .w_full()
-                .h(58.0)
-                .px(16.0)
-                .center_y()
-                .fill(t.card.alpha(0.4))
-                .child(text("WhatsApp").font(type_::TITLE).color(t.text)),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            col().w_full().grow(1.0).center().child(
-                col()
-                    .key("wa-auth-panel")
-                    .w(460.0)
-                    .padding(20.0)
-                    .gap(space::S3)
-                    .radius(radius::LG)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .center()
-                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-                    .child(
-                        text(hint.to_owned())
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(content),
-            ),
+                .max_w(440.0)
+                .padding(24.0)
+                .gap(space::S3)
+                .radius(theme.kit.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .center()
+                .child(platform_mark(Platform::WhatsApp, theme))
+                .child(
+                    text(title.to_owned())
+                        .font(theme.kit.ty.body_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text(hint.to_owned())
+                        .font(theme.kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(content),
         )
 }
 
@@ -978,43 +990,45 @@ fn meta_detail_text(detail: Option<&str>) -> Option<String> {
     })
 }
 
-fn auth_label(label: &'static str, t: Theme) -> El {
+fn auth_label(label: &'static str, theme: &AppTheme) -> El {
     text(label)
-        .font(TextStyle::new(10.5, 550.0))
-        .color(t.text_secondary)
+        .font(theme.kit.ty.small_medium)
+        .color(theme.kit.c.text_muted)
 }
 
-fn auth_field_error(s: &Ui, field: AuthField) -> El {
+fn auth_field_error(s: &Ui, field: AuthField, theme: &AppTheme) -> El {
     match s.auth_field_error {
         Some((current, message)) if current == field => text(message)
-            .font(type_::LABEL)
-            .color(tok::accent(2, true))
+            .font(theme.kit.ty.small)
+            .color(theme.roles.danger)
             .wrap(),
         _ => el(),
     }
 }
 
-fn platform_mark(platform: Platform) -> El {
+fn platform_mark(platform: Platform, theme: &AppTheme) -> El {
     row()
-        .size(34.0, 34.0)
-        .radius(17.0)
+        .size(36.0, 36.0)
+        .radius(18.0)
         .center()
-        .fill(platform_accent(platform))
+        .fill(theme.kit.c.layer_02)
+        .border(1.0, theme.kit.c.border_weak)
         .child(
-            text(platform_short(platform))
-                .font(TextStyle::new(11.5, 700.0))
-                .color(rune::Color::WHITE),
+            platform_icon(platform)
+                .element(20.0, theme::brand(platform))
+                .a11y_hidden(),
         )
 }
 
-fn spinner(t: Theme) -> El {
-    text("◌")
-        .font(TextStyle::new(14.0, 600.0))
-        .color(t.text_secondary)
-        .looping(rune::LoopSpec::rotation(0.9))
+fn spinner(theme: &AppTheme) -> El {
+    Spinner::new()
+        .size(14.0)
+        .color(theme.kit.c.icon_muted)
+        .build(&theme.kit)
 }
 
-pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
+pub(crate) fn meta_auth_area(s: &Ui, theme: &AppTheme, platform: Platform) -> El {
+    let c = &theme.kit.c;
     let state = s.app.auth_state(platform);
     let label = platform_label(platform);
     let detail = meta_detail_text(s.auth_detail.as_deref());
@@ -1067,30 +1081,31 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
     };
     let mut panel = col()
         .key(format!("{}-auth-panel", platform.as_str()))
-        .w(460.0)
-        .padding(20.0)
-        .gap(space::S3)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
+        .w_full()
+        .max_w(440.0)
+        .padding(22.0)
+        .gap(12.0)
+        .radius(theme.kit.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
         .child(
             row()
                 .w_full()
-                .gap(space::S2)
+                .gap(10.0)
                 .center_y()
-                .child(platform_mark(platform))
+                .child(platform_mark(platform, theme))
                 .child(
                     text(title.to_owned())
-                        .font(type_::TITLE)
-                        .color(t.text)
+                        .font(theme.kit.ty.body_medium)
+                        .color(c.text_base)
                         .grow(1.0)
                         .min_w(0.0),
                 ),
         )
         .child(
             text(hint.to_owned())
-                .font(type_::LABEL)
-                .color(t.text_secondary)
+                .font(theme.kit.ty.small)
+                .color(c.text_muted)
                 .wrap(),
         )
         .child(
@@ -1098,35 +1113,50 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                 .key(format!("{}-tos-warning", platform.as_str()))
                 .w_full()
                 .min_w(0.0)
-                .gap(space::S2)
+                .gap(8.0)
                 .padding(10.0)
-                .radius(radius::MD)
-                .fill(tok::accent(3, true).alpha(0.12))
-                .child(
-                    text("!")
-                        .font(TextStyle::new(11.5, 700.0))
-                        .color(tok::accent(3, true)),
-                )
+                .radius(theme.kit.radius.md)
+                .fill(theme.roles.warn_bg)
+                .child(Icon::Error.element(14.0, theme.roles.warn))
                 .child(
                     text("Unofficial client: Meta may flag, rate-limit or ban accounts using it. Enable 2FA and use a dedicated account.")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
+                        .font(theme.kit.ty.small)
+                        .color(c.text_base)
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap(),
                 ),
         );
     if let Some(detail) = detail {
-        let color = if s
+        let is_challenge = s
             .auth_detail
             .as_deref()
-            .is_some_and(|value| value.starts_with("challenge:"))
-        {
-            t.text_secondary
+            .is_some_and(|value| value.starts_with("challenge:"));
+        let callout_bg = if is_challenge {
+            c.layer_02
         } else {
-            tok::accent(2, true)
+            theme.roles.danger_bg
         };
-        panel = panel.child(text(detail).font(type_::LABEL).color(color).wrap());
+        let callout_fg = if is_challenge {
+            c.text_base
+        } else {
+            theme.roles.danger
+        };
+        panel = panel.child(
+            row()
+                .w_full()
+                .padding(10.0)
+                .radius(theme.kit.radius.md)
+                .fill(callout_bg)
+                .child(
+                    text(detail)
+                        .font(theme.kit.ty.small)
+                        .color(callout_fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
     }
     if let Some(until) = s.meta_cooldown.get(&platform).copied()
         && !provider_sidecar::meta_retry_allowed(now_ms(), until)
@@ -1134,40 +1164,40 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
         let seconds = until.saturating_sub(now_ms()).saturating_add(999) / 1000;
         panel = panel.child(
             text(format!("Retry available in {seconds}s."))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+                .font(theme.kit.ty.small)
+                .color(c.text_muted),
         );
     }
     if submitting {
         panel = panel.child(
-            row().gap(space::S2).center_y().child(spinner(t)).child(
+            row().gap(8.0).center_y().child(spinner(theme)).child(
                 text("Waiting for Meta…")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .font(theme.kit.ty.small)
+                    .color(c.text_muted),
             ),
         );
     } else if approve {
         panel = panel.child(
-            row().gap(space::S2).center_y().child(spinner(t)).child(
+            row().gap(8.0).center_y().child(spinner(theme)).child(
                 text("Waiting for approval on your other device…")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .font(theme.kit.ty.small)
+                    .color(c.text_muted),
             ),
         );
     } else if code_view {
         panel = panel
-            .child(auth_label("Code from authenticator app or SMS", t))
+            .child(auth_label("Code from authenticator app or SMS", theme))
             .child(
                 el().key(format!("{}-code-shell", platform.as_str()))
                     .w_full()
-                    .h(38.0)
-                    .px(space::S3)
+                    .h(36.0)
+                    .px(10.0)
                     .center_y()
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
+                    .radius(theme.kit.radius.md)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
                     .child(
-                        text_input(&s.auth_input, type_::BODY)
+                        text_input(&s.auth_input, theme.kit.ty.ui)
                             .key(format!("{}-code-input", platform.as_str()))
                             .w_full()
                             .grow(1.0)
@@ -1175,8 +1205,8 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .single_line()
                             .secure()
                             .label("Verification code")
-                            .placeholder("6-digit code", t.text_secondary)
-                            .color(t.text)
+                            .placeholder("6-digit code", c.text_faint)
+                            .color(c.text_base)
                             .on_edit(|s: &mut Ui| {
                                 s.auth_field_error = None;
                                 &mut s.auth_input
@@ -1184,39 +1214,39 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(auth_field_error(s, AuthField::Code))
+            .child(auth_field_error(s, AuthField::Code, theme))
             .child(meta_submit_button(
                 platform,
                 "Submit code",
-                t,
+                theme,
                 !s.auth_input.text.trim().is_empty() && !cooldown,
             ));
     } else if cookie_view {
         panel = panel
             .child(
                 text("In your browser, copy the cookies.txt export or use Copy as cURL from the Network tab. Files are never read from your browser profile.")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
+                    .font(theme.kit.ty.small)
+                    .color(c.text_muted)
                     .wrap(),
             )
             .child(
                 text("Required cookies: Instagram sessionid, csrftoken, ds_user_id; Messenger xs, c_user, datr.")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
+                    .font(theme.kit.ty.small)
+                    .color(c.text_muted)
                     .wrap(),
             )
-            .child(auth_label("Cookie header, cookies.txt, JSON or cURL", t))
+            .child(auth_label("Cookie header, cookies.txt, JSON or cURL", theme))
             .child(
                 el().key(format!("{}-cookie-shell", platform.as_str()))
                     .w_full()
-                    .h(38.0)
-                    .px(space::S3)
+                    .h(36.0)
+                    .px(10.0)
                     .center_y()
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
+                    .radius(theme.kit.radius.md)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
                     .child(
-                        text_input(&s.auth_input, type_::BODY)
+                        text_input(&s.auth_input, theme.kit.ty.ui)
                             .key(format!("{}-cookie-input", platform.as_str()))
                             .w_full()
                             .grow(1.0)
@@ -1224,7 +1254,7 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .single_line()
                             .secure()
                             .label("Cookie header, cookies.txt, JSON or cURL")
-                            .color(t.text)
+                            .color(c.text_base)
                             .on_edit(|s: &mut Ui| {
                                 s.auth_field_error = None;
                                 &mut s.auth_input
@@ -1232,38 +1262,38 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(auth_field_error(s, AuthField::Cookies))
+            .child(auth_field_error(s, AuthField::Cookies, theme))
             .child(meta_submit_button(
                 platform,
                 "Use cookies",
-                t,
+                theme,
                 !s.auth_input.text.trim().is_empty() && !cooldown,
             ))
-            .child(meta_toggle_button("Use password instead", t));
+            .child(meta_toggle_button("Use password instead", theme));
     } else if state != AuthState::Connected {
         let username = !s.auth_user.text.trim().is_empty();
         let password = !s.auth_input.text.trim().is_empty();
         panel = panel
-            .child(auth_label("Username, email or phone", t))
+            .child(auth_label("Username, email or phone", theme))
             .child(
                 el().key(format!("{}-user-shell", platform.as_str()))
                     .w_full()
-                    .h(38.0)
-                    .px(space::S3)
+                    .h(36.0)
+                    .px(10.0)
                     .center_y()
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
+                    .radius(theme.kit.radius.md)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
                     .child(
-                        text_input(&s.auth_user, type_::BODY)
+                        text_input(&s.auth_user, theme.kit.ty.ui)
                             .key(format!("{}-user-input", platform.as_str()))
                             .w_full()
                             .grow(1.0)
                             .min_w(0.0)
                             .single_line()
                             .label("Username, email or phone")
-                            .placeholder("Username, email or phone", t.text_secondary)
-                            .color(t.text)
+                            .placeholder("Username, email or phone", c.text_faint)
+                            .color(c.text_base)
                             .on_edit(|s: &mut Ui| {
                                 s.auth_field_error = None;
                                 &mut s.auth_user
@@ -1271,21 +1301,21 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     ),
             )
-            .child(auth_field_error(s, AuthField::Username))
-            .child(auth_label("Password", t))
+            .child(auth_field_error(s, AuthField::Username, theme))
+            .child(auth_label("Password", theme))
             .child(
                 row()
                     .key(format!("{}-password-shell", platform.as_str()))
                     .w_full()
-                    .h(38.0)
-                    .px(space::S3)
-                    .gap(space::S2)
+                    .h(36.0)
+                    .px(10.0)
+                    .gap(8.0)
                     .center_y()
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
+                    .radius(theme.kit.radius.md)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
                     .child(
-                        text_input(&s.auth_input, type_::BODY)
+                        text_input(&s.auth_input, theme.kit.ty.ui)
                             .key(format!("{}-password-input", platform.as_str()))
                             .w_full()
                             .grow(1.0)
@@ -1294,8 +1324,8 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .secure()
                             .revealed(s.auth_reveal_password)
                             .label("Password")
-                            .placeholder("Password", t.text_secondary)
-                            .color(t.text)
+                            .placeholder("Password", c.text_faint)
+                            .color(c.text_base)
                             .on_edit(|s: &mut Ui| {
                                 s.auth_field_error = None;
                                 &mut s.auth_input
@@ -1303,39 +1333,30 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
                             .on_submit(|s: &mut Ui, _tx| submit_auth(s)),
                     )
                     .child(
-                        row()
-                            .key(format!("{}-password-reveal", platform.as_str()))
-                            .role("button")
-                            .label(if s.auth_reveal_password {
-                                "Hide password"
-                            } else {
-                                "Show password"
-                            })
-                            .h(24.0)
-                            .px(8.0)
-                            .center()
-                            .radius(radius::MD)
-                            .hover(t.hover)
-                            .on_press(|s: &mut Ui| s.auth_reveal_password = !s.auth_reveal_password)
-                            .child(
-                                text(if s.auth_reveal_password {
-                                    "Hide"
-                                } else {
-                                    "Show"
-                                })
-                                .font(TextStyle::new(10.0, 600.0))
-                                .color(t.text_secondary),
-                            ),
+                        controls::button(
+                            &theme.kit,
+                            Kind::Ghost,
+                            if s.auth_reveal_password { "Hide" } else { "Show" },
+                            Size::Sm,
+                        )
+                        .on_press(|s: &mut Ui| s.auth_reveal_password = !s.auth_reveal_password)
+                        .build(&theme.kit)
+                        .label(if s.auth_reveal_password {
+                            "Hide password"
+                        } else {
+                            "Show password"
+                        })
+                        .key(format!("{}-password-reveal", platform.as_str())),
                     ),
             )
-            .child(auth_field_error(s, AuthField::Password))
+            .child(auth_field_error(s, AuthField::Password, theme))
             .child(meta_submit_button(
                 platform,
                 "Sign in",
-                t,
+                theme,
                 username && password && provider_sidecar::meta_start_allowed(state) && !cooldown,
             ))
-            .child(meta_toggle_button("Use cookies instead", t));
+            .child(meta_toggle_button("Use cookies instead", theme));
     }
     col()
         .key("chat")
@@ -1343,63 +1364,53 @@ pub(crate) fn meta_auth_area(s: &Ui, t: Theme, platform: Platform) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg.alpha(0.25))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(
             row()
-                .key("auth-header")
                 .w_full()
-                .h(58.0)
-                .px(16.0)
-                .center_y()
-                .fill(t.card.alpha(0.4))
-                .child(text(label).font(type_::TITLE).color(t.text)),
+                .min_h(480.0)
+                .px(24.0)
+                .py(24.0)
+                .center()
+                .child(panel),
         )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(col().w_full().grow(1.0).center().child(panel))
 }
 
-fn meta_submit_button(platform: Platform, label: &'static str, t: Theme, enabled: bool) -> El {
-    let mut button = row()
-        .key(format!("{}-auth-submit", platform.as_str()))
-        .role("button")
-        .label(label)
-        .h(38.0)
-        .center()
-        .radius(radius::MD)
-        .fill(if enabled {
-            tok::accent(0, true)
-        } else {
-            t.control_off
-        });
-    if enabled {
-        button = button.hover(t.hover).on_press(submit_auth);
-    }
-    button.child(text(label).font(type_::LABEL).color(if enabled {
-        rune::Color::WHITE
-    } else {
-        t.text_secondary
-    }))
-}
-
-fn meta_toggle_button(label: &'static str, t: Theme) -> El {
+fn meta_submit_button(
+    platform: Platform,
+    label: &'static str,
+    theme: &AppTheme,
+    enabled: bool,
+) -> El {
+    let btn = controls::button(&theme.kit, Kind::Primary, label, Size::Md)
+        .disabled(!enabled)
+        .on_press(submit_auth);
     row()
-        .key("meta-auth-toggle")
-        .role("button")
-        .label(label)
-        .h(30.0)
-        .center()
-        .radius(radius::MD)
-        .fill(t.card)
-        .hover(t.hover)
-        .on_press(|s: &mut Ui| {
-            s.auth_cookie_mode = !s.auth_cookie_mode;
-            s.auth_detail = None;
-            clear_auth_secrets(s);
-        })
-        .child(text(label).font(type_::LABEL).color(t.text_secondary))
+        .w_full()
+        .child(
+            btn.build(&theme.kit)
+                .w_full()
+                .key(format!("{}-auth-submit", platform.as_str())),
+        )
 }
 
-pub(crate) fn slack_auth_area(s: &Ui, t: Theme) -> El {
+fn meta_toggle_button(label: &'static str, theme: &AppTheme) -> El {
+    row().w_full().center().child(
+        controls::button(&theme.kit, Kind::Ghost, label, Size::Sm)
+            .on_press(|s: &mut Ui| {
+                s.auth_cookie_mode = !s.auth_cookie_mode;
+                s.auth_detail = None;
+                clear_auth_secrets(s);
+            })
+            .build(&theme.kit)
+            .key("meta-auth-toggle"),
+    )
+}
+
+pub(crate) fn slack_auth_area(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
     let state = s.app.auth_state(Platform::Slack);
     let (title, hint) = match state {
         AuthState::Error => (
@@ -1427,53 +1438,42 @@ pub(crate) fn slack_auth_area(s: &Ui, t: Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg.alpha(0.25))
+        .center()
+        .px(24.0)
         .child(
-            row()
-                .key("auth-header")
+            col()
+                .key("slack-auth-panel")
                 .w_full()
-                .h(58.0)
-                .px(16.0)
-                .center_y()
-                .fill(t.card.alpha(0.4))
-                .child(text("Slack").font(type_::TITLE).color(t.text)),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            col().w_full().grow(1.0).center().child(
-                col()
-                    .key("slack-auth-panel")
-                    .w(440.0)
-                    .padding(16.0)
-                    .gap(space::S3)
-                    .radius(radius::LG)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-                    .child(
-                        text(hint.to_owned())
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .key("slack-auth-sign-in")
-                            .role("button")
-                            .label("Sign in with Slack")
-                            .h(38.0)
-                            .center()
-                            .radius(radius::MD)
-                            .fill(tok::accent(0, true))
-                            .hover(t.hover)
-                            .on_press(sign_in_slack)
-                            .child(
-                                text("Sign in with Slack")
-                                    .font(type_::LABEL)
-                                    .color(rune::Color::WHITE),
-                            ),
-                    ),
-            ),
+                .max_w(420.0)
+                .padding(24.0)
+                .gap(12.0)
+                .radius(theme.kit.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(platform_mark(Platform::Slack, theme))
+                        .child(
+                            text(title.to_owned())
+                                .font(theme.kit.ty.body_medium)
+                                .color(c.text_base),
+                        ),
+                )
+                .child(
+                    text(hint.to_owned())
+                        .font(theme.kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    controls::button(&theme.kit, Kind::Primary, "Sign in with Slack", Size::Md)
+                        .on_press(sign_in_slack)
+                        .build(&theme.kit)
+                        .w_full()
+                        .key("slack-auth-sign-in"),
+                ),
         )
 }
 
@@ -1500,7 +1500,8 @@ fn qr_grid(code: &QrCode) -> El {
     grid
 }
 
-pub(crate) fn telegram_auth_area(s: &Ui, t: Theme) -> El {
+pub(crate) fn telegram_auth_area(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
     let state = s.app.auth_state(Platform::Telegram);
     let (title, hint) = auth_copy(state);
     let hint = if state == AuthState::Error {
@@ -1519,15 +1520,15 @@ pub(crate) fn telegram_auth_area(s: &Ui, t: Theme) -> El {
                 | AuthState::WaitingForCookies
         )
         && !s.auth_input.text.trim().is_empty();
-    let mut input = text_input(&s.auth_input, type_::BODY)
+    let mut input = text_input(&s.auth_input, theme.kit.ty.ui)
         .key("auth-input")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
         .single_line()
         .label(field)
-        .placeholder(field, t.text_secondary)
-        .color(t.text)
+        .placeholder(field, c.text_faint)
+        .color(c.text_base)
         .on_edit(|s: &mut Ui| {
             s.auth_field_error = None;
             &mut s.auth_input
@@ -1542,89 +1543,72 @@ pub(crate) fn telegram_auth_area(s: &Ui, t: Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .fill(t.bg.alpha(0.25))
+        .center()
+        .px(24.0)
         .child(
-            row()
-                .key("auth-header")
+            col()
+                .key("auth-panel")
                 .w_full()
-                .h(58.0)
-                .px(16.0)
-                .center_y()
-                .fill(t.card.alpha(0.4))
-                .child(text("Telegram").font(type_::TITLE).color(t.text)),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            col().w_full().grow(1.0).center().child(
-                col()
-                    .key("auth-panel")
-                    .w(460.0)
-                    .padding(20.0)
-                    .gap(space::S3)
-                    .radius(radius::LG)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(space::S2)
-                            .center_y()
-                            .child(platform_mark(Platform::Telegram))
-                            .child(
-                                text(title.to_owned())
-                                    .font(type_::TITLE)
-                                    .color(t.text)
-                                    .grow(1.0)
-                                    .min_w(0.0),
-                            ),
-                    )
-                    .child(
-                        text(hint.to_owned())
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(auth_label(field, t))
-                    .child(
-                        el().key("auth-input-shell")
-                            .w_full()
-                            .h(38.0)
-                            .px(space::S3)
-                            .center_y()
-                            .radius(radius::MD)
-                            .fill(t.bg)
-                            .border(1.0, t.card_border)
-                            .child(input),
-                    )
-                    .child(if submitting {
-                        row().gap(space::S2).center_y().child(spinner(t)).child(
-                            text("Signing in…")
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        )
-                    } else {
-                        let mut button = row()
-                            .key("auth-submit")
-                            .role("button")
-                            .label("Continue")
-                            .h(38.0)
-                            .center()
-                            .radius(radius::MD)
-                            .fill(if can_submit {
-                                tok::accent(0, true)
-                            } else {
-                                t.control_off
-                            });
-                        if can_submit {
-                            button = button.hover(t.hover).on_press(submit_auth);
-                        }
-                        button.child(text("Continue").font(type_::LABEL).color(if can_submit {
-                            rune::Color::WHITE
+                .max_w(440.0)
+                .padding(24.0)
+                .gap(12.0)
+                .radius(theme.kit.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(platform_mark(Platform::Telegram, theme))
+                        .child(
+                            text(title.to_owned())
+                                .font(theme.kit.ty.body_medium)
+                                .color(c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    text(hint.to_owned())
+                        .font(theme.kit.ty.small)
+                        .color(if state == AuthState::Error {
+                            theme.roles.danger
                         } else {
-                            t.text_secondary
-                        }))
-                    }),
-            ),
+                            c.text_muted
+                        })
+                        .wrap(),
+                )
+                .child(auth_label(field, theme))
+                .child(
+                    el().key("auth-input-shell")
+                        .w_full()
+                        .h(36.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(theme.kit.radius.md)
+                        .fill(c.bg_base)
+                        .border(1.0, c.border_weak)
+                        .child(input),
+                )
+                .child(if submitting {
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(spinner(theme))
+                        .child(
+                            text("Signing in…")
+                                .font(theme.kit.ty.small)
+                                .color(c.text_muted),
+                        )
+                } else {
+                    controls::button(&theme.kit, Kind::Primary, "Continue", Size::Md)
+                        .disabled(!can_submit)
+                        .on_press(submit_auth)
+                        .build(&theme.kit)
+                        .w_full()
+                        .key("auth-submit")
+                }),
         )
 }
 

@@ -20,7 +20,12 @@ pub use rune_kit::{
 /// (badges, switch-on, submit), the submit sheen neutralized and a black
 /// hover/press ramp. Callers do not change when the theme moves on.
 pub fn kit(dark: bool) -> Kit {
-    let mut k = super::theme::kit(dark, rune::system_accent().accent(dark));
+    kit_with_accent(dark, rune::system_accent().accent(dark))
+}
+
+/// Same patched [`Kit`] seeded with an explicit accent hue.
+pub fn kit_with_accent(dark: bool, accent: Color) -> Kit {
+    let mut k = super::theme::kit(dark, accent);
     // Text, icons and the focus ring keep the raw accent hue; only the fills
     // take the stepped one.
     let accent = k.c.bg_accent;
