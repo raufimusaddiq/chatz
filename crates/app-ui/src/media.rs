@@ -825,7 +825,7 @@ pub(crate) fn step_lightbox(s: &mut Ui, forward: bool) {
     activate_lightbox_current(s);
 }
 
-pub(crate) fn close_lightbox(s: &mut Ui, _tx: &mut Tx) {
+pub(crate) fn clear_lightbox(s: &mut Ui) {
     if let Some(prev_key) = s
         .media_ui
         .lightbox
@@ -838,6 +838,10 @@ pub(crate) fn close_lightbox(s: &mut Ui, _tx: &mut Tx) {
     }
     s.media_ui.lightbox = None;
     s.media_ui.lightbox_zoom.reset();
+}
+
+pub(crate) fn close_lightbox(s: &mut Ui, _tx: &mut Tx) {
+    clear_lightbox(s);
 }
 
 fn activate_lightbox_current(s: &mut Ui) {

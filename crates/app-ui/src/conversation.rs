@@ -1227,8 +1227,7 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     s.chat_search = TextEdit::new("");
     s.chat_search_open = false;
     s.media_ui.reset_room_players();
-    s.media_ui.lightbox = None;
-    s.media_ui.lightbox_zoom.reset();
+    crate::media::clear_lightbox(s);
     s.app.reduce(AppAction::RoomOpened {
         platform,
         room_id: room_id.clone(),
