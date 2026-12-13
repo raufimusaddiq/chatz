@@ -567,7 +567,7 @@ fn unread_badge(unread: u32, theme: &AppTheme, muted: bool) -> El {
         .radius(9.0)
         .fill(if muted { c.layer_03 } else { theme.roles.badge })
         .child(
-            text(unread.to_string())
+            text(chat_core::row_badge_label(unread))
                 .font(theme.kit.ty.text_xsmall_medium)
                 .color(if muted {
                     c.text_muted

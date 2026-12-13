@@ -675,38 +675,41 @@ fn message_row(
         let reply_id = message_id.clone();
         let react_id = message_id.clone();
         let copy_preview = preview.clone();
-        let actions = chat_fx::message_action_bar(&theme.kit, &theme.motion, move |s: &mut Ui, act| {
-            match act {
-                ActionBarAction::Reply => {
-                    s.reply_to = Some(ReplyTarget {
-                        message_id: reply_id.clone(),
-                        label: label.clone(),
-                        preview: preview.clone(),
-                    });
-                }
-                ActionBarAction::React => {
-                    if s.quick_react_for.as_ref() == Some(&react_id) {
-                        s.quick_react_for = None;
-                    } else {
-                        s.quick_react_for = Some(react_id.clone());
+        let actions =
+            chat_fx::message_action_bar_tx(&theme.kit, &theme.motion, move |s: &mut Ui, act, tx| {
+                match act {
+                    ActionBarAction::Reply => {
+                        s.reply_to = Some(ReplyTarget {
+                            message_id: reply_id.clone(),
+                            label: label.clone(),
+                            preview: preview.clone(),
+                        });
+                        tx.focus("composer", false);
+                    }
+                    ActionBarAction::React => {
+                        if s.quick_react_for.as_ref() == Some(&react_id) {
+                            s.quick_react_for = None;
+                        } else {
+                            s.quick_react_for = Some(react_id.clone());
+                        }
+                    }
+                    ActionBarAction::Copy => {
+                        tx.copy(copy_preview.clone());
+                        s.toasts.show(
+                            ToastSpec::new(ToastKind::Info, "Copied message")
+                                .description(copy_preview.clone()),
+                            s.toast_now,
+                        );
+                    }
+                    ActionBarAction::More => {
+                        if s.quick_react_for.as_ref() == Some(&react_id) {
+                            s.quick_react_for = None;
+                        } else {
+                            s.quick_react_for = Some(react_id.clone());
+                        }
                     }
                 }
-                ActionBarAction::Copy => {
-                    s.toasts.show(
-                        ToastSpec::new(ToastKind::Info, "Copied message")
-                            .description(copy_preview.clone()),
-                        s.toast_now,
-                    );
-                }
-                ActionBarAction::More => {
-                    if s.quick_react_for.as_ref() == Some(&react_id) {
-                        s.quick_react_for = None;
-                    } else {
-                        s.quick_react_for = Some(react_id.clone());
-                    }
-                }
-            }
-        });
+            });
         let mut tray = col()
             .key(format!("msg-reply-{}", message.id()))
             .gap(4.0)

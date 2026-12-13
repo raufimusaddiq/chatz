@@ -1,6 +1,6 @@
 //! Platform filter sidebar built with `rune-kit`'s `Sidebar` and `SidebarRow`.
 
-use chat_core::{AppState, Platform, PlatformStatus, Room, platform_status};
+use chat_core::{Platform, PlatformStatus, Room, platform_status};
 use rune::{El, col, el, row};
 use rune_kit::Spinner;
 use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
@@ -107,7 +107,7 @@ fn platform_filter(s: &Ui, theme: &AppTheme, platform: Platform) -> El {
     let status_lbl = status_text(status, sync);
     let status_col = status_color(status, &theme.roles, &theme.kit);
     let tooltip = status_tooltip(platform, status, sync);
-    let unread = platform_unread(&s.app, platform);
+    let unread = s.app.platform_unread(platform, now_ms());
 
     let status_el = match status {
         PlatformStatus::Connecting | PlatformStatus::Syncing => row()
@@ -193,18 +193,12 @@ fn select_filter(s: &mut Ui, filter: Option<Platform>) {
             .selected
             .as_ref()
             .is_some_and(|(selected_platform, _)| *selected_platform == platform)
-            && let Some((next_platform, next_room)) = first_room(&s.app, platform)
         {
-            open_room(s, next_platform, next_room);
+            if let Some((next_platform, next_room)) = first_room(&s.app, platform) {
+                open_room(s, next_platform, next_room);
+            } else {
+                s.selected = None;
+            }
         }
     }
-}
-
-/// Unread count for one platform. Pure sum over its loaded rooms.
-fn platform_unread(app: &AppState, platform: Platform) -> u32 {
-    app.rooms()
-        .filter(|room| room.platform == platform)
-        .filter_map(|room| app.room(platform, &room.id))
-        .map(chat_core::RoomState::unread_count)
-        .fold(0_u32, u32::saturating_add)
 }
