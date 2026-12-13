@@ -5220,7 +5220,7 @@ def wa_backend_selection(env: WaEnv, stored: WaBackend) -> WaBackend:
     case EnvKnown{b}:
       b
     case EnvUnknown{}:
-      BackendSidecar{}
+      BackendNative{}
 
 law whatsapp_backend_env_native:
   {wa_backend_selection(EnvKnown{BackendNative{}}, BackendSidecar{}) == BackendNative{} : WaBackend}
@@ -5228,25 +5228,25 @@ law whatsapp_backend_env_native:
 law whatsapp_backend_env_sidecar:
   {wa_backend_selection(EnvKnown{BackendSidecar{}}, BackendNative{}) == BackendSidecar{} : WaBackend}
 
-law whatsapp_backend_env_unknown_sidecar:
-  {wa_backend_selection(EnvUnknown{}, BackendNative{}) == BackendSidecar{} : WaBackend}
+law whatsapp_backend_env_unknown_native:
+  {wa_backend_selection(EnvUnknown{}, BackendSidecar{}) == BackendNative{} : WaBackend}
 
 law whatsapp_backend_stored_follows:
-  {wa_backend_selection(EnvNone{}, BackendNative{}) == BackendNative{} : WaBackend}
+  {wa_backend_selection(EnvNone{}, BackendSidecar{}) == BackendSidecar{} : WaBackend}
 
 def wa_backend_from_raw(raw: Nat) -> WaBackend:
   match raw:
     case 1n:
-      BackendNative{}
-    case _:
       BackendSidecar{}
+    case _:
+      BackendNative{}
 
-law whatsapp_backend_stored_native:
-  {wa_backend_from_raw(1n) == BackendNative{} : WaBackend}
+law whatsapp_backend_stored_sidecar:
+  {wa_backend_from_raw(1n) == BackendSidecar{} : WaBackend}
 
-law whatsapp_backend_default_sidecar:
+law whatsapp_backend_default_native:
   for raw: Nat
-  {wa_backend_from_raw(2n+raw) == BackendSidecar{} : WaBackend}
+  {wa_backend_from_raw(2n+raw) == BackendNative{} : WaBackend}
 
 # Session reuse vs re-link: a stored session restores Connected without a new
 # pairing; a fresh store -- including one a logout just deleted -- waits for a

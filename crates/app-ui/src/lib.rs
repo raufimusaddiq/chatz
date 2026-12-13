@@ -260,6 +260,9 @@ pub struct Ui {
     /// T-49: the native whatsapp-rust worker, when `whatsapp_backend` selects
     /// it. Mutually exclusive with `whatsapp` (the Go sidecar supervisor).
     pub(crate) wa_native: Option<NativeWhatsAppProvider>,
+    /// T-50: shared media downloader handle populated by the active native
+    /// WhatsApp client, registered with `MediaService` on init.
+    pub(crate) wa_fetcher: provider_whatsapp::media::WhatsAppFetcherHandle,
     /// T-49: the resolved WhatsApp backend (env beats the stored setting).
     pub(crate) wa_backend: WhatsAppBackend,
     pub(crate) instagram: Option<InstagramProvider>,
@@ -742,7 +745,8 @@ fn headless_init() -> Ui {
         telegram: None,
         whatsapp: None,
         wa_native: None,
-        wa_backend: WhatsAppBackend::Sidecar,
+        wa_fetcher: provider_whatsapp::media::WhatsAppFetcherHandle::new(),
+        wa_backend: WhatsAppBackend::default(),
         instagram: None,
         messenger: None,
         slack: None,
@@ -1996,7 +2000,15 @@ fn init() -> Ui {
         fetchers.insert(Platform::Slack, sl.fetcher());
     }
     let url_fetcher: Arc<dyn MediaFetcher> = Arc::new(AvatarUrlFetcher);
-    fetchers.insert(Platform::WhatsApp, Arc::clone(&url_fetcher));
+    let wa_fetcher = provider_whatsapp::media::WhatsAppFetcherHandle::new();
+    match wa_backend {
+        WhatsAppBackend::Native => {
+            fetchers.insert(Platform::WhatsApp, Arc::new(wa_fetcher.clone()));
+        }
+        WhatsAppBackend::Sidecar => {
+            fetchers.insert(Platform::WhatsApp, Arc::clone(&url_fetcher));
+        }
+    }
     fetchers.insert(Platform::Instagram, Arc::clone(&url_fetcher));
     fetchers.insert(Platform::Messenger, url_fetcher);
     let media = match DiskCache::new(data_dir.join("media"), media_cap)
@@ -2036,6 +2048,7 @@ fn init() -> Ui {
         telegram,
         whatsapp: None,
         wa_native: None,
+        wa_fetcher,
         wa_backend,
         instagram: None,
         messenger: None,

@@ -14,27 +14,46 @@
 //! committed, never logged). A stored session reconnects without pairing;
 //! a fresh store -- or one a logout just deleted -- waits for a QR scan.
 
+pub mod appstate;
+pub mod history;
+pub mod logs;
+pub mod media;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AuthState, AvatarRef, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId,
     MessageStatus, Platform, ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage,
-    preferred_name, url_path_version,
+    preferred_name, relink_clears_local, relink_next_auth, relink_notifies_removal,
+    url_path_version,
 };
-use provider_sidecar::logs::redact_log_line;
+use provider_sidecar::{SyncWatch, spawn_sync_watchdog};
 use tokio::sync::mpsc;
+use whatsapp_rust::DeregistrationOutcome;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore_binary::JidExt;
-use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::{
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
 };
+
+use self::appstate::{
+    AppStateTracker, archive_update_events, contact_update_events, group_room_event,
+    mute_update_events, parse_patch_name, peer_kind_for_jid, pin_update_events,
+    resync_missing_collections, seed_group_rooms,
+};
+use self::history::{FetchPlan, HistoryFetchTracker, settle_event};
+use self::logs::NativeLogger;
+use self::media::{WhatsAppFetcherHandle, extract_media_ref, send_file_with_client};
+
+/// Bounded timeout waiting for server device deregistration on Logout/Relink.
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded provider -> UI channel and UI -> provider command channel.
 pub const CHANNEL_CAPACITY: usize = 256;
@@ -56,12 +75,6 @@ fn now_ms() -> i64 {
         .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// One redacted log line. Mirrors the sidecar's rule: no QR payloads, no JID
-/// user parts, no keys, no message bodies reach a log.
-fn log(line: &str) {
-    eprintln!("chatmux: {}", redact_log_line(line));
-}
-
 /// Wakes the rune event loop after an event is queued.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -81,6 +94,11 @@ pub enum WhatsAppCommand {
         /// assigns a message id. Never empty.
         req_id: MessageId,
     },
+    SendFile {
+        room: RoomId,
+        path: PathBuf,
+        req_id: MessageId,
+    },
     /// Mark one opened room read on the server (T-49 receipts).
     MarkRead {
         room: RoomId,
@@ -97,9 +115,12 @@ pub enum WhatsAppCommand {
     FetchAvatar {
         owner: RoomId,
     },
-    /// Log the linked device out cleanly: the session is deleted and a fresh
-    /// QR follows (the re-link law).
-    Logout,
+    /// Log the linked device out cleanly, clear the session, and rebuild a fresh
+    /// QR flow (`relink_next_auth`).
+    Relink,
+    /// Log the linked device out cleanly, clear the session, and stop the worker
+    /// without starting a fresh QR flow (explicit UI Sign out).
+    SignOut,
 }
 
 /// Failures inside the provider (distinct from chat-core's `CoreError`).
@@ -115,18 +136,26 @@ pub enum WhatsAppError {
     QueueFull,
 }
 
-/// Session database location: the app data dir, never the repository.
+/// Session database and log location: the app data dir, never the repository.
 #[derive(Debug, Clone)]
 pub struct WhatsAppConfig {
     pub data_dir: PathBuf,
+    pub logs_dir: Option<PathBuf>,
 }
 
 impl WhatsAppConfig {
     /// OS data dir: %APPDATA% on Windows, XDG elsewhere; `.chatmux` fallback.
     pub fn load() -> Result<Self, WhatsAppError> {
+        let dir = app_data_dir();
         Ok(Self {
-            data_dir: app_data_dir(),
+            logs_dir: Some(dir.join("logs")),
+            data_dir: dir,
         })
+    }
+
+    pub fn with_logs_dir(mut self, logs_dir: PathBuf) -> Self {
+        self.logs_dir = Some(logs_dir);
+        self
     }
 
     /// The native session database. A logout deletes it, so its presence is
@@ -456,14 +485,63 @@ pub fn avatar_event_from_lookup(
 }
 
 /// Turns one decoded HistorySync blob into the same room_upserted /
-/// message_received / contact_upserted events as live traffic, plus the
-/// learned names. Pure: the smoke feeds it a recorded fixture.
+/// message_received / contact_upserted / media_upserted events as live
+/// traffic, plus the learned names. Pure: the smoke feeds it a recorded fixture.
 pub fn history_sync_events(
     sync: &wa::HistorySync,
     names: &mut NameBook,
     window: &mut HistoryWindow,
 ) -> Vec<ProviderEvent> {
+    history_sync_batch(sync, names, window).events
+}
+
+struct HistoryBatch {
+    events: Vec<ProviderEvent>,
+    row_counts: BTreeMap<RoomId, usize>,
+    cursors: Vec<(RoomId, String, bool, i64)>,
+    rooms: Vec<String>,
+}
+
+fn conversation_dialog_event(conversation: &wa::Conversation) -> Option<ProviderEvent> {
+    let unread = conversation.unread_count;
+    let pinned = conversation.pinned.is_some_and(|p| p > 0);
+    let archived = conversation.archived == Some(true);
+    let mute_until = conversation
+        .mute_end_time
+        .filter(|m| *m > 0)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .map(|secs| secs.saturating_mul(1000));
+    if unread.is_none() && !pinned && !archived && mute_until.is_none() {
+        return None;
+    }
+    let last_timestamp = conversation
+        .last_msg_timestamp
+        .or(conversation.conversation_timestamp)
+        .and_then(|secs| i64::try_from(secs).ok())
+        .map(|secs| secs.saturating_mul(1000));
+    Some(ProviderEvent::DialogUpserted {
+        platform: Platform::WhatsApp,
+        room_id: RoomId::new(conversation.id.clone()),
+        unread: unread.unwrap_or(0),
+        pinned,
+        archived,
+        mute_until,
+        peer_kind: peer_kind_for_jid(&conversation.id),
+        last_preview: None,
+        last_timestamp,
+    })
+}
+
+fn history_sync_batch(
+    sync: &wa::HistorySync,
+    names: &mut NameBook,
+    window: &mut HistoryWindow,
+) -> HistoryBatch {
     let mut events = Vec::new();
+    let mut row_counts: BTreeMap<RoomId, usize> = BTreeMap::new();
+    let mut cursors = Vec::new();
+    let mut rooms = Vec::new();
+
     // Learn names first so both room titles and sender labels are human.
     for push in &sync.pushnames {
         if let (Some(id), Some(name)) = (push.id.as_deref(), push.pushname.as_deref()) {
@@ -506,6 +584,7 @@ pub fn history_sync_events(
     }
     for conversation in &sync.conversations {
         let jid = conversation.id.as_str();
+        rooms.push(jid.to_owned());
         let name = [
             conversation.name.as_deref(),
             conversation.display_name.as_deref(),
@@ -531,6 +610,11 @@ pub fn history_sync_events(
                 name: room_title(names, jid),
             },
         });
+        if let Some(dialog) = conversation_dialog_event(conversation) {
+            events.push(dialog);
+        }
+        let room_id = RoomId::new(jid.to_owned());
+        let count_entry = row_counts.entry(room_id.clone()).or_insert(0);
         for item in &conversation.messages {
             let Some(web) = item.message.as_option() else {
                 continue;
@@ -568,10 +652,20 @@ pub fn history_sync_events(
                 content_of(message),
                 names,
             ));
+            if let Some(media) = extract_media_ref(message, jid, id) {
+                events.push(ProviderEvent::MediaUpserted { media });
+            }
+            *count_entry = count_entry.saturating_add(1);
+            cursors.push((room_id.clone(), id.to_owned(), from_me, timestamp_ms));
         }
     }
     window.observe(Some(sync.sync_type));
-    events
+    HistoryBatch {
+        events,
+        row_counts,
+        cursors,
+        rooms,
+    }
 }
 
 /// The status one receipt moves a message to. Mirrors the sidecar's
@@ -682,10 +776,20 @@ impl WhatsAppProvider {
             .map_err(|_| WhatsAppError::QueueFull)
     }
 
-    pub fn logout(&self) -> Result<(), WhatsAppError> {
+    pub fn relink(&self) -> Result<(), WhatsAppError> {
         self.commands
-            .try_send(WhatsAppCommand::Logout)
+            .try_send(WhatsAppCommand::Relink)
             .map_err(|_| WhatsAppError::QueueFull)
+    }
+
+    pub fn sign_out(&self) -> Result<(), WhatsAppError> {
+        self.commands
+            .try_send(WhatsAppCommand::SignOut)
+            .map_err(|_| WhatsAppError::QueueFull)
+    }
+
+    pub fn logout(&self) -> Result<(), WhatsAppError> {
+        self.relink()
     }
 }
 
@@ -693,9 +797,7 @@ impl WhatsAppProvider {
 impl ChatProvider for WhatsAppProvider {
     type Platform = WhatsAppMark;
 
-    // ponytail: file sends and media download stay on the sidecar until T-50
-    // proves parity; the picker never opens for this backend.
-    const SUPPORTS_FILES: bool = false;
+    const SUPPORTS_FILES: bool = true;
 
     fn send_text(
         &self,
@@ -721,13 +823,22 @@ impl ChatProvider for WhatsAppProvider {
 
     fn send_file(
         &self,
-        _token: &ConnectedToken<'_, Self::Platform>,
-        _room: &RoomId,
-        _path: &Path,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        path: &Path,
     ) -> Result<MessageId, CoreError> {
-        Err(CoreError::Provider(String::from(
-            "file sends arrive with the T-50 parity pass",
-        )))
+        if token.platform() != Platform::WhatsApp {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        let req_id = next_req_id();
+        self.commands
+            .try_send(WhatsAppCommand::SendFile {
+                room: room.clone(),
+                path: path.to_path_buf(),
+                req_id: req_id.clone(),
+            })
+            .map_err(|_| CoreError::Provider(String::from("whatsapp command queue is full")))?;
+        Ok(req_id)
     }
 
     fn send_typing(
@@ -752,20 +863,28 @@ impl ChatProvider for WhatsAppProvider {
 // The worker
 // ---------------------------------------------------------------------------
 
-/// Shared worker state behind the event handler: learned names, the history
-/// window, and whether this session started restored.
+/// Shared worker state behind the event handler and command loop.
 #[derive(Debug, Default)]
 struct WorkerState {
     names: NameBook,
     window: HistoryWindow,
+    appstate: AppStateTracker,
+    history: HistoryFetchTracker,
     restored: bool,
+    fresh_pairing: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn emit(events: &mpsc::Sender<ProviderEvent>, wake: &Wake, event: ProviderEvent) -> bool {
+async fn emit(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    logger: &NativeLogger,
+    event: ProviderEvent,
+) -> bool {
+    logger.event(&event);
     if events.send(event).await.is_err() {
         return false;
     }
@@ -776,13 +895,17 @@ async fn emit(events: &mpsc::Sender<ProviderEvent>, wake: &Wake, event: Provider
 async fn emit_sync(
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
+    logger: &NativeLogger,
+    sync_watch: &SyncWatch,
     phase: SyncPhase,
     done: u32,
     total: Option<u32>,
 ) {
+    sync_watch.observe(phase, done, total);
     let _ = emit(
         events,
         wake,
+        logger,
         ProviderEvent::SyncProgress {
             platform: Platform::WhatsApp,
             phase,
@@ -796,12 +919,14 @@ async fn emit_sync(
 async fn emit_auth(
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
+    logger: &NativeLogger,
     state: AuthState,
     detail: Option<&str>,
 ) {
     let _ = emit(
         events,
         wake,
+        logger,
         ProviderEvent::AuthChanged {
             platform: Platform::WhatsApp,
             state,
@@ -815,13 +940,56 @@ async fn emit_auth(
 /// The start-of-session announcement: a stored session is Connected with the
 /// history already up to date; a fresh store waits for a QR scan and reports
 /// the sync as connecting (the `wa_native_auth_start` law).
-async fn emit_start(events: &mpsc::Sender<ProviderEvent>, wake: &Wake, restored: bool) {
-    emit_auth(events, wake, wa_native_auth_start(restored), None).await;
+async fn emit_start(
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    logger: &NativeLogger,
+    sync_watch: &SyncWatch,
+    restored: bool,
+) {
+    emit_auth(events, wake, logger, wa_native_auth_start(restored), None).await;
     if restored {
-        emit_sync(events, wake, SyncPhase::UpToDate, 100, Some(100)).await;
+        emit_sync(events, wake, logger, sync_watch, SyncPhase::UpToDate, 100, Some(100)).await;
     } else {
-        emit_sync(events, wake, SyncPhase::Connecting, 0, None).await;
+        emit_sync(events, wake, logger, sync_watch, SyncPhase::Connecting, 0, None).await;
     }
+}
+
+/// Builds the manual-removal notice when WhatsApp device deregistration did
+/// not confirm cleanly (`relink_notifies_removal`).
+pub fn relink_deregistered_notice(deregistration_confirmed: bool) -> Option<ProviderEvent> {
+    if relink_notifies_removal(deregistration_confirmed) {
+        Some(ProviderEvent::Notice {
+            platform: Platform::WhatsApp,
+            text: String::from(
+                "Couldn't sign out this device from WhatsApp. On your phone open Linked devices and remove ChatMux.",
+            ),
+        })
+    } else {
+        None
+    }
+}
+
+/// Completes local cleanup + notice decision for logout / re-link so the live
+/// worker and offline smoke test share the exact `relink_*` transitions.
+pub fn apply_relink_cleanup(
+    session_path: &Path,
+    deregistration_confirmed: bool,
+    reconnect_qr: bool,
+) -> (Option<ProviderEvent>, AuthState) {
+    let notice = relink_deregistered_notice(deregistration_confirmed);
+    let session_exists = session_path.exists()
+        || session_path.with_extension("sqlite-wal").exists()
+        || session_path.with_extension("sqlite-shm").exists();
+    if relink_clears_local(session_exists, true) {
+        remove_session_files(session_path);
+    }
+    let next = if reconnect_qr {
+        relink_next_auth(session_exists, deregistration_confirmed)
+    } else {
+        AuthState::Disconnected
+    };
+    (notice, next)
 }
 
 /// The event handler's shared inputs. One clone per Bot build.
@@ -830,9 +998,9 @@ struct HandlerShared {
     events: mpsc::Sender<ProviderEvent>,
     wake: Wake,
     state: Arc<Mutex<WorkerState>>,
-    /// Signals the run loop that the client went terminal (logged out or
-    /// QR refs exhausted): shut it down and build a fresh one.
     terminal: mpsc::Sender<TerminalReason>,
+    logger: NativeLogger,
+    sync_watch: Arc<SyncWatch>,
 }
 
 impl std::fmt::Debug for HandlerShared {
@@ -847,6 +1015,41 @@ impl std::fmt::Debug for HandlerShared {
 enum TerminalReason {
     LoggedOut,
     QrExhausted,
+    Relink,
+    SignOut,
+}
+
+fn spawn_after_connect(
+    client: &Arc<Client>,
+    shared: &HandlerShared,
+    only: Option<Vec<whatsapp_rust::WAPatchName>>,
+    force: bool,
+) {
+    let allowed = force || lock(&shared.state).appstate.claim_sync_slot();
+    if !allowed {
+        return;
+    }
+    let client = Arc::clone(client);
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        resync_missing_collections(&client, only, &shared.logger).await;
+        let groups = seed_group_rooms(&client, &shared.logger).await;
+        let mut to_emit = Vec::new();
+        {
+            let mut guard = lock(&shared.state);
+            let worker = &mut *guard;
+            for (jid, subject) in groups {
+                if let Some(event) =
+                    group_room_event(&jid, &subject, &mut worker.names, &mut worker.appstate)
+                {
+                    to_emit.push(event);
+                }
+            }
+        }
+        for event in to_emit {
+            let _ = emit(&shared.events, &shared.wake, &shared.logger, event).await;
+        }
+    });
 }
 
 /// Maps one library event to `ProviderEvent`s and sends them. Runs on the
@@ -857,69 +1060,217 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
         wake,
         state,
         terminal,
+        logger,
+        sync_watch,
     } = shared;
     match &*event {
         Event::PairingQrCode(qr) => {
             // The QR payload rides the AuthChanged detail in memory only;
             // the log path redacts it (log_event drops WaitingForQr detail).
-            emit_auth(events, wake, AuthState::WaitingForQr, Some(&qr.code)).await;
+            emit_auth(events, wake, logger, AuthState::WaitingForQr, Some(&qr.code)).await;
         }
         Event::PairSuccess(_) => {
-            emit_auth(events, wake, AuthState::Connected, Some("pair_success")).await;
-            emit_sync(events, wake, SyncPhase::Connecting, 0, None).await;
+            lock(state).fresh_pairing = true;
+            sync_watch.connected(now_ms(), true);
+            emit_auth(events, wake, logger, AuthState::Connected, Some("pair_success")).await;
+            emit_sync(events, wake, logger, sync_watch, SyncPhase::Connecting, 0, None).await;
+            spawn_after_connect(client, shared, None, true);
         }
         Event::Connected(_) => {
-            let restored = lock(state).restored;
-            if restored {
-                emit_auth(events, wake, AuthState::Connected, Some("restored_session")).await;
-                emit_sync(events, wake, SyncPhase::UpToDate, 100, Some(100)).await;
+            let (restored, fresh_pairing) = {
+                let guard = lock(state);
+                (guard.restored, guard.fresh_pairing)
+            };
+            if restored && !fresh_pairing {
+                sync_watch.connected(now_ms(), false);
+                emit_auth(
+                    events,
+                    wake,
+                    logger,
+                    AuthState::Connected,
+                    Some("restored_session"),
+                )
+                .await;
+                emit_sync(
+                    events,
+                    wake,
+                    logger,
+                    sync_watch,
+                    SyncPhase::UpToDate,
+                    100,
+                    Some(100),
+                )
+                .await;
             } else {
-                emit_sync(events, wake, SyncPhase::Connecting, 0, None).await;
+                sync_watch.connected(now_ms(), true);
+                emit_sync(events, wake, logger, sync_watch, SyncPhase::Connecting, 0, None).await;
             }
+            spawn_after_connect(client, shared, None, false);
         }
         Event::Disconnected(_) => {
-            emit_auth(events, wake, AuthState::Disconnected, Some("socket disconnected")).await;
+            sync_watch.disconnected();
+            emit_auth(
+                events,
+                wake,
+                logger,
+                AuthState::Disconnected,
+                Some("socket disconnected"),
+            )
+            .await;
         }
         Event::LoggedOut(_) => {
+            sync_watch.disconnected();
             let _ = terminal.send(TerminalReason::LoggedOut).await;
         }
         Event::PairingQrCodesExhausted(_) => {
+            sync_watch.disconnected();
             let _ = terminal.send(TerminalReason::QrExhausted).await;
         }
         Event::ClientOutdated(_) => {
-            emit_auth(events, wake, AuthState::Error, Some("whatsapp client outdated")).await;
+            emit_auth(
+                events,
+                wake,
+                logger,
+                AuthState::Error,
+                Some("whatsapp client outdated"),
+            )
+            .await;
         }
         Event::StreamReplaced(_) => {
-            emit_auth(events, wake, AuthState::Error, Some("another device connected")).await;
+            emit_auth(
+                events,
+                wake,
+                logger,
+                AuthState::Error,
+                Some("another device connected"),
+            )
+            .await;
+        }
+        Event::SelfPushNameUpdated(updated) => {
+            let clean = updated.new_name.trim();
+            if !clean.is_empty() {
+                logger.line("self push name updated");
+            }
+        }
+        Event::AppStateSyncFailed(failed) => {
+            let retryable: Vec<_> = failed
+                .retryable
+                .iter()
+                .filter_map(|raw| parse_patch_name(raw))
+                .collect();
+            if !retryable.is_empty() {
+                logger.line("app state sync reported retryable collections; retrying");
+                spawn_after_connect(client, shared, Some(retryable), true);
+            }
+        }
+        Event::ContactUpdate(update) => {
+            let jid = update.jid.to_non_ad().to_string();
+            let mapped = {
+                let mut guard = lock(state);
+                let worker = &mut *guard;
+                contact_update_events(&jid, &update.action, &mut worker.names, &mut worker.appstate)
+            };
+            for mapped_event in mapped {
+                if !emit(events, wake, logger, mapped_event).await {
+                    return;
+                }
+            }
+        }
+        Event::ContactUpdated(update) => {
+            let jid = update.jid.to_non_ad();
+            lookup_and_emit_avatar(client, &jid, events, wake, logger).await;
+        }
+        Event::PinUpdate(update) => {
+            let jid = update.jid.to_non_ad().to_string();
+            let mapped = {
+                let mut guard = lock(state);
+                let worker = &mut *guard;
+                pin_update_events(&jid, &update.action, &worker.names, &mut worker.appstate)
+            };
+            for mapped_event in mapped {
+                if !emit(events, wake, logger, mapped_event).await {
+                    return;
+                }
+            }
+        }
+        Event::MuteUpdate(update) => {
+            let jid = update.jid.to_non_ad().to_string();
+            let mapped = {
+                let mut guard = lock(state);
+                let worker = &mut *guard;
+                mute_update_events(&jid, &update.action, &worker.names, &mut worker.appstate)
+            };
+            for mapped_event in mapped {
+                if !emit(events, wake, logger, mapped_event).await {
+                    return;
+                }
+            }
+        }
+        Event::ArchiveUpdate(update) => {
+            let jid = update.jid.to_non_ad().to_string();
+            let mapped = {
+                let mut guard = lock(state);
+                let worker = &mut *guard;
+                archive_update_events(&jid, &update.action, &worker.names, &mut worker.appstate)
+            };
+            for mapped_event in mapped {
+                if !emit(events, wake, logger, mapped_event).await {
+                    return;
+                }
+            }
         }
         Event::Messages(batch) => {
-            for inbound in batch.iter() {
-                let InboundMessage { message, info, .. } = inbound;
-                let jid = info.source.chat.to_string();
-                let from_me = info.source.is_from_me;
-                let sender = info.source.sender.to_string();
-                let push = info.push_name.to_string();
-                let content = content_of(message);
-                let mapped = {
-                    let mut guard = lock(state);
-                    if !push.is_empty() && !from_me {
-                        guard.names.remember_push(&sender, &push);
+            let mut has_key_share = false;
+            let mut mapped_all = Vec::new();
+            {
+                let mut guard = lock(state);
+                let worker = &mut *guard;
+                for inbound in batch.iter() {
+                    let InboundMessage { message, info, .. } = inbound;
+                    if message
+                        .protocol_message
+                        .as_option()
+                        .and_then(|proto| proto.app_state_sync_key_share.as_option())
+                        .is_some()
+                    {
+                        has_key_share = true;
                     }
-                    live_message_events(
+                    let jid = info.source.chat.to_string();
+                    let from_me = info.source.is_from_me;
+                    let sender = info.source.sender.to_string();
+                    let push = info.push_name.to_string();
+                    let content = content_of(message);
+                    let id = info.id.as_str();
+                    let timestamp_ms = info.timestamp.as_millis();
+                    if !push.is_empty() && !from_me {
+                        worker.names.remember_push(&sender, &push);
+                    }
+                    worker.appstate.mark_room(&jid);
+                    let room_id = RoomId::new(jid.clone());
+                    worker
+                        .history
+                        .record_message(&room_id, id, from_me, timestamp_ms);
+                    mapped_all.extend(live_message_events(
                         &jid,
-                        info.id.as_str(),
-                        info.timestamp.as_millis(),
+                        id,
+                        timestamp_ms,
                         from_me,
                         &sender,
                         &push,
                         content,
-                        &guard.names,
-                    )
-                };
-                for mapped_event in mapped {
-                    if !emit(events, wake, mapped_event).await {
-                        return;
+                        &worker.names,
+                    ));
+                    if let Some(media) = extract_media_ref(message, &jid, id) {
+                        mapped_all.push(ProviderEvent::MediaUpserted { media });
                     }
+                }
+            }
+            if has_key_share {
+                spawn_after_connect(client, shared, None, true);
+            }
+            for mapped_event in mapped_all {
+                if !emit(events, wake, logger, mapped_event).await {
+                    return;
                 }
             }
         }
@@ -932,6 +1283,7 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
                 if !emit(
                     events,
                     wake,
+                    logger,
                     ProviderEvent::MessageStatusUpdated {
                         platform: Platform::WhatsApp,
                         room_id: room.clone(),
@@ -959,6 +1311,7 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
             let _ = emit(
                 events,
                 wake,
+                logger,
                 ProviderEvent::Typing {
                     platform: Platform::WhatsApp,
                     room_id: room,
@@ -971,24 +1324,66 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
         Event::HistorySync(lazy) => {
             let progress = lazy.progress().unwrap_or(0);
             let Some(history) = lazy.get() else {
-                emit_sync(events, wake, SyncPhase::Error, 0, None).await;
+                emit_sync(events, wake, logger, sync_watch, SyncPhase::Error, 0, None).await;
                 return;
             };
-            let (mapped, complete) = {
+            let is_on_demand =
+                history.sync_type == wa::history_sync::HistorySyncType::ON_DEMAND;
+            let (mapped, settled, complete) = {
                 let mut guard = lock(state);
                 let worker = &mut *guard;
-                let mapped = history_sync_events(history, &mut worker.names, &mut worker.window);
-                (mapped, worker.window.complete_with(progress))
+                let batch = history_sync_batch(history, &mut worker.names, &mut worker.window);
+                for jid in &batch.rooms {
+                    worker.appstate.mark_room(jid);
+                }
+                for (room, id, from_me, ts) in &batch.cursors {
+                    worker.history.record_message(room, id, *from_me, *ts);
+                }
+                let settled = if is_on_demand {
+                    worker.history.settle_on_demand(&batch.row_counts)
+                } else {
+                    Vec::new()
+                };
+                (
+                    batch.events,
+                    settled,
+                    worker.window.complete_with(progress),
+                )
             };
             for mapped_event in mapped {
-                if !emit(events, wake, mapped_event).await {
+                if !emit(events, wake, logger, mapped_event).await {
                     return;
                 }
             }
-            if complete {
-                emit_sync(events, wake, SyncPhase::UpToDate, 100, Some(100)).await;
-            } else {
-                emit_sync(events, wake, SyncPhase::Syncing, progress.min(100), Some(100)).await;
+            for done_event in settled {
+                if !emit(events, wake, logger, done_event).await {
+                    return;
+                }
+            }
+            if !is_on_demand {
+                if complete {
+                    emit_sync(
+                        events,
+                        wake,
+                        logger,
+                        sync_watch,
+                        SyncPhase::UpToDate,
+                        100,
+                        Some(100),
+                    )
+                    .await;
+                } else {
+                    emit_sync(
+                        events,
+                        wake,
+                        logger,
+                        sync_watch,
+                        SyncPhase::Syncing,
+                        progress.min(100),
+                        Some(100),
+                    )
+                    .await;
+                }
             }
         }
         Event::GroupUpdate(update) => {
@@ -996,22 +1391,14 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
                 let subject = subject.trim();
                 if !subject.is_empty() {
                     let jid = update.group_jid.to_string();
-                    {
+                    let event = {
                         let mut guard = lock(state);
-                        guard.names.remember_push(&jid, subject);
+                        let worker = &mut *guard;
+                        group_room_event(&jid, subject, &mut worker.names, &mut worker.appstate)
+                    };
+                    if let Some(event) = event {
+                        let _ = emit(events, wake, logger, event).await;
                     }
-                    let _ = emit(
-                        events,
-                        wake,
-                        ProviderEvent::RoomUpserted {
-                            room: Room {
-                                id: RoomId::new(jid),
-                                platform: Platform::WhatsApp,
-                                name: subject.to_owned(),
-                            },
-                        },
-                    )
-                    .await;
                 }
             }
         }
@@ -1022,6 +1409,7 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
                 let _ = emit(
                     events,
                     wake,
+                    logger,
                     ProviderEvent::AvatarUpserted {
                         platform: Platform::WhatsApp,
                         owner,
@@ -1030,7 +1418,7 @@ async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerS
                 )
                 .await;
             } else {
-                lookup_and_emit_avatar(client, &jid, events, wake).await;
+                lookup_and_emit_avatar(client, &jid, events, wake, logger).await;
             }
         }
         _ => {}
@@ -1042,6 +1430,7 @@ async fn lookup_and_emit_avatar(
     jid: &Jid,
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
+    logger: &NativeLogger,
 ) {
     let bare = jid.to_non_ad();
     let owner = RoomId::new(bare.to_string());
@@ -1054,17 +1443,20 @@ async fn lookup_and_emit_avatar(
     if let Ok(outcome) = client.pictures().lookup(request).await
         && let Some(event) = avatar_event_from_lookup(&owner, &outcome)
     {
-        let _ = emit(events, wake, event).await;
+        let _ = emit(events, wake, logger, event).await;
     }
 }
 
-/// One command against the live client.
+/// One command against the live client. Returns a terminal transition when the
+/// run loop should tear down the session (re-link or explicit sign-out).
 async fn dispatch(
     command: WhatsAppCommand,
     client: &Arc<Client>,
     events: &mpsc::Sender<ProviderEvent>,
     wake: &Wake,
-) {
+    state: &Arc<Mutex<WorkerState>>,
+    logger: &NativeLogger,
+) -> Option<TerminalReason> {
     match command {
         WhatsAppCommand::SendText {
             room,
@@ -1073,8 +1465,8 @@ async fn dispatch(
             req_id,
         } => {
             let Ok(jid) = room.as_str().parse::<Jid>() else {
-                let _ = emit(events, wake, send_failed_event(&room, &req_id)).await;
-                return;
+                let _ = emit(events, wake, logger, send_failed_event(&room, &req_id)).await;
+                return None;
             };
             let message = build_send_message(&text, reply_to.as_ref());
             match client.send_message(jid, message).await {
@@ -1082,43 +1474,69 @@ async fn dispatch(
                     let _ = emit(
                         events,
                         wake,
+                        logger,
                         send_ack_event(&room, &req_id, result.message_id.as_str(), &text),
                     )
                     .await;
                 }
                 Err(error) => {
-                    log(&format!("whatsapp send failed: {error}"));
-                    let _ = emit(events, wake, send_failed_event(&room, &req_id)).await;
+                    logger.line(&format!("whatsapp send failed: {error}"));
+                    let _ = emit(events, wake, logger, send_failed_event(&room, &req_id)).await;
                 }
             }
         }
+        WhatsAppCommand::SendFile { room, path, req_id } => {
+            let event = send_file_with_client(client, &room, &path, &req_id, now_ms()).await;
+            let _ = emit(events, wake, logger, event).await;
+        }
         WhatsAppCommand::MarkRead { room } => {
             let Ok(jid) = room.as_str().parse::<Jid>() else {
-                return;
+                return None;
             };
             // Whole-chat read: the opened room's unread badge is local state;
             // the server side is "this chat is read", not one message id.
             if let Err(error) = client.chat_actions().mark_chat_as_read(&jid, true, None).await {
-                log(&format!("whatsapp mark_read failed: {error}"));
+                logger.line(&format!("whatsapp mark_read failed: {error}"));
             }
         }
-        WhatsAppCommand::FetchHistory { room, .. } => {
-            // ponytail: on-demand history requests land with T-50; scrolling
-            // pages from SQLite today, so the request settles with zero rows.
-            let _ = emit(
-                events,
-                wake,
-                ProviderEvent::HistoryFetchDone {
-                    platform: Platform::WhatsApp,
-                    room_id: room,
-                    rows: 0,
-                },
-            )
-            .await;
+        WhatsAppCommand::FetchHistory {
+            room,
+            before: _,
+            limit,
+        } => {
+            let Ok(jid) = room.as_str().parse::<Jid>() else {
+                let _ = emit(events, wake, logger, settle_event(room, 0)).await;
+                return None;
+            };
+            let plan = lock(state).history.begin_fetch(&room, now_ms());
+            match plan {
+                FetchPlan::SettleZero => {
+                    let _ = emit(events, wake, logger, settle_event(room, 0)).await;
+                }
+                FetchPlan::Request(cursor) => {
+                    let count = i32::try_from(limit.clamp(1, 100)).unwrap_or(50);
+                    if let Err(error) = client
+                        .fetch_message_history(
+                            &jid,
+                            &cursor.id,
+                            cursor.from_me,
+                            cursor.timestamp_ms,
+                            count,
+                        )
+                        .await
+                    {
+                        logger.line(&format!("whatsapp fetch_message_history failed: {error}"));
+                        let done = { lock(state).history.fail_pending(&room) };
+                        if let Some(done) = done {
+                            let _ = emit(events, wake, logger, done).await;
+                        }
+                    }
+                }
+            }
         }
         WhatsAppCommand::Typing { room, typing } => {
             let Ok(jid) = room.as_str().parse::<Jid>() else {
-                return;
+                return None;
             };
             let result = if typing {
                 client.chatstate().send_composing(&jid).await
@@ -1133,13 +1551,24 @@ async fn dispatch(
                 let client = Arc::clone(client);
                 let events = events.clone();
                 let wake = Arc::clone(wake);
+                let logger = logger.clone();
                 tokio::spawn(async move {
-                    lookup_and_emit_avatar(&client, &jid, &events, &wake).await;
+                    lookup_and_emit_avatar(&client, &jid, &events, &wake, &logger).await;
                 });
             }
         }
-        WhatsAppCommand::Logout => {
-            let _ = client.logout().await;
+        WhatsAppCommand::Relink => return Some(TerminalReason::Relink),
+        WhatsAppCommand::SignOut => return Some(TerminalReason::SignOut),
+    }
+    None
+}
+
+async fn perform_client_logout(client: &Arc<Client>, logger: &NativeLogger) -> bool {
+    match tokio::time::timeout(LOGOUT_TIMEOUT, client.logout()).await {
+        Ok(report) => matches!(report.deregistration, DeregistrationOutcome::Confirmed),
+        Err(_) => {
+            logger.line("whatsapp logout timed out after 15s");
+            false
         }
     }
 }
@@ -1179,69 +1608,173 @@ fn remove_session_files(session_path: &Path) {
     }
 }
 
-/// Drive the provider until the UI drops its handle. A terminal client
-/// (logged out, or QR refs exhausted with no pair code in flight) is shut
-/// down and rebuilt fresh, which is how re-link returns to a QR scan.
+/// Drive the provider until the UI drops its handle or signs out cleanly.
 pub async fn run(
+    config: WhatsAppConfig,
+    events: mpsc::Sender<ProviderEvent>,
+    commands: mpsc::Receiver<WhatsAppCommand>,
+    wake: Wake,
+) -> Result<(), WhatsAppError> {
+    run_with_fetcher(config, events, commands, wake, None).await
+}
+
+/// Drive the provider with an optional `WhatsAppFetcherHandle` shared with
+/// `chat_core::MediaService`.
+pub async fn run_with_fetcher(
     config: WhatsAppConfig,
     events: mpsc::Sender<ProviderEvent>,
     mut commands: mpsc::Receiver<WhatsAppCommand>,
     wake: Wake,
+    fetcher: Option<WhatsAppFetcherHandle>,
 ) -> Result<(), WhatsAppError> {
     if let Some(parent) = config.session_path().parent() {
         std::fs::create_dir_all(parent).map_err(|error| WhatsAppError::Io(error.to_string()))?;
     }
+    let logger = NativeLogger::open(config.logs_dir.as_deref());
     let session_path = config.session_path();
     let restored = std::fs::metadata(&session_path)
         .map(|meta| meta.len() > 0)
         .unwrap_or(false);
 
+    let sync_watch = Arc::new(SyncWatch::from_process_env());
+    let _watchdog = spawn_sync_watchdog(
+        Arc::clone(&sync_watch),
+        events.clone(),
+        Arc::clone(&wake),
+    );
     let state = Arc::new(Mutex::new(WorkerState {
         names: NameBook::default(),
         window: HistoryWindow::default(),
+        appstate: AppStateTracker::default(),
+        history: HistoryFetchTracker::default(),
         restored,
+        fresh_pairing: false,
     }));
-    let (terminal_tx, mut terminal_rx) = mpsc::channel(1);
+    let (terminal_tx, mut terminal_rx) = mpsc::channel(4);
     let shared = HandlerShared {
         events: events.clone(),
         wake: wake.clone(),
         state: state.clone(),
         terminal: terminal_tx.clone(),
+        logger: logger.clone(),
+        sync_watch: Arc::clone(&sync_watch),
     };
 
     let mut handle = build_bot(&session_path, shared).await?;
     let mut client = handle.client();
-    emit_start(&events, &wake, restored).await;
+    let runtime_handle = tokio::runtime::Handle::current();
+    if let Some(fetcher) = fetcher.as_ref() {
+        fetcher.set(Arc::clone(&client), runtime_handle.clone());
+    }
+    emit_start(&events, &wake, &logger, &sync_watch, restored).await;
+
+    let mut sweep_interval = tokio::time::interval(Duration::from_secs(1));
+    sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let terminal = tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else {
+                    if let Some(fetcher) = fetcher.as_ref() {
+                        fetcher.clear();
+                    }
+                    sync_watch.stop();
                     let _ = handle.shutdown().await;
                     return Ok(());
                 };
-                dispatch(command, &client, &events, &wake).await;
-                None
+                dispatch(command, &client, &events, &wake, &state, &logger).await
             }
             reason = terminal_rx.recv() => reason,
+            _ = sweep_interval.tick() => {
+                let expired = {
+                    let mut guard = lock(&state);
+                    if guard.history.has_pending() {
+                        guard.history.sweep_expired(now_ms())
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for done in expired {
+                    let _ = emit(&events, &wake, &logger, done).await;
+                }
+                None
+            }
         };
         let Some(reason) = terminal else {
             continue;
         };
-        log(&format!("whatsapp session terminal: {reason:?}"));
-        let _ = handle.shutdown().await;
-        if reason == TerminalReason::LoggedOut {
-            remove_session_files(&session_path);
+        logger.line(&format!("whatsapp session terminal: {reason:?}"));
+        if let Some(fetcher) = fetcher.as_ref() {
+            fetcher.clear();
         }
-        lock(&state).window = HistoryWindow::default();
-        lock(&state).restored = false;
-        handle = build_bot(
-            &session_path,
-            shared_for(&events, &wake, &state, terminal_tx.clone()),
-        )
-        .await?;
-        client = handle.client();
-        emit_start(&events, &wake, false).await;
+        sync_watch.disconnected();
+
+        let deregistered = match reason {
+            TerminalReason::Relink | TerminalReason::SignOut => {
+                perform_client_logout(&client, &logger).await
+            }
+            TerminalReason::LoggedOut | TerminalReason::QrExhausted => true,
+        };
+        let _ = handle.shutdown().await;
+
+        let settled = {
+            let mut guard = lock(&state);
+            let settled = guard.history.sweep_expired(i64::MAX);
+            guard.window = HistoryWindow::default();
+            guard.appstate.reset();
+            guard.history.clear();
+            guard.restored = false;
+            guard.fresh_pairing = false;
+            settled
+        };
+        for done in settled {
+            let _ = emit(&events, &wake, &logger, done).await;
+        }
+
+        match reason {
+            TerminalReason::SignOut => {
+                let (notice, next) = apply_relink_cleanup(&session_path, deregistered, false);
+                if let Some(notice) = notice {
+                    let _ = emit(&events, &wake, &logger, notice).await;
+                }
+                emit_auth(&events, &wake, &logger, next, None).await;
+                sync_watch.stop();
+                return Ok(());
+            }
+            TerminalReason::Relink => {
+                let (notice, next) = apply_relink_cleanup(&session_path, deregistered, true);
+                if let Some(notice) = notice {
+                    let _ = emit(&events, &wake, &logger, notice).await;
+                }
+                handle = build_bot(
+                    &session_path,
+                    shared_for(&events, &wake, &state, terminal_tx.clone(), &logger, &sync_watch),
+                )
+                .await?;
+                client = handle.client();
+                if let Some(fetcher) = fetcher.as_ref() {
+                    fetcher.set(Arc::clone(&client), runtime_handle.clone());
+                }
+                emit_auth(&events, &wake, &logger, next, None).await;
+                emit_sync(&events, &wake, &logger, &sync_watch, SyncPhase::Connecting, 0, None)
+                    .await;
+            }
+            TerminalReason::LoggedOut | TerminalReason::QrExhausted => {
+                if reason == TerminalReason::LoggedOut {
+                    remove_session_files(&session_path);
+                }
+                handle = build_bot(
+                    &session_path,
+                    shared_for(&events, &wake, &state, terminal_tx.clone(), &logger, &sync_watch),
+                )
+                .await?;
+                client = handle.client();
+                if let Some(fetcher) = fetcher.as_ref() {
+                    fetcher.set(Arc::clone(&client), runtime_handle.clone());
+                }
+                emit_start(&events, &wake, &logger, &sync_watch, false).await;
+            }
+        }
     }
 }
 
@@ -1250,11 +1783,15 @@ fn shared_for(
     wake: &Wake,
     state: &Arc<Mutex<WorkerState>>,
     terminal: mpsc::Sender<TerminalReason>,
+    logger: &NativeLogger,
+    sync_watch: &Arc<SyncWatch>,
 ) -> HandlerShared {
     HandlerShared {
         events: events.clone(),
         wake: wake.clone(),
         state: state.clone(),
         terminal,
+        logger: logger.clone(),
+        sync_watch: Arc::clone(sync_watch),
     }
 }

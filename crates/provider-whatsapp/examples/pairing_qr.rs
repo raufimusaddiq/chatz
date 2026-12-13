@@ -28,10 +28,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let run = tokio::spawn(bot.run());
     let qr = tokio::time::timeout(Duration::from_secs(120), qr_rx.recv()).await?;
+    let print_raw = std::env::args().any(|arg| arg == "--raw" || arg == "--print-qr");
     match qr {
         Some(code) => {
             println!("QR OK ({} bytes payload)", code.len());
-            println!("{code}");
+            if print_raw {
+                println!("{code}");
+            } else {
+                println!(
+                    "{}",
+                    provider_sidecar::logs::redact_log_line(&format!("qr payload {code}"))
+                );
+            }
         }
         None => println!("QR MISSING (channel closed before first code)"),
     }

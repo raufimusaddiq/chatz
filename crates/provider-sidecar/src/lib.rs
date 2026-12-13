@@ -513,11 +513,11 @@ pub fn sync_history_missing(
 }
 
 /// Default quiet window before a non-100% history sync is treated as done.
-const SYNC_QUIET_MS: i64 = 20_000;
+pub const SYNC_QUIET_MS: i64 = 20_000;
 /// Default wait for the first history chunk after a pairing/restore.
-const SYNC_HISTORY_WAIT_MS: i64 = 45_000;
+pub const SYNC_HISTORY_WAIT_MS: i64 = 45_000;
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
@@ -540,7 +540,7 @@ fn env_millis(env: &[(OsString, OsString)], name: &str, default: i64) -> i64 {
 /// supervisor turn a stalled `Syncing` into `UpToDate` (quiet completion) or
 /// `Error` (no chunk after pairing) without changing the provider wire shape.
 #[derive(Debug)]
-struct SyncWatch {
+pub struct SyncWatch {
     quiet_ms: i64,
     history_wait_ms: i64,
     connected_at: AtomicI64,
@@ -553,7 +553,7 @@ struct SyncWatch {
 }
 
 impl SyncWatch {
-    fn new(env: &[(OsString, OsString)]) -> Self {
+    pub fn from_env(env: &[(OsString, OsString)]) -> Self {
         Self {
             quiet_ms: env_millis(env, "CHATMUX_SYNC_QUIET_MS", SYNC_QUIET_MS),
             history_wait_ms: env_millis(
@@ -571,7 +571,11 @@ impl SyncWatch {
         }
     }
 
-    fn connected(&self, now: i64, fresh_pairing: bool) {
+    pub fn from_process_env() -> Self {
+        Self::from_env(&[])
+    }
+
+    pub fn connected(&self, now: i64, fresh_pairing: bool) {
         // Only pair_success expects a new history sync.
         self.fresh_pairing
             .store(fresh_pairing, Ordering::Relaxed);
@@ -583,7 +587,7 @@ impl SyncWatch {
         self.finished.store(false, Ordering::Relaxed);
     }
 
-    fn disconnected(&self) {
+    pub fn disconnected(&self) {
         self.connected_at.store(0, Ordering::Relaxed);
         self.fresh_pairing.store(false, Ordering::Relaxed);
         self.last_chunk.store(0, Ordering::Relaxed);
@@ -592,7 +596,11 @@ impl SyncWatch {
         self.finished.store(true, Ordering::Relaxed);
     }
 
-    fn observe(&self, phase: SyncPhase, done: u32, total: Option<u32>) {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn observe(&self, phase: SyncPhase, done: u32, total: Option<u32>) {
         match phase {
             SyncPhase::Syncing => {
                 // A new chunk starts (or resumes) a session's quiet window.
@@ -634,7 +642,7 @@ impl SyncWatch {
 
 /// Starts the WhatsApp history watchdog. It sends only `SyncProgress` events,
 /// so it cannot alter auth or message state.
-fn spawn_sync_watchdog(
+pub fn spawn_sync_watchdog(
     watch: Arc<SyncWatch>,
     events: mpsc::Sender<ProviderEvent>,
     wake: Wake,
@@ -1256,7 +1264,7 @@ pub fn spawn_for<M: PlatformMark>(
     let phase = Arc::new(AtomicU8::new(phase_to_u8(SidecarPhase::Backoff)));
 
     let sync_watch = (config.platform == Platform::WhatsApp)
-        .then(|| Arc::new(SyncWatch::new(&config.env)));
+        .then(|| Arc::new(SyncWatch::from_env(&config.env)));
     let supervisor = Supervisor {
         config,
         events,

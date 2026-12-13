@@ -17,44 +17,44 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// T-49: which backend runs WhatsApp. The Go sidecar is the proven default;
-/// the native `whatsapp-rust` provider becomes the default once T-50 proves
-/// parity. Stored names are parsed leniently (unknown -> Sidecar), exactly
-/// like the theme.
+/// T-49/T-50: which backend runs WhatsApp. Native `whatsapp-rust` is the default
+/// as of T-50; the Go sidecar remains temporarily selectable via stored settings
+/// or `CHATMUX_WHATSAPP_BACKEND=sidecar`. Stored names are parsed leniently
+/// (unknown -> Native), exactly like the theme.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WhatsAppBackend {
-    #[default]
     Sidecar,
+    #[default]
     Native,
 }
 
-/// Maps a stored backend name to a backend; unknown names default to Sidecar
+/// Maps a stored backend name to a backend; unknown names default to Native
 /// instead of failing the parse. Mirrors `wa_backend_from_raw` in
 /// `spec/LAWS.bend`.
 ///
-/// LAW: whatsapp_backend_stored_native
-/// LAW: whatsapp_backend_default_sidecar
+/// LAW: whatsapp_backend_stored_sidecar
+/// LAW: whatsapp_backend_default_native
 pub fn backend_from_preference(raw: &str) -> WhatsAppBackend {
     match raw.trim() {
-        "native" => WhatsAppBackend::Native,
-        _ => WhatsAppBackend::Sidecar,
+        "sidecar" => WhatsAppBackend::Sidecar,
+        _ => WhatsAppBackend::Native,
     }
 }
 
 /// The env `whatsapp_backend` beats the stored setting; an unknown env value
-/// falls back to Sidecar, so a typo can never switch the backend silently.
-/// Mirrors `wa_backend_selection` in `spec/LAWS.bend`.
+/// falls back to Native, so a typo can never switch away from the default
+/// silently. Mirrors `wa_backend_selection` in `spec/LAWS.bend`.
 ///
 /// LAW: whatsapp_backend_env_native
 /// LAW: whatsapp_backend_env_sidecar
-/// LAW: whatsapp_backend_env_unknown_sidecar
+/// LAW: whatsapp_backend_env_unknown_native
 /// LAW: whatsapp_backend_stored_follows
 pub fn whatsapp_backend_selection(env: Option<&str>, stored: WhatsAppBackend) -> WhatsAppBackend {
     match env.map(str::trim) {
         Some("native") => WhatsAppBackend::Native,
         Some("sidecar") => WhatsAppBackend::Sidecar,
-        Some(_) => WhatsAppBackend::Sidecar,
+        Some(_) => WhatsAppBackend::Native,
         None => stored,
     }
 }
@@ -88,8 +88,8 @@ pub struct Settings {
     /// T-46: UI text zoom percentage (`90..=150`, default `100`).
     #[serde(default = "default_text_zoom")]
     pub text_zoom: u16,
-    /// T-49: the WhatsApp backend. An unknown stored name defaults to
-    /// Sidecar; the env `CHATMUX_WHATSAPP_BACKEND` overrides at selection.
+    /// T-49/T-50: the WhatsApp backend. An unknown stored name defaults to
+    /// Native; the env `CHATMUX_WHATSAPP_BACKEND` overrides at selection.
     #[serde(default, deserialize_with = "stored_backend")]
     pub whatsapp_backend: WhatsAppBackend,
 }
@@ -99,7 +99,7 @@ fn default_text_zoom() -> u16 {
 }
 
 /// Deserialises the stored backend leniently: [`backend_from_preference`]
-/// maps anything unknown to Sidecar, so only malformed JSON quarantines the
+/// maps anything unknown to Native, so only malformed JSON quarantines the
 /// file.
 fn stored_backend<'de, D>(deserializer: D) -> Result<WhatsAppBackend, D::Error>
 where
@@ -145,7 +145,7 @@ impl Default for Settings {
             accent: 0,
             reduce_motion: false,
             text_zoom: default_text_zoom(),
-            whatsapp_backend: WhatsAppBackend::Sidecar,
+            whatsapp_backend: WhatsAppBackend::Native,
         }
     }
 }

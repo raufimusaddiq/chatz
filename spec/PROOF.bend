@@ -1928,16 +1928,16 @@ def Laws.whatsapp_backend_env_native():
 def Laws.whatsapp_backend_env_sidecar():
   {==}
 
-def Laws.whatsapp_backend_env_unknown_sidecar():
+def Laws.whatsapp_backend_env_unknown_native():
   {==}
 
 def Laws.whatsapp_backend_stored_follows():
   {==}
 
-def Laws.whatsapp_backend_stored_native():
+def Laws.whatsapp_backend_stored_sidecar():
   {==}
 
-def Laws.whatsapp_backend_default_sidecar(raw):
+def Laws.whatsapp_backend_default_native(raw):
   {==}
 
 def Laws.wa_native_session_reuses():

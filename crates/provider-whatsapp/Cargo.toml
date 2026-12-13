@@ -7,7 +7,9 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 chat-core = { path = "../chat-core" }
+log = "0.4"
 provider-sidecar = { path = "../provider-sidecar" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
