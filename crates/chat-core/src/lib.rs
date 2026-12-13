@@ -20,7 +20,7 @@ pub mod writer;
 pub use auth::next_auth;
 pub use avatar::{
     AVATAR_TICK_BUDGET, AvatarFace, AvatarOwner, AvatarQueue, AvatarRef, avatar_budget,
-    avatar_face, avatar_needs_fetch,
+    avatar_face, avatar_needs_fetch, url_path_version,
 };
 pub use drafts::Drafts;
 pub use event::{
@@ -66,8 +66,8 @@ pub use state::{
     whatsapp_history_missing, window_capacity, window_state_for_has_newer, window_trim_len,
 };
 pub use store::{
-    DEMO_ROOMS, SEARCH_PAGE_MAX, RoomRecord, RestoredRoom, SearchPage, Store, backfill_name,
-    open_writer, search_next_offset, search_page_size,
+    DEMO_ROOMS, RestoredContact, RestoredRoom, RoomRecord, SEARCH_PAGE_MAX, SearchPage, Store,
+    backfill_name, open_writer, search_next_offset, search_page_size,
 };
 pub use writer::{
     STORE_BATCH_MAX, STORE_BATCH_WINDOW, STORE_QUEUE_CAPACITY, StoreJob, StoreWriter,

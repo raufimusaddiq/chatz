@@ -188,6 +188,127 @@ fn main() -> Result<(), BoxError> {
     service.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 
+    // T-47: stable URL-path versioning + MediaSource Debug redaction.
+    let v1 = chat_core::url_path_version("https://lookaside.fbsbx.com/pic/123.jpg?oh=tok1&oe=1");
+    let v2 = chat_core::url_path_version("https://lookaside.fbsbx.com/pic/123.jpg?oh=tok2&oe=2");
+    let v3 = chat_core::url_path_version("https://lookaside.fbsbx.com/pic/456.jpg?oh=tok2&oe=2");
+    check(v1 == v2 && v1.len() == 16, "rotating signed query tokens keep same version")?;
+    check(v1 != v3, "distinct paths produce distinct versions")?;
+    let secret_src = chat_core::MediaSource::Url {
+        url: String::from("https://pps.whatsapp.net/p?token=SUPERSECRET"),
+    };
+    let dbg = format!("{secret_src:?}");
+    check(
+        dbg.contains("<redacted>") && !dbg.contains("SUPERSECRET"),
+        "MediaSource::Url redacts query string in Debug",
+    )?;
+
+    // T-47: SQLite rooms.avatar_json + contacts table + sender_id persistence & startup restore.
+    let db_dir = std::env::temp_dir().join(format!("chatmux-avatar-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&db_dir);
+    std::fs::create_dir_all(&db_dir)?;
+    let db_path = db_dir.join("test.sqlite");
+    let store = chat_core::Store::open(&db_path)?;
+    let writer = chat_core::StoreWriter::spawn(chat_core::open_writer(&db_path)?)?;
+    let wa_room = RoomId::new("1203@g.us");
+    let sender = RoomId::new("5511@s.whatsapp.net");
+    let room_av = AvatarRef {
+        platform: Platform::WhatsApp,
+        owner: wa_room.clone(),
+        version: String::from("v-group"),
+        url: Some(String::from("https://pps.whatsapp.net/g.jpg?oh=s1")),
+    };
+    let sender_av = AvatarRef {
+        platform: Platform::WhatsApp,
+        owner: sender.clone(),
+        version: String::from("v-sender"),
+        url: Some(String::from("https://pps.whatsapp.net/u.jpg?oh=s2")),
+    };
+    let mut rec = chat_core::RoomRecord {
+        platform: Platform::WhatsApp,
+        room_id: wa_room.clone(),
+        name: String::from("Group"),
+        peer_kind: chat_core::PeerKind::Group,
+        pinned: false,
+        archived: false,
+        mute_until: None,
+        unread: 0,
+        last_activity_ts: 100,
+        last_message_id: Some(chat_core::MessageId::new("m1")),
+        avatar: Some(room_av.clone()),
+    };
+    rec.avatar = Some(room_av.clone());
+    check(writer.push(chat_core::StoreJob::Room(rec)), "writer accepts room")?;
+    check(
+        writer.push(chat_core::StoreJob::Contact {
+            platform: Platform::WhatsApp,
+            owner: sender.clone(),
+            full_name: Some(String::from("Ada")),
+            push_name: Some(String::from("ada")),
+        }),
+        "writer accepts contact",
+    )?;
+    check(
+        writer.push(chat_core::StoreJob::Avatar {
+            platform: Platform::WhatsApp,
+            owner: sender.clone(),
+            avatar: Some(sender_av.clone()),
+        }),
+        "writer accepts avatar",
+    )?;
+    let mut msg = chat_core::UnifiedMessage::new(
+        Platform::WhatsApp,
+        wa_room.clone(),
+        chat_core::MessageId::new("m1"),
+        100,
+        false,
+        chat_core::MessageContent::Text(String::from("hi")),
+    );
+    msg.set_sender_id(Some(sender.clone()));
+    check(writer.push(chat_core::StoreJob::Message(msg)), "writer accepts message")?;
+    drop(writer);
+
+    let rooms = store.load_rooms()?;
+    let contacts = store.load_contacts()?;
+    let msgs = store.page_before(Platform::WhatsApp, &wa_room, None, 10)?;
+    check(
+        msgs.first().and_then(|m| m.sender_id()) == Some(&sender),
+        "messages table restores sender_id",
+    )?;
+    let mut restored_app = chat_core::AppState::default();
+    restored_app.reduce(chat_core::AppAction::RoomsRestored { rooms });
+    restored_app.reduce(chat_core::AppAction::ContactsRestored { contacts });
+    check(
+        restored_app.avatar(Platform::WhatsApp, &wa_room) == Some(&room_av),
+        "startup restores room avatar before connect",
+    )?;
+    check(
+        restored_app.avatar(Platform::WhatsApp, &sender) == Some(&sender_av),
+        "startup restores contact/sender avatar before connect",
+    )?;
+    check(
+        restored_app
+            .room(Platform::WhatsApp, &wa_room)
+            .and_then(|r| r.messages().next())
+            .and_then(|m| m.sender_id())
+            == Some(&sender),
+        "restored room retains message sender_id",
+    )?;
+
+    restored_app.reduce(chat_core::ProviderEvent::AvatarUpserted {
+        platform: Platform::WhatsApp,
+        owner: sender.clone(),
+        avatar: None,
+    });
+    check(
+        restored_app.avatar(Platform::WhatsApp, &sender).is_none(),
+        "AvatarUpserted None clears avatar",
+    )?;
+    store.purge_platform(Platform::WhatsApp)?;
+    check(store.load_contacts()?.is_empty(), "purge_platform clears contacts")?;
+    drop(store);
+    let _ = std::fs::remove_dir_all(&db_dir);
+
     println!("avatar_smoke: avatar policy OK");
     Ok(())
 }

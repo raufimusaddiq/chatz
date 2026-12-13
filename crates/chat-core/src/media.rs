@@ -136,7 +136,14 @@ pub enum MediaSource {
 impl fmt::Debug for MediaSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Url { url } => f.debug_struct("Url").field("url", url).finish(),
+            Self::Url { url } => {
+                let display = if url.contains('?') {
+                    "<redacted>"
+                } else {
+                    url.as_str()
+                };
+                f.debug_struct("Url").field("url", &display).finish()
+            }
             Self::Handle { locator } => {
                 f.debug_struct("Handle").field("locator", locator).finish()
             }

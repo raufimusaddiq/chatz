@@ -5,9 +5,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::avatar::AvatarRef;
 use crate::media::{MediaRef, MediaVariant};
 use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
-use crate::store::RestoredRoom;
+use crate::store::{RestoredContact, RestoredRoom};
 
 /// Which way a loaded page moves the RAM window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +195,14 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         push_name: Option<String>,
     },
+    /// T-47: a room or sender/contact profile photo reference. `avatar: None`
+    /// clears a previously known photo (removed or privacy-hidden).
+    AvatarUpserted {
+        platform: Platform,
+        owner: RoomId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar: Option<AvatarRef>,
+    },
     /// T-33: a one-line user-visible notice (e.g. a logout that did not reach
     /// WhatsApp). Never carries message bodies or key material.
     Notice {
@@ -218,6 +227,7 @@ impl ProviderEvent {
             | Self::SidecarCrashed { platform }
             | Self::SyncProgress { platform, .. }
             | Self::ContactUpserted { platform, .. }
+            | Self::AvatarUpserted { platform, .. }
             | Self::Notice { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
@@ -309,6 +319,11 @@ pub enum AppAction {
     /// connect. Provider events applied afterwards merge over it.
     RoomsRestored {
         rooms: Vec<RestoredRoom>,
+    },
+    /// T-47: startup hydration — persisted contact/sender names and avatars
+    /// restored from the contacts table before providers connect.
+    ContactsRestored {
+        contacts: Vec<RestoredContact>,
     },
 }
 
@@ -450,6 +465,10 @@ pub enum SidecarCommand {
         file_sha256: String,
         file_length: u64,
         media_type: String,
+    },
+    /// T-47: lazily query a WhatsApp contact/group preview profile picture.
+    FetchAvatar {
+        owner: RoomId,
     },
     /// T-33: log the linked WhatsApp device out cleanly, delete the local
     /// session and return to a fresh QR. No other platform accepts it.

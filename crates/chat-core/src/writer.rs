@@ -16,10 +16,12 @@ use rusqlite::{Connection, Statement, params};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::timeout;
 
+use crate::avatar::AvatarRef;
 use crate::model::{MessageId, MessageStatus, Platform, RoomId, UnifiedMessage};
 use crate::provider::CoreError;
 use crate::store::{
-    RoomRecord, message_json, room_bind, store_err, STATUS_SQL, UPSERT_SQL, ROOMS_UPSERT_SQL,
+    CONTACTS_AVATAR_UPSERT_SQL, CONTACTS_NAME_UPSERT_SQL, ROOMS_UPSERT_SQL, RoomRecord, STATUS_SQL,
+    UPSERT_SQL, avatar_json, message_json, room_bind, store_err,
 };
 
 /// Largest number of jobs in one transaction. Equal to the queue capacity:
@@ -48,6 +50,19 @@ pub enum StoreJob {
         room_id: RoomId,
         message_id: MessageId,
         status: MessageStatus,
+    },
+    /// T-47: contact/sender name update.
+    Contact {
+        platform: Platform,
+        owner: RoomId,
+        full_name: Option<String>,
+        push_name: Option<String>,
+    },
+    /// T-47: contact/sender avatar update.
+    Avatar {
+        platform: Platform,
+        owner: RoomId,
+        avatar: Option<AvatarRef>,
     },
     /// Remove one platform's rows. Processed in order: jobs queued before it
     /// are applied, then deleted — nothing for that platform survives.
@@ -148,6 +163,8 @@ struct BatchStatements<'a> {
     message: Statement<'a>,
     room: Statement<'a>,
     status: Statement<'a>,
+    contact_name: Statement<'a>,
+    contact_avatar: Statement<'a>,
 }
 
 impl<'a> BatchStatements<'a> {
@@ -156,6 +173,8 @@ impl<'a> BatchStatements<'a> {
             message: conn.prepare(UPSERT_SQL).map_err(store_err)?,
             room: conn.prepare(ROOMS_UPSERT_SQL).map_err(store_err)?,
             status: conn.prepare(STATUS_SQL).map_err(store_err)?,
+            contact_name: conn.prepare(CONTACTS_NAME_UPSERT_SQL).map_err(store_err)?,
+            contact_avatar: conn.prepare(CONTACTS_AVATAR_UPSERT_SQL).map_err(store_err)?,
         })
     }
 }
@@ -255,6 +274,23 @@ fn apply_store_batch(
                 message_id,
                 status,
             } => status_in_tx(&mut statements.status, *platform, room_id, message_id, *status),
+            StoreJob::Contact {
+                platform,
+                owner,
+                full_name,
+                push_name,
+            } => contact_in_tx(
+                &mut statements.contact_name,
+                *platform,
+                owner,
+                full_name.as_deref(),
+                push_name.as_deref(),
+            ),
+            StoreJob::Avatar {
+                platform,
+                owner,
+                avatar,
+            } => avatar_in_tx(&mut statements.contact_avatar, *platform, owner, avatar.as_ref()),
             StoreJob::Purge(platform) => purge_in_tx(&tx, *platform),
         };
         if let Err(text) = result {
@@ -280,6 +316,7 @@ fn upsert_in_tx(
             message.timestamp(),
             is_from_me,
             message.sender_name().unwrap_or(""),
+            message.sender_id().map_or("", RoomId::as_str),
             message.content().search_text(),
             content_json,
             message.status().as_str(),
@@ -301,7 +338,8 @@ fn room_in_tx(statement: &mut Statement<'_>, record: &RoomRecord) -> Result<(), 
         unread,
         last_activity_ts,
         last_message_id,
-    ) = room_bind(record);
+        avatar_json,
+    ) = room_bind(record).map_err(|error| error.to_string())?;
     statement
         .execute(params![
             platform,
@@ -314,8 +352,40 @@ fn room_in_tx(statement: &mut Statement<'_>, record: &RoomRecord) -> Result<(), 
             unread,
             last_activity_ts,
             last_message_id,
+            avatar_json,
         ])
         .map_err(|error| format!("store room write failed: {error}"))?;
+    Ok(())
+}
+
+fn contact_in_tx(
+    statement: &mut Statement<'_>,
+    platform: Platform,
+    owner: &RoomId,
+    full_name: Option<&str>,
+    push_name: Option<&str>,
+) -> Result<(), String> {
+    statement
+        .execute(params![
+            platform.as_str(),
+            owner.as_str(),
+            full_name.unwrap_or(""),
+            push_name.unwrap_or(""),
+        ])
+        .map_err(|error| format!("store contact write failed: {error}"))?;
+    Ok(())
+}
+
+fn avatar_in_tx(
+    statement: &mut Statement<'_>,
+    platform: Platform,
+    owner: &RoomId,
+    avatar: Option<&AvatarRef>,
+) -> Result<(), String> {
+    let json = avatar_json(avatar).map_err(|error| error.to_string())?;
+    statement
+        .execute(params![platform.as_str(), owner.as_str(), json])
+        .map_err(|error| format!("store avatar write failed: {error}"))?;
     Ok(())
 }
 
@@ -350,6 +420,11 @@ fn purge_in_tx(tx: &rusqlite::Transaction<'_>, platform: Platform) -> Result<(),
     .map_err(|error| format!("store purge failed: {error}"))?;
     tx.execute(
         "DELETE FROM rooms WHERE platform = ?1",
+        params![platform.as_str()],
+    )
+    .map_err(|error| format!("store purge failed: {error}"))?;
+    tx.execute(
+        "DELETE FROM contacts WHERE platform = ?1",
         params![platform.as_str()],
     )
     .map_err(|error| format!("store purge failed: {error}"))?;

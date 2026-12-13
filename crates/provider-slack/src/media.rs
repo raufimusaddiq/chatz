@@ -5,8 +5,8 @@
 //! lands in a URL, a log or an error.
 
 use chat_core::{
-    MediaError, MediaFetcher, MediaKind, MediaRef, MediaSource, MediaVariant, MessageId, Platform,
-    RoomId,
+    AvatarRef, MAX_AVATAR_BYTES, MediaError, MediaFetcher, MediaKind, MediaRef, MediaSource,
+    MediaVariant, MessageId, Platform, RoomId, url_path_version,
 };
 use slack_morphism::prelude::*;
 
@@ -89,8 +89,88 @@ fn kind_of(mime: Option<&str>, filetype: Option<&str>) -> MediaKind {
     }
 }
 
-/// Downloads Slack `url_private` files. The bearer token is only ever placed in
-/// an `Authorization` header: never in the URL, a log line or an error string.
+/// Picks an avatar URL from a `SlackIcon` preferring `48`, then `72`/`68`, then any
+/// smallest size >= 48, then any available image or `image_original`.
+pub fn pick_icon_url(icon: &SlackIcon) -> Option<&str> {
+    if let Some(images) = icon.images.as_ref() {
+        for preferred in [48_u32, 72, 68, 88, 102] {
+            if let Some((_, url)) = images
+                .resolutions
+                .iter()
+                .find(|(size, url)| *size == preferred && url.starts_with("https://"))
+            {
+                return Some(url.as_str());
+            }
+        }
+        if let Some((_, url)) = images
+            .resolutions
+            .iter()
+            .filter(|(size, url)| *size >= 48 && url.starts_with("https://"))
+            .min_by_key(|(size, _)| *size)
+        {
+            return Some(url.as_str());
+        }
+        if let Some((_, url)) = images
+            .resolutions
+            .iter()
+            .find(|(_, url)| url.starts_with("https://"))
+        {
+            return Some(url.as_str());
+        }
+    }
+    icon.image_original
+        .as_deref()
+        .filter(|url| url.starts_with("https://"))
+}
+
+fn avatar_from_icon(
+    owner: RoomId,
+    version_hint: Option<&str>,
+    icon: Option<&SlackIcon>,
+) -> Option<AvatarRef> {
+    let url = pick_icon_url(icon?)?;
+    let version = version_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| url_path_version(url), str::to_owned);
+    Some(AvatarRef {
+        platform: Platform::Slack,
+        owner,
+        version,
+        url: Some(url.to_owned()),
+    })
+}
+
+/// Extracts a Slack user's avatar from their `SlackUserProfile`.
+pub fn user_profile_avatar(user_id: &str, profile: &SlackUserProfile) -> Option<AvatarRef> {
+    if user_id.is_empty() {
+        return None;
+    }
+    let hint = profile
+        .avatar_hash
+        .as_ref()
+        .map(|hash| hash.0.as_str());
+    avatar_from_icon(RoomId::new(user_id.to_owned()), hint, profile.icon.as_ref())
+}
+
+/// Extracts a Slack user's avatar from a `users.info` `SlackUser` payload.
+pub fn user_avatar(user: &SlackUser) -> Option<AvatarRef> {
+    user_profile_avatar(&user.id.0, user.profile.as_ref()?)
+}
+
+/// Extracts a Slack workspace icon for a channel `RoomId` from `team.info`.
+pub fn team_avatar(room_id: RoomId, team: &SlackTeamInfo) -> Option<AvatarRef> {
+    avatar_from_icon(room_id, None, team.icon.as_ref())
+}
+
+/// Returns true only when sending the bearer token to `url` is safe.
+pub fn should_send_bearer(url: &str, token: &str) -> bool {
+    !token.is_empty() && slack_url_allowed(url)
+}
+
+/// Downloads Slack `url_private` files and workspace/user avatars. The bearer
+/// token is only ever placed in an `Authorization` header for allowlisted Slack
+/// hosts: never in the URL, a log line or an error string.
 pub struct SlackFetcher {
     token: String,
 }
@@ -120,26 +200,38 @@ impl MediaFetcher for SlackFetcher {
         progress: &mut dyn FnMut(u64, u64),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, MediaError> {
-        if variant != MediaVariant::Full {
-            return Err(MediaError::Failed(String::from(
-                "Slack only exposes the full file",
-            )));
-        }
         if cancelled() {
             return Err(MediaError::Failed(String::from("cancelled")));
         }
         let MediaSource::Url { url } = &media.source else {
             return Err(MediaError::Failed(String::from(
-                "Slack media has no private URL",
+                "Slack media has no URL",
             )));
         };
-        // The header is only added after the URL passes the host allowlist.
-        if !slack_url_allowed(url) {
-            return Err(MediaError::Failed(String::from(
-                "Slack URL host is not allowlisted",
-            )));
-        }
-        let cap = media.kind.max_download_bytes();
+        let (send_auth, cap) = match variant {
+            MediaVariant::Full => {
+                // The header is only added after the URL passes the host allowlist.
+                if !slack_url_allowed(url) {
+                    return Err(MediaError::Failed(String::from(
+                        "Slack URL host is not allowlisted",
+                    )));
+                }
+                (true, media.kind.max_download_bytes())
+            }
+            MediaVariant::Avatar => {
+                if !url.starts_with("https://") {
+                    return Err(MediaError::Failed(String::from(
+                        "Slack avatar URL must use https",
+                    )));
+                }
+                (should_send_bearer(url, &self.token), MAX_AVATAR_BYTES)
+            }
+            MediaVariant::Thumb => {
+                return Err(MediaError::Failed(String::from(
+                    "Slack only exposes the full file",
+                )));
+            }
+        };
         if media.size_bytes.is_some_and(|size| size > cap) {
             return Err(MediaError::TooLarge { kind: media.kind });
         }
@@ -151,15 +243,33 @@ impl MediaFetcher for SlackFetcher {
             .max_redirects_will_error(false)
             .build()
             .into();
-        let response = agent
-            .get(url)
-            .header("Authorization", format!("Bearer {}", self.token))
+        let request = agent.get(url);
+        let request = if send_auth {
+            request.header("Authorization", format!("Bearer {}", self.token))
+        } else {
+            request
+        };
+        let response = request
             .call()
             .map_err(|error| MediaError::Failed(describe(error)))?;
         if !response.status().is_success() {
             return Err(MediaError::Failed(format!(
                 "Slack media HTTP {}",
                 response.status().as_u16()
+            )));
+        }
+        if variant == MediaVariant::Avatar
+            && let Some(mime) = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            && !mime.is_empty()
+            && !mime.starts_with("image/")
+            && mime != "application/octet-stream"
+        {
+            return Err(MediaError::Failed(format!(
+                "Slack avatar unexpected content type: {mime}"
             )));
         }
         let mut reader = response.into_body().into_reader();

@@ -242,6 +242,10 @@ pub struct UnifiedMessage {
     /// contact push name). Never a raw JID in the UI; `None` when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_name: Option<String>,
+    /// T-47: stable sender identifier (user peer id / JID / Slack user id)
+    /// used to look up the sender's avatar. `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_id: Option<RoomId>,
     /// T-29 review round 2: the offline threading id (otid) an own-message
     /// echo carries, when the provider exposes one. The sidecar stamps it on
     /// BOTH the ack and the echo, so the app correlates a send with its real
@@ -274,6 +278,7 @@ impl UnifiedMessage {
             timestamp,
             is_from_me,
             sender_name: None,
+            sender_id: None,
             otid: None,
             content,
             status: MessageStatus::Sending,
@@ -292,6 +297,7 @@ impl UnifiedMessage {
         timestamp: i64,
         is_from_me: bool,
         sender_name: Option<String>,
+        sender_id: Option<RoomId>,
         content: MessageContent,
         status: MessageStatus,
         media: Option<MediaRef>,
@@ -303,6 +309,7 @@ impl UnifiedMessage {
             timestamp,
             is_from_me,
             sender_name,
+            sender_id,
             otid: None,
             content,
             status,
@@ -332,6 +339,11 @@ impl UnifiedMessage {
 
     pub fn sender_name(&self) -> Option<&str> {
         self.sender_name.as_deref()
+    }
+
+    /// T-47: provider-scoped sender identifier for avatar lookup.
+    pub fn sender_id(&self) -> Option<&RoomId> {
+        self.sender_id.as_ref()
     }
 
     /// T-29 review round 2: the otid of an own-message echo, when the provider
@@ -374,6 +386,14 @@ impl UnifiedMessage {
         }
     }
 
+    /// T-47: set the sender id for avatar lookup. `None` keeps the existing
+    /// value.
+    pub fn set_sender_id(&mut self, sender_id: Option<RoomId>) {
+        if sender_id.is_some() {
+            self.sender_id = sender_id;
+        }
+    }
+
     /// L2: only payload fields follow a re-delivered event; status is never
     /// overwritten here, so it can only move through `advance_status`.
     pub(crate) fn refresh_content(
@@ -381,12 +401,16 @@ impl UnifiedMessage {
         content: MessageContent,
         timestamp: i64,
         sender_name: Option<String>,
+        sender_id: Option<RoomId>,
     ) {
         self.content = content;
         self.timestamp = timestamp;
         // A later delivery may resolve a better name; never erase one.
         if sender_name.is_some() {
             self.sender_name = sender_name;
+        }
+        if sender_id.is_some() {
+            self.sender_id = sender_id;
         }
     }
 

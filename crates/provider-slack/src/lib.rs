@@ -20,7 +20,9 @@ mod morphism;
 mod oauth;
 
 pub use app::{SlackAppConfig, SlackAppError, SlackCredSource, slack_cred_source};
-pub use morphism::{MorphismTransport, classify_socket_error};
+pub use morphism::{
+    MorphismTransport, classify_socket_error, dm_partner_avatar, event_message, history_message,
+};
 pub use oauth::{
     CALLBACK_READ_TIMEOUT, LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, RELAY_REDIRECT_URI,
     RedirectMode, StoredTokens, callback_counts, default_redirect_mode, delete_tokens,
@@ -31,12 +33,12 @@ pub use oauth::{
 };
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chat_core::{
-    AuthState, ChatProvider, ConnectedToken, CoreError, MessageId, Platform, ProviderEvent, Room,
-    RoomId, UnifiedMessage,
+    AuthState, AvatarRef, ChatProvider, ConnectedToken, CoreError, MediaError, MediaFetcher,
+    MediaRef, MediaVariant, MessageId, Platform, ProviderEvent, Room, RoomId, UnifiedMessage,
 };
 use tokio::sync::mpsc;
 
@@ -396,15 +398,78 @@ pub enum SlackCommand {
     SignOut,
 }
 
+/// Late-bound `MediaFetcher` populated once the Slack OAuth/bot token connects.
+#[derive(Clone, Default)]
+pub struct SlackFetcherHandle {
+    token: Arc<Mutex<Option<String>>>,
+}
+
+impl SlackFetcherHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn set_token(&self, token: Option<String>) {
+        if let Ok(mut guard) = self.token.lock() {
+            *guard = token;
+        }
+    }
+}
+
+impl std::fmt::Debug for SlackFetcherHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackFetcherHandle")
+            .field(
+                "ready",
+                &self.token.lock().map(|guard| guard.is_some()).unwrap_or(false),
+            )
+            .finish()
+    }
+}
+
+impl MediaFetcher for SlackFetcherHandle {
+    fn fetch(
+        &self,
+        media: &MediaRef,
+        variant: MediaVariant,
+        destination: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, MediaError> {
+        let token = self
+            .token
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| MediaError::Failed(String::from("Slack client is not ready yet")))?;
+        media::SlackFetcher::new(token).fetch(media, variant, destination, progress, cancelled)
+    }
+}
+
 /// UI-side handle. Cheap to clone; all calls enqueue on the bounded channel.
 #[derive(Debug, Clone)]
 pub struct SlackProvider {
     commands: mpsc::Sender<SlackCommand>,
+    fetcher: SlackFetcherHandle,
 }
 
 impl SlackProvider {
     pub fn new(commands: mpsc::Sender<SlackCommand>) -> Self {
-        Self { commands }
+        Self {
+            commands,
+            fetcher: SlackFetcherHandle::new(),
+        }
+    }
+
+    pub fn with_fetcher(
+        commands: mpsc::Sender<SlackCommand>,
+        fetcher: SlackFetcherHandle,
+    ) -> Self {
+        Self { commands, fetcher }
+    }
+
+    pub fn fetcher(&self) -> Arc<dyn MediaFetcher> {
+        Arc::new(self.fetcher.clone())
     }
 
     pub fn fetch_history(
@@ -525,6 +590,10 @@ pub trait SlackTransport {
     async fn mark_read(&mut self, _room: &RoomId) -> Result<(), SlackError> {
         Ok(())
     }
+
+    async fn take_avatars(&mut self) -> Vec<AvatarRef> {
+        Vec::new()
+    }
 }
 
 /// Why a connected session ended.
@@ -542,8 +611,19 @@ pub enum SessionEnd {
 pub async fn run(
     app: SlackAppConfig,
     events: mpsc::Sender<ProviderEvent>,
+    commands: mpsc::Receiver<SlackCommand>,
+    wake: Wake,
+) -> Result<(), SlackError> {
+    run_with_fetcher(app, events, commands, wake, SlackFetcherHandle::new()).await
+}
+
+/// Variant of [`run`] that populates a [`SlackFetcherHandle`] once authenticated.
+pub async fn run_with_fetcher(
+    app: SlackAppConfig,
+    events: mpsc::Sender<ProviderEvent>,
     mut commands: mpsc::Receiver<SlackCommand>,
     wake: Wake,
+    fetcher: SlackFetcherHandle,
 ) -> Result<(), SlackError> {
     let tokens_path = app.tokens_path();
     loop {
@@ -556,17 +636,23 @@ pub async fn run(
         };
         let token = runtime_token().or_else(|| stored.map(|tokens| tokens.access_token));
         if let Some(token) = token {
+            fetcher.set_token(Some(token.clone()));
             let config = SlackConfig {
                 token,
                 app_token: app.app_token.clone(),
             };
             let transport = MorphismTransport::new(&config)?;
             match run_with(config, transport, events.clone(), &mut commands, wake.clone()).await {
-                Ok(SessionEnd::Closed) => return Ok(()),
+                Ok(SessionEnd::Closed) => {
+                    fetcher.set_token(None);
+                    return Ok(());
+                }
                 Ok(SessionEnd::SignedOut) => {
+                    fetcher.set_token(None);
                     let _ = delete_tokens(&tokens_path);
                 }
                 Err(error) if error.class() == SlackErrorClass::Fatal => {
+                    fetcher.set_token(None);
                     // A revoked/expired token must not trap the user on an
                     // error screen: drop it and go back to sign-in.
                     let _ = delete_tokens(&tokens_path);
@@ -578,9 +664,13 @@ pub async fn run(
                     )
                     .await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    fetcher.set_token(None);
+                    return Err(error);
+                }
             }
         } else {
+            fetcher.set_token(None);
             let _ = emit_auth(
                 &events,
                 &wake,
@@ -800,6 +890,7 @@ pub async fn run_with<T: SlackTransport>(
                             }
                             rows = rows.saturating_add(1);
                         }
+                        announce_avatars(&mut transport, &events, &wake).await;
                         rows
                     }
                     Err(_) => 0,
@@ -833,6 +924,7 @@ pub async fn run_with<T: SlackTransport>(
             Step::Command(None) => return Ok(SessionEnd::Closed),
             Step::Message(Ok(Some(message))) => {
                 let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
+                announce_avatars(&mut transport, &events, &wake).await;
             }
             Step::Message(Ok(None)) => return Ok(SessionEnd::Closed),
             // A dropped socket moves the slot to Disconnected, then reconnects
@@ -974,6 +1066,29 @@ async fn announce_rooms<T: SlackTransport>(
             if !emit(events, wake, ProviderEvent::RoomUpserted { room }).await {
                 return;
             }
+        }
+        announce_avatars(transport, events, wake).await;
+    }
+}
+
+async fn announce_avatars<T: SlackTransport>(
+    transport: &mut T,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+) {
+    for avatar in transport.take_avatars().await {
+        if !emit(
+            events,
+            wake,
+            ProviderEvent::AvatarUpserted {
+                platform: Platform::Slack,
+                owner: avatar.owner.clone(),
+                avatar: Some(avatar),
+            },
+        )
+        .await
+        {
+            return;
         }
     }
 }

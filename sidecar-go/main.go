@@ -17,7 +17,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,34 +115,44 @@ type sidecarCommand struct {
 	FileSHA256    string  `json:"file_sha256,omitempty"`
 	FileLength    uint64  `json:"file_length,omitempty"`
 	MediaType     string  `json:"media_type,omitempty"`
+	Owner         string  `json:"owner,omitempty"`
 	// T-33: seed the chat list from app-state contacts when the local store is
 	// (almost) empty.
 	SeedContacts bool `json:"seed_contacts,omitempty"`
 }
 
+type avatarRef struct {
+	Platform string  `json:"platform"`
+	Owner    string  `json:"owner"`
+	Version  string  `json:"version"`
+	URL      *string `json:"url,omitempty"`
+}
+
 type providerEvent struct {
-	Type      string   `json:"type"`
-	Platform  string   `json:"platform,omitempty"`
-	State     string   `json:"state,omitempty"`
-	Detail    *string  `json:"detail,omitempty"`
-	Room      *room    `json:"room,omitempty"`
-	Message   *message `json:"message,omitempty"`
-	RoomID    string   `json:"room_id,omitempty"`
-	ReqID     string   `json:"req_id,omitempty"`
-	Otid      string   `json:"otid,omitempty"`
-	MessageID string   `json:"message_id,omitempty"`
-	Status    string   `json:"status,omitempty"`
-	IsTyping  *bool    `json:"is_typing,omitempty"`
-	Name      *string  `json:"name,omitempty"`
-	Rows      uint32   `json:"rows,omitempty"`
-	Cookies   string   `json:"cookies,omitempty"`
-	FlowID    string   `json:"flow_id,omitempty"`
-	Phase     string   `json:"phase,omitempty"`
-	Done      uint32   `json:"done,omitempty"`
-	Total     *uint32  `json:"total,omitempty"`
-	Text      *string  `json:"text,omitempty"`
-	FullName  *string  `json:"full_name,omitempty"`
-	PushName  *string  `json:"push_name,omitempty"`
+	Type      string     `json:"type"`
+	Platform  string     `json:"platform,omitempty"`
+	State     string     `json:"state,omitempty"`
+	Detail    *string    `json:"detail,omitempty"`
+	Room      *room      `json:"room,omitempty"`
+	Message   *message   `json:"message,omitempty"`
+	RoomID    string     `json:"room_id,omitempty"`
+	ReqID     string     `json:"req_id,omitempty"`
+	Otid      string     `json:"otid,omitempty"`
+	MessageID string     `json:"message_id,omitempty"`
+	Status    string     `json:"status,omitempty"`
+	IsTyping  *bool      `json:"is_typing,omitempty"`
+	Name      *string    `json:"name,omitempty"`
+	Rows      uint32     `json:"rows,omitempty"`
+	Cookies   string     `json:"cookies,omitempty"`
+	FlowID    string     `json:"flow_id,omitempty"`
+	Phase     string     `json:"phase,omitempty"`
+	Done      uint32     `json:"done,omitempty"`
+	Total     *uint32    `json:"total,omitempty"`
+	Text      *string    `json:"text,omitempty"`
+	FullName  *string    `json:"full_name,omitempty"`
+	PushName  *string    `json:"push_name,omitempty"`
+	Owner     string     `json:"owner,omitempty"`
+	Avatar    *avatarRef `json:"avatar,omitempty"`
 }
 
 type room struct {
@@ -156,6 +168,7 @@ type message struct {
 	Timestamp  int64     `json:"timestamp"`
 	IsFromMe   bool      `json:"is_from_me"`
 	SenderName string    `json:"sender_name,omitempty"`
+	SenderID   string    `json:"sender_id,omitempty"`
 	Content    any       `json:"content"`
 	Status     string    `json:"status"`
 	Media      *mediaRef `json:"media,omitempty"`
@@ -600,18 +613,69 @@ func (s *sidecarServer) handleInstagramEvent(platform string, raw any) {
 		if thread == nil {
 			continue
 		}
+		threadID := strconv.FormatInt(thread.ThreadKey, 10)
 		name := thread.ThreadName
 		if name == "" {
-			name = strconv.FormatInt(thread.ThreadKey, 10)
+			name = threadID
 		}
 		emit(providerEvent{
 			Type: "room_upserted",
 			Room: &room{
-				ID:       strconv.FormatInt(thread.ThreadKey, 10),
+				ID:       threadID,
 				Platform: platform,
 				Name:     name,
 			},
 		})
+		if pic := firstNonEmpty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback); pic != "" {
+			emitAvatarURL(platform, threadID, pic)
+		}
+	}
+	for _, thread := range tbl.LSUpdateOrInsertThread {
+		if thread == nil {
+			continue
+		}
+		threadID := strconv.FormatInt(thread.ThreadKey, 10)
+		if pic := firstNonEmpty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback); pic != "" {
+			emitAvatarURL(platform, threadID, pic)
+		}
+	}
+	for _, img := range tbl.LSSetThreadImageURL {
+		if img == nil {
+			continue
+		}
+		threadID := strconv.FormatInt(img.ThreadKey, 10)
+		if pic := firstNonEmpty(img.ImageURL, img.ImageFallbackURL); pic != "" {
+			emitAvatarURL(platform, threadID, pic)
+		}
+	}
+	for _, cleared := range tbl.LSClearLocalThreadPictureUrl {
+		if cleared == nil {
+			continue
+		}
+		emit(providerEvent{
+			Type:     "avatar_upserted",
+			Platform: platform,
+			Owner:    strconv.FormatInt(cleared.ThreadKey, 10),
+			Avatar:   nil,
+		})
+	}
+	for _, contact := range tbl.LSDeleteThenInsertContact {
+		if contact == nil {
+			continue
+		}
+		ownerID := strconv.FormatInt(contact.Id, 10)
+		if pic := firstNonEmpty(contact.ProfilePictureUrl, contact.ProfilePictureFallbackUrl, contact.ProfilePictureLargeUrl); pic != "" {
+			emitAvatarURL(platform, ownerID, pic)
+		}
+	}
+	for _, contact := range tbl.LSVerifyContactRowExists {
+		if contact == nil {
+			continue
+		}
+		ownerID := strconv.FormatInt(contact.ContactId, 10)
+		if pic := firstNonEmpty(contact.ProfilePictureUrl, contact.ProfilePictureFallbackUrl); pic != "" {
+			emitAvatarURL(platform, ownerID, pic)
+		}
 	}
 	for _, msg := range tbl.LSInsertMessage {
 		if msg == nil {
@@ -654,6 +718,10 @@ func (s *sidecarServer) emitInstagramMessage(
 	if fromMe {
 		status = "sent"
 	}
+	var senderStr string
+	if !fromMe && senderID != 0 {
+		senderStr = strconv.FormatInt(senderID, 10)
+	}
 	emit(providerEvent{
 		Type: "message_received",
 		Message: &message{
@@ -662,6 +730,7 @@ func (s *sidecarServer) emitInstagramMessage(
 			ID:        messageID,
 			Timestamp: timestampMS,
 			IsFromMe:  fromMe,
+			SenderID:  senderStr,
 			Content:   content,
 			Status:    status,
 			Otid:      otid,
@@ -800,6 +869,8 @@ func (s *sidecarServer) handleEvent(raw any) {
 		s.rememberPushName(evt)
 	case *events.GroupInfo:
 		s.handleGroupInfo(evt)
+	case *events.Picture:
+		s.handlePictureUpdate(evt)
 	case *events.Disconnected:
 		emitAuth("disconnected", stringPtr("socket disconnected"))
 	case *events.LoggedOut:
@@ -853,9 +924,114 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 			Timestamp:  evt.Info.Timestamp.UnixMilli(),
 			IsFromMe:   evt.Info.IsFromMe,
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
+			SenderID:   whatsappSenderID(evt.Info.Sender, evt.Info.IsFromMe),
 			Content:    content,
 			Status:     status,
 			Media:      mediaOf(evt.Message, platformWhatsApp, chat, string(evt.Info.ID)),
+		},
+	})
+}
+
+func urlPathVersion(raw string) string {
+	path := raw
+	if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+		path = raw[:idx]
+	}
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:8])
+}
+
+func emitAvatarURL(platform, owner, rawURL string) {
+	if owner == "" || !strings.HasPrefix(rawURL, "https://") {
+		return
+	}
+	urlCopy := rawURL
+	emit(providerEvent{
+		Type:     "avatar_upserted",
+		Platform: platform,
+		Owner:    owner,
+		Avatar: &avatarRef{
+			Platform: platform,
+			Owner:    owner,
+			Version:  urlPathVersion(rawURL),
+			URL:      &urlCopy,
+		},
+	})
+}
+
+func whatsappSenderID(sender types.JID, isFromMe bool) string {
+	if isFromMe || sender.IsEmpty() {
+		return ""
+	}
+	return sender.ToNonAD().String()
+}
+
+func (s *sidecarServer) handlePictureUpdate(evt *events.Picture) {
+	if evt == nil || evt.JID.IsEmpty() {
+		return
+	}
+	jid := evt.JID.ToNonAD()
+	if evt.Remove {
+		emit(providerEvent{
+			Type:     "avatar_upserted",
+			Platform: platformWhatsApp,
+			Owner:    jid.String(),
+			Avatar:   nil,
+		})
+		return
+	}
+	go s.fetchWhatsAppAvatar(jid)
+}
+
+func (s *sidecarServer) fetchAvatar(cmd sidecarCommand) {
+	if isMetaPlatform(s.activePlatform()) || cmd.Owner == "" {
+		return
+	}
+	jid, err := types.ParseJID(cmd.Owner)
+	if err != nil || jid.IsEmpty() {
+		return
+	}
+	s.fetchWhatsAppAvatar(jid.ToNonAD())
+}
+
+func (s *sidecarServer) fetchWhatsAppAvatar(jid types.JID) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil || jid.IsEmpty() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	info, err := client.GetProfilePictureInfo(ctx, jid, &whatsmeow.GetProfilePictureParams{
+		Preview: true,
+	})
+	if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
+		emit(providerEvent{
+			Type:     "avatar_upserted",
+			Platform: platformWhatsApp,
+			Owner:    jid.String(),
+			Avatar:   nil,
+		})
+		return
+	}
+	if err != nil || info == nil || !strings.HasPrefix(info.URL, "https://") {
+		return
+	}
+	version := info.ID
+	if version == "" {
+		version = urlPathVersion(info.URL)
+	}
+	urlCopy := info.URL
+	emit(providerEvent{
+		Type:     "avatar_upserted",
+		Platform: platformWhatsApp,
+		Owner:    jid.String(),
+		Avatar: &avatarRef{
+			Platform: platformWhatsApp,
+			Owner:    jid.String(),
+			Version:  version,
+			URL:      &urlCopy,
 		},
 	})
 }
@@ -1437,6 +1613,7 @@ func (s *sidecarServer) emitHistoryMessage(chatJID types.JID, webMsg *waWeb.WebM
 			Timestamp:  evt.Info.Timestamp.UnixMilli(),
 			IsFromMe:   evt.Info.IsFromMe,
 			SenderName: s.senderName(evt.Info.Sender, evt.Info.PushName, evt.Info.IsFromMe),
+			SenderID:   whatsappSenderID(evt.Info.Sender, evt.Info.IsFromMe),
 			Content:    contentOf(evt.Message),
 			Status:     status,
 			Media:      mediaOf(evt.Message, platformWhatsApp, chatJID.String(), string(evt.Info.ID)),
@@ -1944,6 +2121,8 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 		return false
 	case "download_media":
 		server.downloadMedia(cmd)
+	case "fetch_avatar":
+		go server.fetchAvatar(cmd)
 	default:
 		logger.Warnf("unknown command %q", cmd.Cmd)
 	}

@@ -8,6 +8,7 @@
 
 use rusqlite::{Connection, params};
 
+use crate::avatar::AvatarRef;
 use crate::model::{MessageContent, MessageId, MessageStatus, PeerKind, Platform, RoomId, UnifiedMessage};
 use crate::provider::CoreError;
 
@@ -19,6 +20,7 @@ CREATE TABLE IF NOT EXISTS messages (
     ts INTEGER NOT NULL,
     is_from_me INTEGER NOT NULL,
     sender_name TEXT NOT NULL DEFAULT '',
+    sender_id TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL DEFAULT '',
     content_json TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -40,7 +42,17 @@ CREATE TABLE IF NOT EXISTS rooms (
     unread INTEGER NOT NULL DEFAULT 0,
     last_activity_ts INTEGER NOT NULL DEFAULT 0,
     last_message_id TEXT NOT NULL DEFAULT '',
+    avatar_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, room_id)
+);
+-- T-47: persisted contact/sender names and avatars, restored on startup.
+CREATE TABLE IF NOT EXISTS contacts (
+    platform TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    full_name TEXT NOT NULL DEFAULT '',
+    push_name TEXT NOT NULL DEFAULT '',
+    avatar_json TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, owner_id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body);
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
@@ -61,8 +73,8 @@ END;
 //   sent         -> delivered/read only
 //   delivered    -> read only
 pub(crate) const UPSERT_SQL: &str = r#"
-INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, body, content_json, status, media_json)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, sender_id, body, content_json, status, media_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
 ON CONFLICT(platform, room_id, id) DO UPDATE SET
     -- T-36: newness guard — an older write does not roll the row back; only
     -- an equal-or-newer ts replaces the payload. Mirrors
@@ -72,6 +84,10 @@ ON CONFLICT(platform, room_id, id) DO UPDATE SET
     sender_name = CASE
         WHEN excluded.ts >= messages.ts AND excluded.sender_name <> '' THEN excluded.sender_name
         ELSE messages.sender_name
+    END,
+    sender_id = CASE
+        WHEN excluded.ts >= messages.ts AND excluded.sender_id <> '' THEN excluded.sender_id
+        ELSE messages.sender_id
     END,
     body = CASE WHEN excluded.ts >= messages.ts THEN excluded.body ELSE messages.body END,
     content_json = CASE WHEN excluded.ts >= messages.ts THEN excluded.content_json ELSE messages.content_json END,
@@ -116,7 +132,7 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
 "#;
 
 const LATEST_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
 ORDER BY ts DESC, id DESC
@@ -124,7 +140,7 @@ LIMIT ?3
 "#;
 
 const BEFORE_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id < ?4))
@@ -133,7 +149,7 @@ LIMIT ?5
 "#;
 
 const AFTER_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts > ?3 OR (ts = ?3 AND id > ?4))
@@ -142,7 +158,7 @@ LIMIT ?5
 "#;
 
 const AT_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id <= ?4))
@@ -151,7 +167,7 @@ LIMIT ?5
 "#;
 
 const SEARCH_SQL: &str = r#"
-SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.content_json, m.status, m.media_json
+SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json
 FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 WHERE messages_fts MATCH ?1
@@ -163,8 +179,8 @@ LIMIT ?2 OFFSET ?3
 /// apply it per room record; a later job always wins, so provider updates
 /// override stored rows (rooms_merge_provider_wins_newer).
 pub(crate) const ROOMS_UPSERT_SQL: &str = r#"
-INSERT INTO rooms (platform, room_id, name, peer_kind, pinned, archived, mute_until, unread, last_activity_ts, last_message_id)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+INSERT INTO rooms (platform, room_id, name, peer_kind, pinned, archived, mute_until, unread, last_activity_ts, last_message_id, avatar_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
 ON CONFLICT(platform, room_id) DO UPDATE SET
     name = excluded.name,
     peer_kind = excluded.peer_kind,
@@ -173,15 +189,40 @@ ON CONFLICT(platform, room_id) DO UPDATE SET
     mute_until = excluded.mute_until,
     unread = excluded.unread,
     last_activity_ts = excluded.last_activity_ts,
-    last_message_id = excluded.last_message_id
+    last_message_id = excluded.last_message_id,
+    avatar_json = excluded.avatar_json
+"#;
+
+/// T-47: contact/sender name upsert; keeps existing avatar_json and non-empty
+/// full/push names separate.
+pub(crate) const CONTACTS_NAME_UPSERT_SQL: &str = r#"
+INSERT INTO contacts (platform, owner_id, full_name, push_name, avatar_json)
+VALUES (?1, ?2, ?3, ?4, '')
+ON CONFLICT(platform, owner_id) DO UPDATE SET
+    full_name = CASE WHEN excluded.full_name <> '' THEN excluded.full_name ELSE contacts.full_name END,
+    push_name = CASE WHEN excluded.push_name <> '' THEN excluded.push_name ELSE contacts.push_name END
+"#;
+
+/// T-47: contact/sender avatar upsert; preserves existing names while allowing
+/// explicit removal (`avatar_json = ''`).
+pub(crate) const CONTACTS_AVATAR_UPSERT_SQL: &str = r#"
+INSERT INTO contacts (platform, owner_id, full_name, push_name, avatar_json)
+VALUES (?1, ?2, '', '', ?3)
+ON CONFLICT(platform, owner_id) DO UPDATE SET
+    avatar_json = excluded.avatar_json
+"#;
+
+const LOAD_CONTACTS_SQL: &str = r#"
+SELECT platform, owner_id, full_name, push_name, avatar_json
+FROM contacts
 "#;
 
 /// T-36: startup hydration — every stored room plus its newest message,
 /// looked up by primary key (one indexed query, never a full scan).
 const LOAD_ROOMS_SQL: &str = r#"
 SELECT r.platform, r.room_id, r.name, r.peer_kind, r.pinned, r.archived, r.mute_until, r.unread,
-       r.last_activity_ts, r.last_message_id,
-       m.id, m.ts, m.is_from_me, m.sender_name, m.content_json, m.status, m.media_json
+       r.last_activity_ts, r.last_message_id, r.avatar_json,
+       m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json
 FROM rooms r
 LEFT JOIN messages m
   ON m.platform = r.platform AND m.room_id = r.room_id AND m.id = r.last_message_id
@@ -220,6 +261,7 @@ pub struct RoomRecord {
     pub unread: u32,
     pub last_activity_ts: i64,
     pub last_message_id: Option<MessageId>,
+    pub avatar: Option<AvatarRef>,
 }
 
 /// One room restored at startup: its stored row plus the room's newest
@@ -228,6 +270,16 @@ pub struct RoomRecord {
 pub struct RestoredRoom {
     pub record: RoomRecord,
     pub latest: Option<UnifiedMessage>,
+}
+
+/// One contact/sender restored at startup from the contacts table (T-47).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredContact {
+    pub platform: Platform,
+    pub owner: RoomId,
+    pub full_name: Option<String>,
+    pub push_name: Option<String>,
+    pub avatar: Option<AvatarRef>,
 }
 
 /// Largest page the search UI may request. Mirrors `50n` in spec/LAWS.bend.
@@ -377,6 +429,7 @@ impl Store {
                     message.timestamp(),
                     is_from_me,
                     message.sender_name().unwrap_or(""),
+                    message.sender_id().map_or("", RoomId::as_str),
                     message.content().search_text(),
                     content_json,
                     message.status().as_str(),
@@ -417,6 +470,11 @@ impl Store {
             .map_err(store_err)?;
         tx.execute(
             "DELETE FROM rooms WHERE platform = ?1",
+            params![platform.as_str()],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM contacts WHERE platform = ?1",
             params![platform.as_str()],
         )
         .map_err(store_err)?;
@@ -463,7 +521,8 @@ impl Store {
             unread,
             last_activity_ts,
             last_message_id,
-        ) = room_bind(record);
+            avatar_json,
+        ) = room_bind(record)?;
         self.conn
             .execute(
                 ROOMS_UPSERT_SQL,
@@ -478,10 +537,94 @@ impl Store {
                     unread,
                     last_activity_ts,
                     last_message_id,
+                    avatar_json,
                 ],
             )
             .map_err(store_err)?;
         Ok(())
+    }
+
+    /// T-47: writes one contact/sender name record through the reader
+    /// connection (synchronous fallback).
+    pub fn upsert_contact(
+        &self,
+        platform: Platform,
+        owner: &RoomId,
+        full_name: Option<&str>,
+        push_name: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                CONTACTS_NAME_UPSERT_SQL,
+                params![
+                    platform.as_str(),
+                    owner.as_str(),
+                    full_name.unwrap_or(""),
+                    push_name.unwrap_or(""),
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// T-47: writes one contact/sender avatar record through the reader
+    /// connection (synchronous fallback).
+    pub fn upsert_avatar(
+        &self,
+        platform: Platform,
+        owner: &RoomId,
+        avatar: Option<&AvatarRef>,
+    ) -> Result<(), CoreError> {
+        let json = avatar_json(avatar)?;
+        self.conn
+            .execute(
+                CONTACTS_AVATAR_UPSERT_SQL,
+                params![platform.as_str(), owner.as_str(), json],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// T-47: startup hydration — every stored contact/sender name and avatar.
+    pub fn load_contacts(&self) -> Result<Vec<RestoredContact>, CoreError> {
+        let mut statement = self
+            .conn
+            .prepare(LOAD_CONTACTS_SQL)
+            .map_err(store_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (platform, owner_id, full_name, push_name, avatar_raw) = row.map_err(store_err)?;
+            let Some(platform) = Platform::parse(&platform) else {
+                continue;
+            };
+            let avatar = if avatar_raw.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str::<AvatarRef>(&avatar_raw)
+                        .map_err(|error| CoreError::Json(error.to_string()))?,
+                )
+            };
+            out.push(RestoredContact {
+                platform,
+                owner: RoomId::new(owner_id),
+                full_name: (!full_name.is_empty()).then_some(full_name),
+                push_name: (!push_name.is_empty()).then_some(push_name),
+                avatar,
+            });
+        }
+        Ok(out)
     }
 
     /// Backfills rooms that exist only in `messages` (T-36): every open runs
@@ -521,6 +664,7 @@ impl Store {
                 unread: 0,
                 last_activity_ts: last_ts,
                 last_message_id: Some(MessageId::new(last_id)),
+                avatar: None,
             };
             self.upsert_room(&record)?;
             inserted = inserted.saturating_add(1);
@@ -908,9 +1052,23 @@ fn migrate_conn(conn: &Connection) -> Result<(), CoreError> {
         )
         .map_err(store_err)?;
     }
+    if !has_column(conn, "messages", "sender_id")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_err)?;
+    }
     if !has_column(conn, "messages", "media_json")? {
         conn.execute(
             "ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_err)?;
+    }
+    if !has_column(conn, "rooms", "avatar_json")? {
+        conn.execute(
+            "ALTER TABLE rooms ADD COLUMN avatar_json TEXT NOT NULL DEFAULT ''",
             [],
         )
         .map_err(store_err)?;
@@ -947,23 +1105,35 @@ pub(crate) fn message_json(message: &UnifiedMessage) -> Result<(String, String),
     Ok((content_json, media_json))
 }
 
+pub(crate) fn avatar_json(avatar: Option<&AvatarRef>) -> Result<String, CoreError> {
+    match avatar {
+        Some(avatar) => serde_json::to_string(avatar).map_err(|error| CoreError::Json(error.to_string())),
+        None => Ok(String::new()),
+    }
+}
+
 /// The ROOMS_UPSERT_SQL parameter tuple, shared by the batched writer and the
 /// synchronous fallback.
+#[allow(clippy::type_complexity)]
 pub(crate) fn room_bind(
     record: &RoomRecord,
-) -> (
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    u32,
-    i64,
-    String,
-) {
+) -> Result<
     (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        u32,
+        i64,
+        String,
+        String,
+    ),
+    CoreError,
+> {
+    Ok((
         record.platform.as_str().to_owned(),
         record.room_id.as_str().to_owned(),
         record.name.clone(),
@@ -977,7 +1147,8 @@ pub(crate) fn room_bind(
             .last_message_id
             .as_ref()
             .map_or_else(String::new, |id| id.as_str().to_owned()),
-    )
+        avatar_json(record.avatar.as_ref())?,
+    ))
 }
 
 /// Name resolution for a backfilled room (T-36): the stored contact/push name
@@ -1016,6 +1187,7 @@ struct StoredRow {
     timestamp: i64,
     is_from_me: bool,
     sender_name: String,
+    sender_id: String,
     content_json: String,
     status: String,
     media_json: String,
@@ -1029,9 +1201,10 @@ fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         timestamp: row.get(3)?,
         is_from_me: row.get::<_, i64>(4)? != 0,
         sender_name: row.get(5)?,
-        content_json: row.get(6)?,
-        status: row.get(7)?,
-        media_json: row.get(8)?,
+        sender_id: row.get(6)?,
+        content_json: row.get(7)?,
+        status: row.get(8)?,
+        media_json: row.get(9)?,
     })
 }
 
@@ -1052,6 +1225,11 @@ impl StoredRow {
         } else {
             Some(self.sender_name)
         };
+        let sender_id = if self.sender_id.is_empty() {
+            None
+        } else {
+            Some(RoomId::new(self.sender_id))
+        };
         let media = if self.media_json.is_empty() {
             None
         } else {
@@ -1067,6 +1245,7 @@ impl StoredRow {
             self.timestamp,
             self.is_from_me,
             sender_name,
+            sender_id,
             content,
             status,
             media,
@@ -1088,10 +1267,12 @@ struct RawRoomRow {
     unread: u32,
     last_activity_ts: i64,
     last_message_id: String,
+    avatar_json: String,
     message_id: Option<String>,
     message_ts: Option<i64>,
     message_from_me: Option<i64>,
     message_sender: Option<String>,
+    message_sender_id: Option<String>,
     message_content: Option<String>,
     message_status: Option<String>,
     message_media: Option<String>,
@@ -1109,13 +1290,15 @@ fn read_raw_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRoomRow> {
         unread: row.get(7)?,
         last_activity_ts: row.get(8)?,
         last_message_id: row.get(9)?,
-        message_id: row.get(10)?,
-        message_ts: row.get(11)?,
-        message_from_me: row.get(12)?,
-        message_sender: row.get(13)?,
-        message_content: row.get(14)?,
-        message_status: row.get(15)?,
-        message_media: row.get(16)?,
+        avatar_json: row.get(10)?,
+        message_id: row.get(11)?,
+        message_ts: row.get(12)?,
+        message_from_me: row.get(13)?,
+        message_sender: row.get(14)?,
+        message_sender_id: row.get(15)?,
+        message_content: row.get(16)?,
+        message_status: row.get(17)?,
+        message_media: row.get(18)?,
     })
 }
 
@@ -1126,6 +1309,14 @@ impl RawRoomRow {
         let peer_kind = PeerKind::parse(&self.peer_kind).ok_or_else(|| {
             CoreError::Store(format!("unknown peer kind in storage: {}", self.peer_kind))
         })?;
+        let avatar = if self.avatar_json.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_str::<AvatarRef>(&self.avatar_json)
+                    .map_err(|error| CoreError::Json(error.to_string()))?,
+            )
+        };
         let record = RoomRecord {
             platform,
             room_id: RoomId::new(self.room_id.clone()),
@@ -1138,12 +1329,14 @@ impl RawRoomRow {
             last_activity_ts: self.last_activity_ts,
             last_message_id: (!self.last_message_id.is_empty())
                 .then(|| MessageId::new(self.last_message_id.clone())),
+            avatar,
         };
         let latest = match (
             self.message_id,
             self.message_ts,
             self.message_from_me,
             self.message_sender,
+            self.message_sender_id,
             self.message_content,
             self.message_status,
             self.message_media,
@@ -1153,6 +1346,7 @@ impl RawRoomRow {
                 Some(timestamp),
                 Some(from_me),
                 Some(sender_name),
+                Some(sender_id),
                 Some(content_json),
                 Some(status),
                 Some(media_json),
@@ -1164,6 +1358,7 @@ impl RawRoomRow {
                     timestamp,
                     is_from_me: from_me != 0,
                     sender_name,
+                    sender_id,
                     content_json,
                     status,
                     media_json,

@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::auth::{can_send, next_auth};
+use crate::avatar::AvatarRef;
 use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
 use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
 use crate::provider::ConnectedToken;
@@ -369,6 +370,7 @@ pub fn room_record(app: &AppState, platform: Platform, room_id: &RoomId) -> Opti
         unread: state.unread_count(),
         last_activity_ts: last.map_or(0, |message| message.timestamp()),
         last_message_id: last.map(|message| message.id().clone()),
+        avatar: app.avatar(platform, room_id).cloned(),
     })
 }
 
@@ -970,6 +972,7 @@ impl RoomState {
                         message.content().clone(),
                         key.0,
                         message.sender_name().map(str::to_owned),
+                        message.sender_id().cloned(),
                     );
                 }
                 // L1: the incoming status is only offered to the monotonic
@@ -1086,6 +1089,7 @@ impl RoomState {
                     message.content().clone(),
                     key.0,
                     message.sender_name().map(str::to_owned),
+                    message.sender_id().cloned(),
                 );
                 existing.replace_status(message.status());
             }
@@ -1327,6 +1331,8 @@ pub struct AppState {
     /// T-33: app-state names kept apart (full, push). A later push name must
     /// never overwrite a full name.
     contacts: BTreeMap<(Platform, RoomId), (Option<String>, Option<String>)>,
+    /// T-47: current profile/room/sender photo refs keyed by `(platform, owner)`.
+    avatars: BTreeMap<(Platform, RoomId), AvatarRef>,
 }
 
 impl AppState {
@@ -1441,10 +1447,29 @@ impl AppState {
                     let key = (restored.record.platform, restored.record.room_id.clone());
                     let room = merge_restored(&restored.record, self.rooms.get(&key));
                     self.rooms.insert(key.clone(), room);
+                    if let Some(avatar) = restored.record.avatar.clone() {
+                        self.avatars.entry(key.clone()).or_insert(avatar);
+                    }
                     self.room_states
                         .entry(key)
                         .or_default()
                         .restore(&restored.record, restored.latest);
+                }
+                false
+            }
+            AppAction::ContactsRestored { contacts } => {
+                for restored in contacts {
+                    let key = (restored.platform, restored.owner);
+                    let entry = self.contacts.entry(key.clone()).or_default();
+                    if entry.0.is_none() && restored.full_name.is_some() {
+                        entry.0 = restored.full_name;
+                    }
+                    if entry.1.is_none() && restored.push_name.is_some() {
+                        entry.1 = restored.push_name;
+                    }
+                    if let Some(avatar) = restored.avatar {
+                        self.avatars.entry(key).or_insert(avatar);
+                    }
                 }
                 false
             }
@@ -1506,6 +1531,21 @@ impl AppState {
                 }
                 if push_name.is_some() {
                     entry.1 = push_name;
+                }
+                false
+            }
+            ProviderEvent::AvatarUpserted {
+                platform,
+                owner,
+                avatar,
+            } => {
+                match avatar {
+                    Some(avatar) => {
+                        self.avatars.insert((platform, owner), avatar);
+                    }
+                    None => {
+                        self.avatars.remove(&(platform, owner));
+                    }
                 }
                 false
             }
@@ -1590,6 +1630,11 @@ impl AppState {
     /// snapshot. L5: platform-scoped like every room lookup.
     pub fn room_ref(&self, platform: Platform, id: &RoomId) -> Option<&Room> {
         self.rooms.get(&(platform, id.clone()))
+    }
+
+    /// T-47: current avatar reference for a room or sender, platform-scoped.
+    pub fn avatar(&self, platform: Platform, owner: &RoomId) -> Option<&AvatarRef> {
+        self.avatars.get(&(platform, owner.clone()))
     }
 
     /// T-33: the title the UI renders. Full app-state name first, then the
@@ -1718,6 +1763,7 @@ impl AppState {
         self.rooms.retain(|(p, _), _| *p != platform);
         self.room_states.retain(|(p, _), _| *p != platform);
         self.contacts.retain(|(p, _), _| *p != platform);
+        self.avatars.retain(|(p, _), _| *p != platform);
         self.sync.remove(&platform);
         self.slot_mut(platform).auth = AuthState::Disconnected;
     }

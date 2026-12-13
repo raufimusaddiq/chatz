@@ -21,15 +21,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AuthState, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId, MessageStatus,
-    Platform, ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage, preferred_name,
+    AuthState, AvatarRef, ChatProvider, ConnectedToken, CoreError, MessageContent, MessageId,
+    MessageStatus, Platform, ProviderEvent, Room, RoomId, SyncPhase, UnifiedMessage,
+    preferred_name, url_path_version,
 };
 use provider_sidecar::logs::redact_log_line;
 use tokio::sync::mpsc;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::protobuf::MessageField;
+use whatsapp_rust::{
+    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+};
 
 /// Bounded provider -> UI channel and UI -> provider command channel.
 pub const CHANNEL_CAPACITY: usize = 256;
@@ -88,6 +93,9 @@ pub enum WhatsAppCommand {
     Typing {
         room: RoomId,
         typing: bool,
+    },
+    FetchAvatar {
+        owner: RoomId,
     },
     /// Log the linked device out cleanly: the session is deleted and a fresh
     /// QR follows (the re-link law).
@@ -385,6 +393,12 @@ pub fn live_message_events(
     );
     message.advance_status(status);
     message.set_sender_name(Some(sender_label(names, sender, push_name, from_me)));
+    if !from_me {
+        let bare = normalize_jid(sender);
+        if !bare.is_empty() {
+            message.set_sender_id(Some(RoomId::new(bare)));
+        }
+    }
     vec![
         ProviderEvent::RoomUpserted {
             room: Room {
@@ -395,6 +409,50 @@ pub fn live_message_events(
         },
         ProviderEvent::MessageReceived { message },
     ]
+}
+
+fn normalize_jid(jid: &str) -> String {
+    let trimmed = jid.trim();
+    if let Some((user, server)) = trimmed.split_once('@') {
+        let bare_user = user.split(':').next().unwrap_or(user);
+        format!("{bare_user}@{server}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Maps one `whatsapp-rust` picture lookup outcome to a `ProviderEvent`.
+/// `NotFound` and `NotAuthorized` clear any cached avatar (`avatar: None`) so
+/// privacy-hidden users fall back to initials; `Unchanged` emits nothing.
+pub fn avatar_event_from_lookup(
+    owner: &RoomId,
+    lookup: &ProfilePictureLookup,
+) -> Option<ProviderEvent> {
+    let avatar = match lookup {
+        ProfilePictureLookup::Found(pic) => {
+            if !pic.url.starts_with("https://") {
+                return None;
+            }
+            let version = if pic.id.is_empty() {
+                url_path_version(&pic.url)
+            } else {
+                pic.id.clone()
+            };
+            Some(AvatarRef {
+                platform: Platform::WhatsApp,
+                owner: owner.clone(),
+                version,
+                url: Some(pic.url.clone()),
+            })
+        }
+        ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => None,
+        ProfilePictureLookup::Unchanged | _ => return None,
+    };
+    Some(ProviderEvent::AvatarUpserted {
+        platform: Platform::WhatsApp,
+        owner: owner.clone(),
+        avatar,
+    })
 }
 
 /// Turns one decoded HistorySync blob into the same room_upserted /
@@ -618,6 +676,12 @@ impl WhatsAppProvider {
             .map_err(|_| WhatsAppError::QueueFull)
     }
 
+    pub fn fetch_avatar(&self, owner: RoomId) -> Result<(), WhatsAppError> {
+        self.commands
+            .try_send(WhatsAppCommand::FetchAvatar { owner })
+            .map_err(|_| WhatsAppError::QueueFull)
+    }
+
     pub fn logout(&self) -> Result<(), WhatsAppError> {
         self.commands
             .try_send(WhatsAppCommand::Logout)
@@ -787,7 +851,7 @@ enum TerminalReason {
 
 /// Maps one library event to `ProviderEvent`s and sends them. Runs on the
 /// Bot's ordered delivery worker, never on the read loop.
-async fn handle_event(event: Arc<Event>, shared: &HandlerShared) {
+async fn handle_event(event: Arc<Event>, client: &Arc<Client>, shared: &HandlerShared) {
     let HandlerShared {
         events,
         wake,
@@ -951,7 +1015,46 @@ async fn handle_event(event: Arc<Event>, shared: &HandlerShared) {
                 }
             }
         }
+        Event::PictureUpdate(update) => {
+            let jid = update.jid.to_non_ad();
+            let owner = RoomId::new(jid.to_string());
+            if update.removed {
+                let _ = emit(
+                    events,
+                    wake,
+                    ProviderEvent::AvatarUpserted {
+                        platform: Platform::WhatsApp,
+                        owner,
+                        avatar: None,
+                    },
+                )
+                .await;
+            } else {
+                lookup_and_emit_avatar(client, &jid, events, wake).await;
+            }
+        }
         _ => {}
+    }
+}
+
+async fn lookup_and_emit_avatar(
+    client: &Client,
+    jid: &Jid,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+) {
+    let bare = jid.to_non_ad();
+    let owner = RoomId::new(bare.to_string());
+    let target = if bare.is_group() {
+        ProfilePictureTarget::Group(&bare)
+    } else {
+        ProfilePictureTarget::Contact(&bare)
+    };
+    let request = ProfilePictureRequest::new(target, ProfilePictureType::Preview);
+    if let Ok(outcome) = client.pictures().lookup(request).await
+        && let Some(event) = avatar_event_from_lookup(&owner, &outcome)
+    {
+        let _ = emit(events, wake, event).await;
     }
 }
 
@@ -1025,6 +1128,16 @@ async fn dispatch(
             // A dropped typing action is invisible; the UI throttle re-fires.
             let _ = result;
         }
+        WhatsAppCommand::FetchAvatar { owner } => {
+            if let Ok(jid) = owner.as_str().parse::<Jid>() {
+                let client = Arc::clone(client);
+                let events = events.clone();
+                let wake = Arc::clone(wake);
+                tokio::spawn(async move {
+                    lookup_and_emit_avatar(&client, &jid, &events, &wake).await;
+                });
+            }
+        }
         WhatsAppCommand::Logout => {
             let _ = client.logout().await;
         }
@@ -1046,9 +1159,9 @@ async fn build_bot(
         .with_event_delivery(EventDelivery::Ordered {
             capacity: CHANNEL_CAPACITY,
         })
-        .on_event(move |event: Arc<Event>, _client: Arc<Client>| {
+        .on_event(move |event: Arc<Event>, client: Arc<Client>| {
             let shared = shared.clone();
-            async move { handle_event(event, &shared).await }
+            async move { handle_event(event, &client, &shared).await }
         })
         .build()
         .await

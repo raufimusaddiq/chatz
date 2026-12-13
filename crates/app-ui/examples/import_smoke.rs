@@ -275,6 +275,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         unread: 7,
         last_activity_ts: 456,
         last_message_id: Some(MessageId::new("wa-00000")),
+        avatar: None,
     };
     writer.push(StoreJob::Room(renamed.clone()));
     drop(writer);
