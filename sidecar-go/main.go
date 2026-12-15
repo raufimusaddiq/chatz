@@ -105,6 +105,11 @@ type sidecarCommand struct {
 	Path          string  `json:"path,omitempty"`
 	Typing        bool    `json:"typing"`
 	MessageID     string  `json:"message_id,omitempty"`
+	// Item 9: reaction fields. Sender is the target message's author JID
+	// (empty = our own message); Present false clears the reaction.
+	Sender  string `json:"sender,omitempty"`
+	Emoji   string `json:"emoji,omitempty"`
+	Present bool   `json:"present"`
 	BeforeID      *string `json:"before_id,omitempty"`
 	Limit         uint32  `json:"limit,omitempty"`
 	Variant       string  `json:"variant,omitempty"`
@@ -142,6 +147,9 @@ type providerEvent struct {
 	Otid      string     `json:"otid,omitempty"`
 	MessageID string     `json:"message_id,omitempty"`
 	Status    string     `json:"status,omitempty"`
+	// Item 9: reaction_changed carries the emoji and its target state.
+	Emoji   string `json:"emoji,omitempty"`
+	Present bool   `json:"present"`
 	IsTyping  *bool      `json:"is_typing,omitempty"`
 	Name      *string    `json:"name,omitempty"`
 	Rows      uint32     `json:"rows,omitempty"`
@@ -1050,6 +1058,12 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 	}
 	chat := evt.Info.Chat.String()
 	s.markRoom(chat)
+	// Item 9: a reaction arrives as its own message event; decrypt it into a
+	// reaction_changed event instead of an "unsupported" bubble.
+	if evt.Message.GetEncReactionMessage() != nil || evt.Message.GetReactionMessage() != nil {
+		go s.handleReaction(evt, chat)
+		return
+	}
 	content := contentOf(evt.Message)
 	// A room upsert is idempotent on the Rust side; send it so the first
 	// message from a new chat creates the room.
@@ -1081,6 +1095,73 @@ func (s *sidecarServer) handleMessage(evt *events.Message) {
 			Media:      mediaOf(evt.Message, platformWhatsApp, chat, string(evt.Info.ID)),
 		},
 	})
+}
+
+// Item 9: a decrypted reaction event as a reaction_changed provider event.
+// An empty reaction text removes the reaction (whatsmeow convention).
+func (s *sidecarServer) handleReaction(evt *events.Message, chat string) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return
+	}
+	reaction := evt.Message.GetReactionMessage()
+	if reaction == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		decrypted, err := client.DecryptReaction(ctx, evt)
+		if err != nil || decrypted == nil {
+			logger.Debugf("reaction decrypt: %v", err)
+			return
+		}
+		reaction = decrypted
+	}
+	if reaction.Key == nil {
+		return
+	}
+	emoji := reaction.GetText()
+	emit(providerEvent{
+		Type:      "reaction_changed",
+		Platform:  platformWhatsApp,
+		RoomID:    chat,
+		MessageID: reaction.Key.GetID(),
+		Emoji:     emoji,
+		Present:   emoji != "",
+	})
+}
+
+// Item 9: set or clear one emoji reaction on a WhatsApp message. An empty
+// reaction text removes the sender's reaction (whatsmeow convention).
+func (s *sidecarServer) setReaction(cmd sidecarCommand) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		logger.Warnf("set_reaction before start")
+		return
+	}
+	chat, err := types.ParseJID(cmd.RoomID)
+	if err != nil {
+		logger.Warnf("set_reaction bad room %q: %v", redactLog(cmd.RoomID), err)
+		return
+	}
+	sender := types.EmptyJID
+	if cmd.Sender != "" {
+		sender, err = types.ParseJID(cmd.Sender)
+		if err != nil {
+			logger.Warnf("set_reaction bad sender %q: %v", redactLog(cmd.Sender), err)
+			return
+		}
+	}
+	reaction := cmd.Emoji
+	if !cmd.Present {
+		reaction = ""
+	}
+	msg := client.BuildReaction(chat, sender, types.MessageID(cmd.MessageID), reaction)
+	if _, err := client.SendMessage(context.Background(), chat, msg); err != nil {
+		logger.Errorf("set_reaction: %v", err)
+	}
 }
 
 func urlPathVersion(raw string) string {
@@ -2295,6 +2376,14 @@ func handleCommandLine(server *sidecarServer, line []byte) bool {
 		server.sendTyping(cmd)
 	case "mark_read":
 		server.markRead(cmd)
+	case "set_reaction":
+		if isMetaPlatform(server.activePlatform()) {
+			// messagix has no reaction primitive; the UI gates on
+			// SUPPORTS_REACTIONS, so this is a defensive failure only.
+			logger.Warnf("set_reaction unsupported on %s", server.activePlatform())
+		} else {
+			server.setReaction(cmd)
+		}
 	case "fetch_history":
 		active := server.activePlatform()
 		if isMetaPlatform(active) {

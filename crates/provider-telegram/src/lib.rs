@@ -25,7 +25,7 @@ use chat_core::{
     sync_phase_for,
 };
 use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStream};
-use grammers_client::message::{InputMessage, Message};
+use grammers_client::message::{InputMessage, InputReactions, Message};
 use grammers_client::peer::{ActionSender, Dialog, Peer, User};
 use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_client::session::types::{PeerId, PeerRef};
@@ -79,6 +79,13 @@ pub enum TelegramCommand {
     Typing {
         room: RoomId,
         typing: bool,
+    },
+    /// Item 9: set or clear one emoji reaction on one message.
+    SetReaction {
+        room: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
     },
     FetchHistory {
         room: RoomId,
@@ -564,6 +571,31 @@ impl ChatProvider for TelegramProvider {
             })
             .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))
     }
+
+    /// Item 9: Telegram reactions are first-class (`messages.SendReaction`).
+    const SUPPORTS_REACTIONS: bool = true;
+
+    fn set_reaction(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        message_id: &MessageId,
+        _sender: Option<&RoomId>,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), CoreError> {
+        if token.platform() != Platform::Telegram {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        self.commands
+            .try_send(TelegramCommand::SetReaction {
+                room: room.clone(),
+                message_id: message_id.clone(),
+                emoji: emoji.to_owned(),
+                present,
+            })
+            .map_err(|_| CoreError::Provider(String::from("telegram command queue is full")))
+    }
 }
 
 /// One dialog's list metadata. The grammers `Dialog` (a network type) is
@@ -790,6 +822,7 @@ pub async fn run_with_fetcher(
     let mut stream: Option<UpdateStream> = None;
     let mut peers: BTreeMap<RoomId, PeerRef> = BTreeMap::new();
     let mut seen_avatars = AvatarSeen::default();
+    let mut reaction_seen = ReactionSeen::default();
     let mut auth = AuthSession {
         login: None,
         password: None,
@@ -901,6 +934,14 @@ pub async fn run_with_fetcher(
                     TelegramCommand::Typing { room, typing } => {
                         send_typing(&client, &peers, &room, typing).await;
                     }
+                    TelegramCommand::SetReaction {
+                        room,
+                        message_id,
+                        emoji,
+                        present,
+                    } => {
+                        set_reaction(&client, &peers, &room, &message_id, &emoji, present).await;
+                    }
                     TelegramCommand::FetchHistory { room, before, limit } => {
                         fetch_history(
                             &client,
@@ -923,7 +964,7 @@ pub async fn run_with_fetcher(
             }
             result = update_future => {
                 if let Ok(update) = result {
-                    handle_update(update, &events, &wake, &mut peers, &mut seen_avatars).await;
+                    handle_update(update, &events, &wake, &mut peers, &mut seen_avatars, &mut reaction_seen).await;
                 }
             }
         }
@@ -1363,6 +1404,7 @@ async fn handle_update(
     wake: &Wake,
     peers: &mut BTreeMap<RoomId, PeerRef>,
     seen_avatars: &mut AvatarSeen,
+    reaction_seen: &mut ReactionSeen,
 ) {
     match update {
         Update::NewMessage(message) | Update::MessageEdited(message) => {
@@ -1432,6 +1474,29 @@ async fn handle_update(
                     .await;
                 }
             }
+            // Item 9: the full aggregated reaction set of one message changed;
+            // diff it against the remembered set into per-emoji events, the
+            // same shape every provider emits.
+            grammers_client::tl::enums::Update::MessageReactions(update) => {
+                let peer = PeerId::from(update.peer);
+                let room_id = RoomId::new(peer.to_string());
+                let id = MessageId::new(update.msg_id.to_string());
+                let emojis = reaction_emojis(Some(&update.reactions));
+                for (emoji, present) in reaction_seen.diff(&id, &emojis) {
+                    let _ = emit(
+                        events,
+                        wake,
+                        ProviderEvent::ReactionChanged {
+                            platform: Platform::Telegram,
+                            room_id: room_id.clone(),
+                            message_id: id.clone(),
+                            emoji,
+                            present,
+                        },
+                    )
+                    .await;
+                }
+            }
             _ => {}
         },
         _ => {}
@@ -1479,6 +1544,12 @@ fn message_body(message: &Message) -> Option<UnifiedMessage> {
         content,
     );
     unified.set_media(media::media_ref(message));
+    // Item 9: the server-side reaction set rides on the message itself.
+    let raw_reactions = match &message.raw {
+        grammers_client::tl::enums::Message::Message(inner) => inner.reactions.as_ref(),
+        _ => None,
+    };
+    unified.set_reactions(reaction_emojis(raw_reactions));
     if outgoing {
         // Telegram accepted the send; delivery/read arrive as receipt updates.
         unified.advance_status(MessageStatus::Sent);
@@ -1494,6 +1565,67 @@ fn message_body(message: &Message) -> Option<UnifiedMessage> {
 
 fn message_event(message: &Message) -> Option<ProviderEvent> {
     message_body(message).map(|unified| ProviderEvent::MessageReceived { message: unified })
+}
+
+/// Item 9: the emoji set a grammers message or reaction update carries.
+/// Custom-emoji and paid reactions carry no emoticon string and are skipped.
+fn reaction_emojis(
+    reactions: Option<&grammers_client::tl::enums::MessageReactions>,
+) -> Vec<String> {
+    let Some(grammers_client::tl::enums::MessageReactions::Reactions(inner)) = reactions else {
+        return Vec::new();
+    };
+    inner
+        .results
+        .iter()
+        .filter_map(|count| match count {
+            grammers_client::tl::enums::ReactionCount::Count(count) => match &count.reaction {
+                grammers_client::tl::enums::Reaction::Emoji(emoji) => {
+                    Some(emoji.emoticon.clone())
+                }
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// Item 9: bounded last-seen reaction sets per message, so
+/// `updateMessageReactions` (the full aggregated set) can be diffed into
+/// per-emoji add/remove events. Past the cap the oldest entries are dropped,
+/// so memory cannot grow with the chat history (BLUEPRINT 7D).
+#[derive(Default)]
+struct ReactionSeen {
+    sets: BTreeMap<MessageId, Vec<String>>,
+}
+
+const REACTION_SEEN_CAP: usize = 4096;
+
+impl ReactionSeen {
+    /// The per-emoji changes between the remembered set and `next`, then
+    /// remembers `next`. Pure per message: one message's set never informs
+    /// another's diff.
+    fn diff(&mut self, id: &MessageId, next: &[String]) -> Vec<(String, bool)> {
+        let previous = self.sets.get(id).cloned().unwrap_or_default();
+        let mut changes = Vec::new();
+        for emoji in next {
+            if !previous.contains(emoji) {
+                changes.push((emoji.clone(), true));
+            }
+        }
+        for emoji in &previous {
+            if !next.contains(emoji) {
+                changes.push((emoji.clone(), false));
+            }
+        }
+        self.sets.insert(id.clone(), next.to_vec());
+        while self.sets.len() > REACTION_SEEN_CAP {
+            let Some(oldest) = self.sets.keys().next().cloned() else {
+                break;
+            };
+            self.sets.remove(&oldest);
+        }
+        changes
+    }
 }
 
 async fn handle_auth(
@@ -1803,6 +1935,32 @@ async fn send_typing(
     };
     // A dropped typing action is invisible; the UI throttle re-fires it.
     let _ = result;
+}
+
+/// Item 9: one emoji reaction on one Telegram message. `messages.SendReaction`
+/// replaces the sender's own reactions, so `present` either sets the emoji or
+/// clears the sender's set. A failure is invisible here: the local set already
+/// converged through the reducer, and the next sync reconciles.
+async fn set_reaction(
+    client: &Client,
+    peers: &BTreeMap<RoomId, PeerRef>,
+    room: &RoomId,
+    message_id: &MessageId,
+    emoji: &str,
+    present: bool,
+) {
+    let Some(peer) = peers.get(room).copied() else {
+        return;
+    };
+    let Ok(id) = message_id.as_str().parse::<i32>() else {
+        return;
+    };
+    let reactions = if present {
+        InputReactions::emoticon(emoji)
+    } else {
+        InputReactions::remove()
+    };
+    let _ = client.send_reactions(peer, id, reactions).await;
 }
 
 #[allow(clippy::too_many_arguments)]

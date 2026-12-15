@@ -260,6 +260,11 @@ pub struct UnifiedMessage {
     /// small footprint; additive: old rows decode as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media: Option<Box<MediaRef>>,
+    /// Item 9: emoji reactions on this message, newest first. Persisted with
+    /// the row and synced by providers; the only mutator is the pure
+    /// `apply_reaction` rule routed through [`UnifiedMessage::set_reactions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reactions: Vec<String>,
 }
 
 impl UnifiedMessage {
@@ -283,6 +288,7 @@ impl UnifiedMessage {
             content,
             status: MessageStatus::Sending,
             media: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -301,6 +307,7 @@ impl UnifiedMessage {
         content: MessageContent,
         status: MessageStatus,
         media: Option<MediaRef>,
+        reactions: Vec<String>,
     ) -> Self {
         Self {
             platform,
@@ -314,6 +321,7 @@ impl UnifiedMessage {
             content,
             status,
             media: media.map(Box::new),
+            reactions,
         }
     }
 
@@ -372,6 +380,18 @@ impl UnifiedMessage {
         self.media.as_deref()
     }
 
+    /// Item 9: the emoji reactions on this message, newest first.
+    pub fn reactions(&self) -> &[String] {
+        &self.reactions
+    }
+
+    /// Item 9: replaces the reaction set. Providers seed it from their
+    /// payload; the reducer routes it through the pure `apply_reaction`
+    /// rule, so every writer applies the same dedup/remove semantics.
+    pub fn set_reactions(&mut self, reactions: Vec<String>) {
+        self.reactions = reactions;
+    }
+
     /// Attaches (or clears) the attachment metadata. Media never changes the
     /// status lattice or ordering, so this is a plain payload operation.
     pub fn set_media(&mut self, media: Option<MediaRef>) {
@@ -402,6 +422,7 @@ impl UnifiedMessage {
         timestamp: i64,
         sender_name: Option<String>,
         sender_id: Option<RoomId>,
+        reactions: Vec<String>,
     ) {
         self.content = content;
         self.timestamp = timestamp;
@@ -411,6 +432,11 @@ impl UnifiedMessage {
         }
         if sender_id.is_some() {
             self.sender_id = sender_id;
+        }
+        // Item 9: same rule as the store's reactions CASE — a non-empty
+        // server set refreshes the row; an empty payload never erases one.
+        if !reactions.is_empty() {
+            self.reactions = reactions;
         }
     }
 
@@ -566,4 +592,41 @@ pub fn transition_status(current: MessageStatus, next: MessageStatus) -> Message
             | MessageStatus::Failed => MessageStatus::Delivered,
         },
     }
+}
+
+/// Item 9: the pure reaction-set rule, 1-to-1 with `apply_reaction` in
+/// `spec/LAWS.bend`: filter every occurrence of the emoji out of the list
+/// (order kept), then place it first when `present` is true. Add is
+/// idempotent and deduplicated; remove is idempotent; the last event for an
+/// emoji always decides, so remote sync converges in any order. The
+/// complement (`present` flipped) is the failure rollback: the UI re-applies
+/// it when the provider refuses, restoring the set exactly.
+///
+/// LAW: reaction_add_absent_adds
+/// LAW: reaction_add_dedups
+/// LAW: reaction_add_idempotent
+/// LAW: reaction_remove_removes
+/// LAW: reaction_remove_idempotent
+/// LAW: reaction_sync_last_write_wins
+/// LAW: reaction_failure_rolls_back
+pub fn apply_reaction(current: &[String], emoji: &str, present: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(current.len() + 1);
+    for item in current {
+        if item != emoji {
+            out.push(item.clone());
+        }
+    }
+    if present {
+        out.insert(0, emoji.to_owned());
+    }
+    out
+}
+
+/// Item 9: the quick picker's next state for one emoji: membership flipped
+/// (true when absent). Mirrors `reaction_next_present` in `spec/LAWS.bend`.
+///
+/// LAW: reaction_toggle_picks_absent
+/// LAW: reaction_toggle_clears_present
+pub fn reaction_next_present(current: &[String], emoji: &str) -> bool {
+    !current.iter().any(|item| item == emoji)
 }

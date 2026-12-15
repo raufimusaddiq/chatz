@@ -83,10 +83,16 @@ pub struct MessengerMark;
 /// `ConnectedToken` capability and the wire platform name.
 pub trait PlatformMark: 'static + Clone + std::fmt::Debug {
     const PLATFORM: Platform;
+    /// Item 9: whether this platform's sidecar protocol can send/receive
+    /// message emoji reactions. The UI checks this before dispatching, so an
+    /// unsupported platform reports instead of silently doing nothing.
+    const SUPPORTS_REACTIONS: bool = false;
 }
 
 impl PlatformMark for WhatsAppMark {
     const PLATFORM: Platform = Platform::WhatsApp;
+    /// whatsmeow has reactions (BuildReaction / DecryptReaction).
+    const SUPPORTS_REACTIONS: bool = true;
 }
 
 impl PlatformMark for InstagramMark {
@@ -1201,6 +1207,38 @@ impl<M: PlatformMark> ChatProvider for SidecarProvider<M> {
             .try_send(SidecarCommand::Typing {
                 room_id: room.clone(),
                 typing,
+            })
+            .map_err(|_| {
+                CoreError::Provider(format!(
+                    "{} sidecar command queue is full",
+                    M::PLATFORM.as_str()
+                ))
+            })
+    }
+
+    /// Item 9: the reaction capability is per platform (whatsmeow yes,
+    /// messagix no), so the generic sidecar provider mirrors the mark's flag.
+    const SUPPORTS_REACTIONS: bool = M::SUPPORTS_REACTIONS;
+
+    fn set_reaction(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        message_id: &MessageId,
+        sender: Option<&RoomId>,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), CoreError> {
+        if token.platform() != M::PLATFORM {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        self.commands
+            .try_send(SidecarCommand::SetReaction {
+                room_id: room.clone(),
+                message_id: message_id.clone(),
+                sender: sender.cloned(),
+                emoji: emoji.to_owned(),
+                present,
             })
             .map_err(|_| {
                 CoreError::Provider(format!(

@@ -106,4 +106,28 @@ pub trait ChatProvider {
     ) -> Result<(), CoreError> {
         Ok(())
     }
+
+    /// Item 9: whether this platform can send/receive message emoji
+    /// reactions. The UI checks this before dispatching a reaction, so an
+    /// unsupported platform reports instead of silently doing nothing.
+    const SUPPORTS_REACTIONS: bool = false;
+
+    /// Item 9: set or clear one emoji reaction on a message. `present` is
+    /// the target state (true adds, false removes); `sender` is the target
+    /// message's author, which WhatsApp needs to key the reaction. Providers
+    /// without a reaction primitive keep the default error, so the call can
+    /// never be a silent no-op.
+    fn set_reaction(
+        &self,
+        _token: &ConnectedToken<'_, Self::Platform>,
+        _room: &RoomId,
+        _message_id: &MessageId,
+        _sender: Option<&RoomId>,
+        _emoji: &str,
+        _present: bool,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Provider(String::from(
+            "emoji reactions are not supported",
+        )))
+    }
 }
