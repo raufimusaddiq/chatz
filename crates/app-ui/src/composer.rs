@@ -88,6 +88,7 @@ pub(crate) struct PendingAttachment {
 pub(crate) struct TypingState {
     pub(crate) platform: Platform,
     pub(crate) room: RoomId,
+    #[allow(dead_code)]
     pub(crate) name: Option<String>,
     pub(crate) until: i64,
 }
@@ -101,6 +102,7 @@ pub(crate) fn composer_stack(s: &Ui, theme: &AppTheme) -> El {
     let mut composer_stack = col()
         .key("composer-stack")
         .w_full()
+        .h(crate::design::window::FOLD_COMPOSER_H)
         .px(16.0)
         .pt(6.0)
         .pb(14.0)
@@ -683,8 +685,11 @@ pub(crate) fn retry_failed_send(
 /// `draft_isolation_other_room`) and fires the throttled typing signal.
 fn on_composer_change(s: &mut Ui, _tx: &mut Tx) {
     if let Some((platform, room_id)) = s.selected.clone() {
-        s.drafts
-            .set(platform, &room_id, s.composer.text.trim_end());
+        // Item 19: save the caret with the draft text so a room switch
+        // restores it. trim_end keeps the stored text; set_with_caret clamps.
+        let text = s.composer.text.trim_end().to_owned();
+        let caret = s.composer.range().1.min(text.len());
+        s.drafts.set_with_caret(platform, &room_id, &text, caret);
     }
     maybe_send_typing(s);
 }
@@ -754,11 +759,19 @@ fn accept_attachment(s: &mut Ui, path: PathBuf, size: u64) {
     s.composer_notice = None;
 }
 
-/// T-29: which platforms can receive a document send.
-fn platform_supports_files(platform: Platform) -> bool {
+/// T-29: which platforms can receive a document send. T-51: Instagram and
+/// Messenger join — messagix uploads every media type both platforms accept
+/// (image, video, audio, document) through its Mercury endpoint. The gate
+/// stays the single explicit answer: a platform without upload support says
+/// so here (a composer notice), never as a silent failure.
+pub fn platform_supports_files(platform: Platform) -> bool {
     matches!(
         platform,
-        Platform::Telegram | Platform::WhatsApp | Platform::Slack
+        Platform::Telegram
+            | Platform::WhatsApp
+            | Platform::Instagram
+            | Platform::Messenger
+            | Platform::Slack
     )
 }
 

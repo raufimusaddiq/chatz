@@ -12,17 +12,20 @@ The full design is in [BLUEPRINT.md](BLUEPRINT.md).
 |---|---|---|
 | 0 | Workspace, laws (Bend), `chat-core`, check gate | done |
 | 1 | UI skeleton (rune), mock data | done |
-| 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9]) | in progress |
+| 2 | Telegram (auth, encrypted session [T-8], baked credentials [T-9], dialog sync) | done |
 | 3 | WhatsApp Go sidecar, supervision, QR UI (T-4) | done |
-| 4 | Search, notifications, tray, Slack (one-click OAuth sign-in, T-17); Instagram + Messenger via the same Go sidecar (T-14, T-18) | done |
+| 4 | Search, notifications, tray, Slack (one-click OAuth sign-in, T-17), Instagram + Messenger via the same Go sidecar (T-14, T-18), media, native WhatsApp default backend (T-49, T-50) | done |
+
+477 laws are proven by `cargo xtask check`.
 
 ## Install
 
 Download the file for your OS from the
-[latest release](https://github.com/rafimusaddiq/chatz/releases/latest) and run
+[latest release](https://github.com/raufimusaddiq/chatz/releases/latest) and run
 it. You do not need Rust, Go, a separate sidecar, or any environment variables:
-the WhatsApp/Instagram sidecar is embedded in the app, and the developer's
-Telegram and Slack app keys are baked in at build time.
+the Instagram/Messenger sidecar (also the WhatsApp fallback) is embedded in
+the app, and the developer's Telegram and Slack app keys are baked in at build
+time.
 
 - **Windows x64:** `ChatMux-<version>-x64.exe` (Inno Setup installer) or the
   portable `chatz-windows-x64.exe`. The app, the embedded sidecar and the
@@ -218,24 +221,33 @@ services, each with one sign-in action: Telegram (phone), WhatsApp (QR), Slack
 (browser OAuth), Instagram and Messenger (password/2FA with cookie fallback).
 The same actions live on the Settings screen, which also has:
 
-- per-platform accounts: signed-in state, **Sign out** (deletes that
-  platform's encrypted session or cookie file) and **Remove data** (asks once,
-  then deletes that platform's cached rooms and messages, clears its FTS rows in
-  one SQLite transaction, and signs it out; other platforms are untouched);
+- appearance: Auto/Light/Dark theme, six accent colours, text size presets
+  (90%, 100%, 115%, 130%), and **Reduce motion**;
+- per-platform accounts: signed-in state, **Sign in** / **Sign out** (deletes
+  that platform's encrypted session or cookie file) and **Remove data** (asks
+  once, then deletes that platform's cached rooms and messages, clears its FTS
+  rows in one SQLite transaction, and signs it out; other platforms are
+  untouched);
 - notifications on/off and message previews on/off (previews off shows the
   sender only);
+- media and storage: cache limit (128 MB to 4 GB, default 1 GB), **Clear media
+  cache**, and auto-download switches for images, videos and files/voice notes
+  with a per-platform Default/On/Off override;
 - **Start minimized to tray**;
-- both local data folders, read-only, each with an **Open** button: app data
-  (`%APPDATA%\ChatMux`: settings, database, Telegram session) and sidecar data
-  (`%LOCALAPPDATA%\ChatMux`: WhatsApp, Instagram, Messenger);
-- the version and **laws proven: N**.
+- local data folders, read-only, each with an **Open** button: app data
+  (`%APPDATA%\ChatMux`: settings, `chatmux.sqlite`, media cache, Telegram
+  session, native WhatsApp `wa-native.sqlite`), sidecar data
+  (`%LOCALAPPDATA%\ChatMux`: Instagram and Messenger cookies, WhatsApp sidecar
+  fallback data) and logs (`%LOCALAPPDATA%\ChatMux\logs`);
+- the version and **laws proven: 477**.
 
 Settings are a small `settings.json` written atomically under
-`%APPDATA%\ChatMux`. It holds only booleans; account secrets stay in the
-providers' encrypted files. A corrupt file is moved to `settings.json.bad`
-before defaults are used. The first-run Welcome is shown once; **Skip for now**
-or the first successful sign-in records `welcome_done`, so later launches go
-straight to the app.
+`%APPDATA%\ChatMux`. It holds only UI preferences (booleans, theme, accent,
+text zoom, and the WhatsApp backend); account secrets stay in the providers'
+encrypted files. A corrupt file is moved to `settings.json.bad` before defaults
+are used. The first-run Welcome is shown once; **Skip for now** or the first
+successful sign-in records `welcome_done`, so later launches go straight to the
+app.
 
 End users never set an environment variable or edit a config file. Build-time
 `CHATZ_*` values are baked into release binaries. Runtime overrides
@@ -259,12 +271,15 @@ This proves the laws, runs clippy, `go vet` and the build, then every `crates/*/
 ## Layout
 
 ```
-spec/        LAWS.bend (types + laws), PROOF.bend (proofs)
+spec/        LAWS.bend (types + 477 laws), PROOF.bend (proofs)
 crates/
-  chat-core/          state, events, SQLite store (examples/store_smoke.rs)
-  app-ui/             the app (rune UI)
-  provider-telegram/  Telegram + encrypted session (examples/*_smoke.rs)
-  provider-sidecar/   runs the Go sidecar (examples/sidecar_smoke.rs)
+  chat-core/          state, events, SQLite store, settings, media, notifications (examples/*_smoke.rs)
+  session-crypto/     shared at-rest encryption (DPAPI / keychain + XChaCha20-Poly1305)
+  provider-telegram/  native Telegram provider (examples/*_smoke.rs)
+  provider-whatsapp/  native WhatsApp provider over whatsapp-rust (examples/*.rs)
+  provider-sidecar/   Go sidecar supervisor, embedded binary, Meta cookies (examples/*_smoke.rs)
+  provider-slack/     native Slack provider, OAuth relay (examples/*.rs)
+  app-ui/             the app and Settings screen (rune UI) (examples/*.rs)
   xtask/              cargo xtask check (cross-platform gate)
-sidecar-go/  WhatsApp + Instagram bridge (Go)
+sidecar-go/  Go sidecar: Instagram/Messenger (messagix) + WhatsApp (whatsmeow) fallback
 ```

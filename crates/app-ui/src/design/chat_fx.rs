@@ -298,7 +298,6 @@ pub fn message_action_bar_tx<S: 'static>(
         .gap(spacing::S1)
         .items_end()
         .child(button(Icon::Reply, "reply", ActionBarAction::Reply))
-        .child(button(Icon::Smiley, "react", ActionBarAction::React))
         .child(button(Icon::Copy, "copy", ActionBarAction::Copy))
 }
 

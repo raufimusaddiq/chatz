@@ -12,7 +12,7 @@ pub mod media;
 pub mod session;
 
 use crate::session::FileSession;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use chat_core::{
 };
 use grammers_client::client::{LoginToken, PasswordToken, SignInError, UpdateStream};
 use grammers_client::message::{InputMessage, InputReactions, Message};
-use grammers_client::peer::{ActionSender, Dialog, Peer};
+use grammers_client::peer::{ActionSender, Dialog, Peer, User};
 use grammers_client::sender::{SenderPool, UpdatesConfiguration};
 use grammers_client::session::types::{PeerId, PeerRef};
 use grammers_client::update::Update;
@@ -681,9 +681,21 @@ fn preview_of(message: &Message, kind: PeerKind) -> String {
     body
 }
 
+/// The archived flag of one dialog. A dialog fetched from the raw folder-1
+/// pass is archived even when Telegram omits `folder_id`; a main-folder
+/// dialog is archived only when its raw `folder_id` is 1 (Telegram's archive).
+///
+/// LAW: archive_pass_always_archives
+/// LAW: main_folder_archived_by_folder_id
+/// LAW: main_folder_plain_not_archived
+pub fn dialog_archived(from_archive_pass: bool, raw_folder_id: Option<i32>) -> bool {
+    from_archive_pass || raw_folder_id == Some(1)
+}
+
 /// Convert a grammers dialog to the pure snapshot. Folder/community pseudo
-/// entries have no room; they are skipped.
-fn dialog_snapshot(dialog: &Dialog) -> Option<DialogSnapshot> {
+/// entries have no room; they are skipped. `from_archive_pass` marks the raw
+/// folder-1 pass, which archives every dialog it returns.
+fn dialog_snapshot(dialog: &Dialog, from_archive_pass: bool) -> Option<DialogSnapshot> {
     let (unread, pinned, folder_id, notify_settings) = match &dialog.raw {
         grammers_client::tl::enums::Dialog::Dialog(raw) => (
             raw.unread_count,
@@ -709,8 +721,8 @@ fn dialog_snapshot(dialog: &Dialog) -> Option<DialogSnapshot> {
         peer_kind: kind,
         unread: u32::try_from(unread.max(0)).unwrap_or(u32::MAX),
         pinned,
-        // Telegram's archive is folder 1.
-        archived: folder_id == Some(1),
+        // Telegram's archive is folder 1; the raw folder-1 pass forces it.
+        archived: dialog_archived(from_archive_pass, folder_id),
         mute_until,
         preview,
         last_timestamp,
@@ -834,6 +846,8 @@ pub async fn run_with_fetcher(
             {
                 ensure_stream(&client, &mut updates, &mut stream).await;
                 load_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars).await;
+                load_archived_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars)
+                    .await;
             }
         }
         Ok(false) => {
@@ -959,6 +973,7 @@ pub async fn run_with_fetcher(
             auth.pending_connect = false;
             ensure_stream(&client, &mut updates, &mut stream).await;
             load_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars).await;
+            load_archived_dialogs(&client, &events, &wake, &mut peers, &mut seen_avatars).await;
         }
     }
 
@@ -1027,10 +1042,9 @@ async fn emit_sync(
 /// the worker, not the UI thread/channel, and is retried a bounded number of
 /// times.
 ///
-/// ponytail: grammers 0.12 `iter_dialogs` pages the main folder only; an
-/// `archived` flag is read from `folder_id` when Telegram returns it. Upgrade
-/// by paging folder 1 with the raw `GetDialogs` request if archived chats must
-/// appear in the list. The `SyncProgress` shape has no detail field, so a
+/// ponytail: grammers 0.12 `iter_dialogs` pages the main folder only; folder 1
+/// (Archive) is paged separately by `load_archived_dialogs` with a raw
+/// `GetDialogs` request. The `SyncProgress` shape has no detail field, so a
 /// flood-wait is surfaced as `Syncing` (the UI's generic label) rather than
 /// "Syncing (rate limited)".
 const AVATAR_SEEN_CAP: usize = 4096;
@@ -1110,7 +1124,7 @@ async fn load_dialogs(
             Ok(Some(dialog)) => {
                 floods = 0;
                 done = done.saturating_add(1);
-                if let Some(snapshot) = dialog_snapshot(&dialog) {
+                if let Some(snapshot) = dialog_snapshot(&dialog, false) {
                     if let Ok(Some(reference)) = dialog.peer.to_ref().await {
                         peers.insert(RoomId::new(snapshot.room_id.clone()), reference);
                     }
@@ -1154,6 +1168,206 @@ async fn load_dialogs(
         }
     }
     let _ = emit_sync(events, wake, SyncPhase::UpToDate, done, total).await;
+}
+
+/// At most this many dialogs per raw `messages.getDialogs` request, matching
+/// grammers' `DialogIter` page size.
+const ARCHIVE_PAGE_LIMIT: i32 = 100;
+
+/// Whether the archive pager requests another page. It continues only on a
+/// full page that carries a cursor anchor; a short page, a final `Dialogs`, a
+/// `DialogsNotModified` or a missing anchor ends the pass (no infinite loop).
+///
+/// LAW: archive_pager_short_page_ends
+/// LAW: archive_pager_full_page_needs_anchor
+/// LAW: archive_pager_full_page_with_anchor_continues
+pub fn archive_pager_continues(page_full: bool, has_anchor: bool) -> bool {
+    page_full && has_anchor
+}
+
+/// One raw `messages.getDialogs` page: the dialogs plus the messages, users
+/// and chats that resolve them.
+#[derive(Debug)]
+struct ArchivePage {
+    dialogs: Vec<grammers_client::tl::enums::Dialog>,
+    messages: Vec<grammers_client::tl::enums::Message>,
+    users: Vec<grammers_client::tl::enums::User>,
+    chats: Vec<grammers_client::tl::enums::Chat>,
+}
+
+/// The cursor for the next archive page: Telegram continues from the page's
+/// oldest message (date, id, peer). `None` when the page carries no message
+/// or no raw user/chat matches the peer, which ends the pass.
+fn archive_page_anchor(page: &ArchivePage) -> Option<(i32, i32, grammers_client::tl::enums::InputPeer)> {
+    let message = page.messages.last()?;
+    let grammers_client::tl::enums::Message::Message(inner) = message else {
+        return None;
+    };
+    let peer_ref = match &inner.peer_id {
+        grammers_client::tl::enums::Peer::User(peer) => PeerRef::from(
+            page.users
+                .iter()
+                .find(|user| user.id() == peer.user_id)?,
+        ),
+        grammers_client::tl::enums::Peer::Chat(peer) => PeerRef::from(
+            page.chats
+                .iter()
+                .find(|chat| chat.id() == peer.chat_id)?,
+        ),
+        grammers_client::tl::enums::Peer::Channel(peer) => PeerRef::from(
+            page.chats
+                .iter()
+                .find(|chat| chat.id() == peer.channel_id)?,
+        ),
+    };
+    Some((
+        inner.date,
+        inner.id,
+        grammers_client::tl::enums::InputPeer::from(&peer_ref),
+    ))
+}
+
+/// Map one raw archive page into the same events the main pass emits: a room
+/// row plus list metadata per dialog, with `archived = true`. Folder/community
+/// pseudo entries have no room and are skipped. Returns false when the event
+/// channel is closed.
+///
+/// ponytail: grammers 0.12 keeps `PeerMap` and `Dialog::new` crate-private, so
+/// the raw pass builds `Dialog` values with `last_message: None` — archived
+/// rows sync flags, unread and avatars but no snapshot watermark or preview.
+/// Upgrade when grammers exposes a peer map or a public `Dialog::new`.
+async fn emit_archive_page(
+    client: &Client,
+    page: &ArchivePage,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    peers: &mut BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
+) -> bool {
+    let mut resolved: HashMap<PeerId, Peer> = HashMap::new();
+    for user in &page.users {
+        let peer = Peer::User(User::from_raw(client, user.clone()));
+        resolved.insert(peer.id(), peer);
+    }
+    for chat in &page.chats {
+        let peer = Peer::from_raw(client, chat.clone());
+        resolved.insert(peer.id(), peer);
+    }
+    for raw_dialog in &page.dialogs {
+        let grammers_client::tl::enums::Dialog::Dialog(raw) = raw_dialog else {
+            continue;
+        };
+        let Some(peer) = resolved.get(&PeerId::from(&raw.peer)) else {
+            continue;
+        };
+        let dialog = Dialog {
+            raw: raw_dialog.clone(),
+            peer: peer.clone(),
+            last_message: None,
+        };
+        let Some(snapshot) = dialog_snapshot(&dialog, true) else {
+            continue;
+        };
+        if let Ok(Some(reference)) = peer.to_ref().await {
+            peers.insert(RoomId::new(snapshot.room_id.clone()), reference);
+        }
+        for event in dialog_events(snapshot) {
+            if !emit(events, wake, event).await {
+                return false;
+            }
+        }
+        if !emit_peer_avatar(peer, events, wake, seen_avatars).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Telegram's archive is folder 1, which `client.iter_dialogs` never returns:
+/// this raw `messages.getDialogs` pass pages it and emits every dialog with
+/// `archived = true` through the same snapshot -> events mapping as the main
+/// folder. Paging mirrors grammers' `DialogIter`: a full `DialogsSlice`
+/// advances the cursor from the page's oldest message; a short page, a final
+/// `Dialogs` or a `DialogsNotModified` ends the pass. A long flood-wait sleeps
+/// the worker and is retried a bounded number of times, then the pass ends
+/// silently (the main folder's progress already reported the sync).
+async fn load_archived_dialogs(
+    client: &Client,
+    events: &mpsc::Sender<ProviderEvent>,
+    wake: &Wake,
+    peers: &mut BTreeMap<RoomId, PeerRef>,
+    seen_avatars: &mut AvatarSeen,
+) {
+    let limit = usize::try_from(ARCHIVE_PAGE_LIMIT).unwrap_or(usize::MAX);
+    let mut offset_date = 0_i32;
+    let mut offset_id = 0_i32;
+    let mut offset_peer = grammers_client::tl::enums::InputPeer::Empty;
+    let mut exclude_pinned = false;
+    let mut floods = 0_u32;
+    loop {
+        let request = grammers_client::tl::functions::messages::GetDialogs {
+            exclude_pinned,
+            folder_id: Some(1),
+            offset_date,
+            offset_id,
+            offset_peer: offset_peer.clone(),
+            limit: ARCHIVE_PAGE_LIMIT,
+            hash: 0,
+        };
+        match client.invoke(&request).await {
+            Ok(dialogs) => {
+                floods = 0;
+                let (page, page_full) = match dialogs {
+                    grammers_client::tl::enums::messages::Dialogs::Dialogs(page) => (
+                        ArchivePage {
+                            dialogs: page.dialogs,
+                            messages: page.messages,
+                            users: page.users,
+                            chats: page.chats,
+                        },
+                        false,
+                    ),
+                    grammers_client::tl::enums::messages::Dialogs::Slice(page) => {
+                        let page_full = page.dialogs.len() >= limit;
+                        (
+                            ArchivePage {
+                                dialogs: page.dialogs,
+                                messages: page.messages,
+                                users: page.users,
+                                chats: page.chats,
+                            },
+                            page_full,
+                        )
+                    }
+                    grammers_client::tl::enums::messages::Dialogs::NotModified(_) => break,
+                };
+                if !emit_archive_page(client, &page, events, wake, peers, seen_avatars).await {
+                    return;
+                }
+                let anchor = archive_page_anchor(&page);
+                if !archive_pager_continues(page_full, anchor.is_some()) {
+                    break;
+                }
+                let Some((date, id, peer)) = anchor else {
+                    break;
+                };
+                offset_date = date;
+                offset_id = id;
+                offset_peer = peer;
+                exclude_pinned = true;
+            }
+            Err(error) => {
+                floods = floods.saturating_add(1);
+                if floods > MAX_FLOOD_RETRIES {
+                    return;
+                }
+                let Some(seconds) = flood_wait_seconds(&error) else {
+                    return;
+                };
+                tokio::time::sleep(Duration::from_secs(u64::from(seconds.max(1)))).await;
+            }
+        }
+    }
 }
 
 async fn push_room(

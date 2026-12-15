@@ -34,6 +34,7 @@ use provider_slack::{
     slack_auth_transition, slack_backoff_after, slack_bump_backoff, slack_cred_source,
     slack_error_class, slack_history_limit, slack_initial_backoff, slack_retry_after,
     slack_should_retry, slack_socket_disconnect_state, slack_socket_error_class,
+    socket_signal_kept,
 };
 use slack_morphism::errors::{
     SlackClientError, SlackClientProtocolError, SlackClientSocketModeProtocolError,
@@ -296,6 +297,19 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
     check(
         classify_socket_error(parse_error().as_ref()) == SlackSocketError::Parse,
         "a JSON protocol error classifies as an ignored parse error",
+    )?;
+
+    check(
+        !socket_signal_kept(true, true),
+        "a failure from the socket connect replaced is dropped, never replayed",
+    )?;
+    check(
+        socket_signal_kept(true, false),
+        "a failure from the live socket still disconnects",
+    )?;
+    check(
+        socket_signal_kept(false, true) && socket_signal_kept(false, false),
+        "messages always survive a socket replacement",
     )?;
 
     let env = |key: &str| match key {
