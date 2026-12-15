@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use chat_core::{
     AppAction, AuthState, FoldEscape, FoldRoomKey, FoldRowFacts, FoldView, Platform, Room, RoomId,
-    SEARCH_PAGE_MAX, UnifiedMessage, fold_escape_step, fold_next_unread, fold_unread_visible,
-    inbox_cmp,
+    SEARCH_PAGE_MAX, UnifiedMessage, collapse_whitespace, fold_escape_step, fold_next_unread,
+    fold_unread_visible, inbox_cmp,
 };
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use rune::{Cx, El, GrowthSpec, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input};
@@ -337,9 +337,26 @@ fn filter_segment(s: &Ui, theme: &AppTheme) -> El {
         .key("inbox-filter")
 }
 
+/// The debounced run re-fires without a typed change (the field's display
+/// sync), and Enter re-submits the same query: an identical query that
+/// already completed keeps its loaded hits, a changed or unfinished one
+/// always re-runs from the first page. Mirrors `search_rerun` in
+/// spec/LAWS.bend.
+///
+/// LAW: search_rerun_completed_keeps
+/// LAW: search_rerun_unfinished_runs
+/// LAW: search_rerun_changed_runs
+/// LAW: search_rerun_fresh_runs
+pub(crate) fn search_rerun(same: bool, done: bool) -> bool {
+    !(same && done)
+}
+
 /// Runs the search box query from the first page.
 pub(crate) fn run_search(s: &mut Ui) {
     let query = s.search.text.trim().to_owned();
+    if !search_rerun(query == s.search_query, s.search_done) {
+        return;
+    }
     s.search_offset = 0;
     s.search_hits.clear();
     s.search_error = None;
@@ -484,13 +501,14 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, theme: &AppTheme) -> El {
         .app
         .rooms()
         .find(|room| room.platform == hit.platform() && room.id.as_str() == hit.room_id().as_str())
-        .map_or_else(|| hit.room_id().to_string(), |room| room.name.clone());
+        .map_or_else(|| hit.room_id().to_string(), |room| collapse_whitespace(&room.name));
     let platform = hit.platform();
     let room_id = hit.room_id().clone();
     let message_id = hit.id().clone();
     let target = hit.clone();
     let title = format!("{} · {}", platform_label(platform), room_name);
-    let body = content_text(hit.content());
+    // The hit row is a fixed rect too: the body renders as one truncated line.
+    let body = collapse_whitespace(&content_text(hit.content()));
     theme.motion.row(
         row()
             .key(format!("hit-{}", hit.id()))
@@ -500,6 +518,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, theme: &AppTheme) -> El {
             .gap(8.0)
             .center_y()
             .radius(theme.kit.radius.md)
+            .clip_rounded(theme.kit.radius.md)
             .fill(c.bg_base.alpha(0.0))
             .on_press_tx(move |s: &mut Ui, tx| {
                 s.highlight = Some(message_id.clone());
@@ -579,6 +598,10 @@ fn room_row(
         .gap(10.0)
         .center_y()
         .radius(theme.kit.radius.md)
+        // The row is a fixed rect: clip everything it draws (preview text
+        // included) to its own bounds, so no message can bleed into the
+        // neighbouring rows.
+        .clip_rounded(theme.kit.radius.md)
         .fill(if picked { c.pressed } else { c.bg_base.alpha(0.0) })
         .on_press(move |s: &mut Ui| {
             s.room_cursor = index;
@@ -613,6 +636,7 @@ fn room_row(
                         .center_y()
                         .child(
                             text(entry.preview.clone())
+                                .key(format!("room-preview-{}-{}", platform.as_str(), room.id))
                                 .font(theme.kit.ty.small)
                                 .color(preview_color)
                                 .truncate()
@@ -627,7 +651,7 @@ fn room_row(
         )
         .child(
             col()
-                .key("room-meta")
+                .key(format!("room-meta-{}-{}", platform.as_str(), room.id))
                 .items_end()
                 .gap(4.0)
                 .child(
@@ -690,7 +714,9 @@ pub(crate) fn platform_badge(platform: Platform, _theme: &AppTheme) -> El {
 }
 
 fn room_preview(message: &UnifiedMessage) -> String {
-    let body = content_text(message.content());
+    // The row draws one preview line: every whitespace run in the message
+    // collapses to a single space before the row renders it.
+    let body = collapse_whitespace(&content_text(message.content()));
     if message.is_from_me() {
         format!("You: {body}")
     } else {
