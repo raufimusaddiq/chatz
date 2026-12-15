@@ -253,6 +253,20 @@ pub fn slack_socket_error_class(kind: SlackSocketError) -> SlackSocketAction {
     }
 }
 
+/// Whether a queued Socket Mode signal survives a reconnect. A failure from
+/// the socket that `connect` replaced is stale and never moves the slot
+/// again; a live socket's failure still disconnects, and messages always
+/// survive because they are content, not socket health. Mirrors
+/// `socket_signal_kept` in spec/LAWS.bend. Called by
+/// `MorphismTransport::connect`'s signal drain.
+///
+/// LAW: slack_stale_failure_dropped
+/// LAW: slack_live_failure_kept
+/// LAW: slack_message_always_kept
+pub fn socket_signal_kept(is_failed: bool, socket_replaced: bool) -> bool {
+    !(is_failed && socket_replaced)
+}
+
 /// Failures inside the provider.
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {

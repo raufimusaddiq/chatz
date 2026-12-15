@@ -5404,3 +5404,47 @@ law lightbox_next_advances:
 
 law lightbox_next_stops_at_end:
   {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 8: Slack external uploads + stale Socket Mode failure signals
+# ---------------------------------------------------------------------------
+# files.upload is deprecated: a file send is now files.getUploadURLExternal ->
+# upload the bytes -> files.completeUploadExternal. The flow itself changes no
+# state rule (any step failing still fails the send); the rule below is the
+# Socket Mode visibility half.
+#
+# connect() replaces a dead socket. Failure signals the replaced socket
+# already queued are stale: replaying them would emit another
+# Disconnected/Connected cycle after the new socket is up, so a stale failure
+# is dropped while a live socket's failure still disconnects
+# (slack_socket_disconnect_emits). Messages always survive: they are content,
+# not socket health. Rust counterpart: provider_slack::socket_signal_kept,
+# called from MorphismTransport::connect's signal drain.
+
+type SocketSignalKind is Data:
+  SSKMessage{}
+  SSKFailed{}
+
+type SocketAge is Data:
+  SSAgeLive{}
+  SSAgeReplaced{}
+
+def socket_signal_kept(kind: SocketSignalKind, age: SocketAge) -> Bool:
+  match kind:
+    case SSKFailed{}:
+      match age:
+        case SSAgeReplaced{}:
+          False{}
+        case _:
+          True{}
+    case _:
+      True{}
+
+law slack_stale_failure_dropped:
+  {socket_signal_kept(SSKFailed{}, SSAgeReplaced{}) == False{} : Bool}
+
+law slack_live_failure_kept:
+  {socket_signal_kept(SSKFailed{}, SSAgeLive{}) == True{} : Bool}
+
+law slack_message_always_kept:
+  {socket_signal_kept(SSKMessage{}, SSAgeReplaced{}) == True{} : Bool}

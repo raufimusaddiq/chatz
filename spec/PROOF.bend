@@ -1985,3 +1985,13 @@ def Laws.lightbox_next_advances():
 
 def Laws.lightbox_next_stops_at_end():
   {==}
+
+# Item 8: Slack external uploads + stale Socket Mode failure signals.
+def Laws.slack_stale_failure_dropped():
+  {==}
+
+def Laws.slack_live_failure_kept():
+  {==}
+
+def Laws.slack_message_always_kept():
+  {==}
