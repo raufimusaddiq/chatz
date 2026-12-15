@@ -665,14 +665,14 @@ fn data_card(s: &Ui, theme: &AppTheme) -> El {
         vec![
             data_path_row(
                 "settings-open-app-folder",
-                "App data (settings, database, Telegram session)",
+                "App data (settings, database, Telegram session, WhatsApp wa-native.sqlite)",
                 &s.data_dir,
                 theme,
                 open_data_folder,
             ),
             data_path_row(
                 "settings-open-sidecar-folder",
-                "Sidecar data (WhatsApp, Instagram, Messenger)",
+                "Sidecar data (Instagram, Messenger, WhatsApp sidecar fallback)",
                 &s.sidecar_dir,
                 theme,
                 open_sidecar_folder,
