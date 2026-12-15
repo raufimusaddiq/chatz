@@ -1,23 +1,25 @@
-//! Main window shell: theme/motion/a11y resolution, SplitView shell, toolbar, toast overlay, and keyboard shortcuts.
+//! Main window shell: theme/motion/a11y resolution, Fold single-column
+//! shell, minimal shipping titlebar, toast overlay, and keyboard shortcuts.
 
-use chat_core::{FoldSignal, Platform, PlatformStatus, ThemePreference, fold_expand};
+use std::time::Instant;
+
+use chat_core::{FoldLayer, FoldView, Platform, ThemePreference, fold_escape_ladder_step};
 use rune::tok;
-use rune::{Color, Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, text};
-use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView, Toolbar, is_sidebar_toggle};
+use rune::{Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
+use rune_kit::shell::WindowTitlebar;
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
-use crate::auth::{relink_button, retry_button, sign_out_slack, welcome_view};
-use crate::conversation::{auth_panel_for, chat_area, fold_back};
+use crate::auth::welcome_view;
+use crate::conversation::chat_area;
 use crate::design::a11y;
-use crate::design::avatar::Avatar;
-use crate::design::chat_fx;
 use crate::design::icons::Icon;
 use crate::design::motion::Motion;
 use crate::design::theme::{self, Roles};
 use crate::design::window;
-use crate::room_list::{platform_badge, room_list, toggle_room_mute};
+use crate::design::window::FOLD_COLUMN_MAX;
+use crate::room_list::{escape_search_step, room_list};
 use crate::settings::settings_view;
-use crate::{Screen, Ui, now_ms, platform_label, status_color, status_text};
+use crate::{SEARCH_DEBOUNCE, Screen, Ui};
 
 pub mod sidebar;
 
@@ -73,35 +75,69 @@ pub(crate) fn platform_icon(platform: Platform) -> Icon {
 }
 
 /// Global keyboard shortcuts wired into `AppSpec::on_key`:
-/// - `Shift+Cmd/Ctrl+B`: toggle collapsible sidebar (`rune-kit::shell::is_sidebar_toggle`)
-/// - `Cmd/Ctrl+K`: focus the room search field
+/// - `Cmd/Ctrl+K`: focus the titlebar search field (same field from any view)
 /// - `Ctrl+Tab` / skip-to-composer (`a11y::is_skip_composer`): focus the composer
 /// - `Cmd/Ctrl+,`: toggle Settings screen
-/// - `Escape`: dismiss overlays (quick reactions, emoji picker, in-chat search)
-pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// - `Escape`: dismiss the top layer, then the two-step search return path
+///   (return to the query, clear it, then fold), then nothing.
+pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::media::handle_lightbox_key(s, ev) {
         return true;
     }
-    if ev.key == Key::Escape {
-        if s.media_ui.context_menu.take().is_some() {
-            return true;
-        }
-        if s.quick_react_for.take().is_some() {
-            return true;
-        }
-        if s.emoji_open {
-            s.emoji_open = false;
-            a11y::focus_overlay(false, "emoji-button", tx);
-            return true;
-        }
-        if s.chat_search_open {
-            s.chat_search_open = false;
-            s.chat_search = rune::TextEdit::new("");
-            return true;
-        }
-        if fold_expand(s.fold_view, FoldSignal::Back) != s.fold_view {
-            fold_back(s);
-            return true;
+    // Item 20: Escape in Settings returns to the previous Main context.
+    if ev.key == Key::Escape && s.screen == Screen::Settings {
+        crate::settings::settings_back(s);
+        return true;
+    }
+    if ev.key == Key::Escape && s.screen == Screen::Main {
+        // Item 19: the nested ladder. Top layer first: zoom-fit, lightbox
+        // close, overlays, chat search, expanded conversation, query, clear.
+        let lightbox_open = s.media_ui.lightbox.is_some();
+        let zoomed = lightbox_open && s.media_ui.lightbox_zoom.owns_escape();
+        let overlay_open = s.media_ui.context_menu.is_some()
+            || s.quick_react_for.is_some()
+            || s.emoji_open;
+        let has_query = !s.search_query.is_empty() || !s.search.text.is_empty();
+        match fold_escape_ladder_step(
+            lightbox_open,
+            zoomed,
+            overlay_open,
+            s.chat_search_open,
+            s.fold_view == FoldView::Expanded,
+            has_query,
+        ) {
+            FoldLayer::ZoomFit => {
+                s.media_ui.lightbox_zoom.fit(tx);
+                return true;
+            }
+            FoldLayer::Lightbox => {
+                crate::media::clear_lightbox(s);
+                return true;
+            }
+            FoldLayer::Overlay => {
+                if s.media_ui.context_menu.take().is_some() {
+                    return true;
+                }
+                if s.quick_react_for.take().is_some() {
+                    return true;
+                }
+                if s.emoji_open {
+                    s.emoji_open = false;
+                    a11y::focus_overlay(false, "emoji-button", tx);
+                    return true;
+                }
+                // Unreachable: overlay_open was computed from these three.
+                return false;
+            }
+            FoldLayer::ChatSearch => {
+                s.chat_search_open = false;
+                s.chat_search = TextEdit::new("");
+                return true;
+            }
+            FoldLayer::Fold | FoldLayer::ReturnQuery | FoldLayer::ClearQuery => {
+                return escape_search_step(s);
+            }
+            FoldLayer::None => {}
         }
     }
     // Alt+N: explicit Next-Unread activation only. Never timer/receipt/incoming.
@@ -112,20 +148,16 @@ pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return crate::conversation::activate_next_unread(s);
     }
     if ev.is_command(',') {
-        s.screen = if s.screen == Screen::Settings {
-            Screen::Main
+        if s.screen == Screen::Settings {
+            crate::settings::settings_back(s);
         } else {
-            Screen::Settings
-        };
+            crate::settings::open_settings(s);
+        }
         return true;
     }
     if s.screen == Screen::Main {
-        if is_sidebar_toggle(ev) {
-            s.sidebar_pane.toggle();
-            return true;
-        }
         if ev.is_command('k') && !ev.mods.alt && !ev.mods.shift {
-            tx.focus("search-input", true);
+            tx.focus("fold-search-input", true);
             return true;
         }
         if a11y::is_skip_composer(&ev.key, &ev.mods) {
@@ -167,17 +199,23 @@ pub(crate) fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 pub(crate) fn main_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
-    let toolbar = main_toolbar(s, cx, theme);
-    let mut main_content = col()
-        .key("main-content")
+    let _ = window::fold_geometry_ok();
+    // Item 18 (B3): centred single column, capped at FOLD_COLUMN_MAX (880).
+    // Item 19 hook stays at `fold_body` below.
+    let mut body = col()
+        .key("fold-body")
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
         .min_w(0.0);
 
+    body = body.child(syncing_strip(s, theme));
+
+    let _ = &s.sidebar_pane;
+
     // Persistence failure notice: visible, never a silent downgrade.
     if let Some(error) = s.store_error.as_ref() {
-        main_content = main_content.child(
+        body = body.child(
             row()
                 .key("store-error")
                 .w_full()
@@ -198,242 +236,251 @@ pub(crate) fn main_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
         );
     }
 
-    main_content = main_content.child(
-        row()
+    body = body.child(fold_body(s, cx, theme));
+
+    let column = col()
+        .key("fold-column")
+        .w_full()
+        .max_w(FOLD_COLUMN_MAX)
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(fold_titlebar(s, cx, theme))
+        .child(body);
+
+    row()
+        .key("fold-shell")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .center()
+        .child(column)
+}
+
+/// Item 19: Expanded mounts the in-place conversation here: the 72pt
+/// identity bar (Back/Chats return), then `chat_area` (growing history,
+/// 74pt composer, 68pt named Next row). In List the selected room's header
+/// strip keeps the `chat-header` key (smoke hook) and names the provider
+/// the row will open, per the identity line budget.
+fn fold_body(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
+    match s.fold_view {
+        FoldView::List => col()
+            .key("fold-list")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .min_w(0.0)
-            .child(room_list(s, cx, theme))
-            .child(el().w(1.0).h_full().fill(theme.kit.c.border_weak))
+            .child(chat_header_strip(s, theme))
+            .child(room_list(s, cx, theme)),
+        FoldView::Expanded => col()
+            .key("fold-expanded")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(expanded_identity_bar(s, theme))
             .child(chat_area(s, cx, theme)),
-    );
-
-    let total_unread = s.app.total_unread(now_ms());
-    SplitView::new(main_content)
-        .sidebar(
-            &s.sidebar_pane,
-            |s: &mut Ui| &mut s.sidebar_pane,
-            sidebar::platform_sidebar(s, theme),
-        )
-        .toolbar(toolbar)
-        .titlebar_inset(cx.titlebar_inset())
-        .frame_inset(8.0)
-        .toolbar_in_panel()
-        .sidebar_padding(14.0, 10.0)
-        .sidebar_toggle(
-            SidebarToggle::new()
-                .size(ControlSize::Regular)
-                .past_lights(16.0)
-                .edge(18.0)
-                .gap(4.0)
-                .in_header()
-                .unread(total_unread > 0),
-        )
-        .pane_motion(
-            PaneMotion::new()
-                .spring(Spring::new(0.3, 0.0))
-                .scale_with_width(480.0, 0.15, 0.3)
-                .fade_tail(0.15),
-        )
-        .sidebar_peek(SidebarPeek::new())
-        .reduced_motion(cx.is_reduced_motion())
-        .build(&theme.kit)
+    }
 }
 
-fn main_toolbar(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> Toolbar {
-    let mut tb = Toolbar::new();
-    let caption_pad = cx.chrome_insets().trailing;
-
+/// Item 19: the 72pt identity bar. Names the provider (never a bare room
+/// name); Back/Chats folds back without opening anything.
+fn expanded_identity_bar(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
     let selected = s.selected.as_ref().and_then(|(platform, id)| {
         s.app
             .rooms()
             .find(|room| room.platform == *platform && room.id.as_str() == id.as_str())
     });
-
-    if let Some(auth_platform) = auth_panel_for(s) {
-        tb = tb.leading(
-            row()
-                .key("chat-header")
-                .gap(8.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .child(platform_icon(auth_platform).element(18.0, theme::brand(auth_platform)))
-                .child(
-                    text(format!("{} — Sign in", platform_label(auth_platform)))
-                        .font(theme.kit.ty.ui_medium)
-                        .color(theme.kit.c.text_base)
-                        .truncate(),
-                ),
-        );
-    } else if let Some(room) = selected {
-        let sync = s.app.sync_state(room.platform);
-        let status = sidebar::displayed_platform_status(s, room.platform);
-        let member_count = s
-            .app
-            .room(room.platform, &room.id)
-            .map(|state| {
-                let mut names = std::collections::BTreeSet::new();
-                for message in state.messages() {
-                    if let Some(name) = message.sender_name() {
-                        names.insert(name.to_owned());
-                    }
-                }
-                names.len().saturating_add(1)
-            })
-            .unwrap_or(0);
-        let status_line = match status {
-            PlatformStatus::UpToDate => platform_label(room.platform).to_owned(),
-            PlatformStatus::Error => s
-                .auth_error
-                .clone()
-                .unwrap_or_else(|| String::from("Sync stopped.")),
-            _ => status_text(status, sync),
-        };
-        let typing_live = s.typing.as_ref().filter(|typing| {
-            typing.platform == room.platform
-                && typing.room.as_str() == room.id.as_str()
-                && typing.until > now_ms()
-        });
-        let title = sidebar::room_title(s, room);
-        let subtitle_el = if let Some(typing) = typing_live {
-            let who = typing.name.clone().unwrap_or_else(|| room.name.clone());
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(chat_fx::typing_indicator(&theme.kit))
-                .child(
-                    text(format!("{who} is typing"))
-                        .font(theme.kit.ty.small)
-                        .color(theme.roles.accent_text)
-                        .truncate(),
-                )
-        } else {
-            let sub = if member_count > 2 {
-                format!("{member_count} members · {status_line}")
-            } else {
-                status_line
-            };
-            let color = if status == PlatformStatus::UpToDate {
-                theme.kit.c.text_muted
-            } else {
-                status_color(status, &theme.roles, &theme.kit)
-            };
-            text(sub).font(theme.kit.ty.small).color(color).truncate()
-        };
-
-        let mut avatar = Avatar::new(&title)
-            .platform(room.platform)
-            .size(28.0)
-            .dark(theme.dark);
-        if status == PlatformStatus::UpToDate {
-            avatar = avatar.online(theme.roles.success);
-        }
-
-        tb = tb.leading(
-            row()
-                .key("chat-header")
-                .gap(10.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .child(avatar.build())
-                .child(
-                    col()
-                        .key("chat-title")
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .shrink()
-                                .min_w(0.0)
-                                .child(
-                                    text(title)
-                                        .font(theme.kit.ty.ui_medium)
-                                        .color(theme.kit.c.text_base)
-                                        .truncate()
-                                        .shrink()
-                                        .min_w(0.0),
-                                )
-                                .child(platform_badge(room.platform, theme)),
-                        )
-                        .child(subtitle_el),
-                ),
-        );
-
-        let mute_key = (room.platform, room.id.clone());
-        let muted = s
-            .app
-            .room(room.platform, &room.id)
-            .is_some_and(|state| state.is_muted(now_ms()));
-
-        tb = tb.trailing(
-            IconButton::new(Icon::Search.glyph())
+    let Some(room) = selected else {
+        return row()
+            .key("chat-header")
+            .w_full()
+            .h(window::FOLD_IDENTITY_H)
+            .a11y_hidden();
+    };
+    let title = sidebar::room_title(s, room);
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(window::FOLD_IDENTITY_H)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            IconButton::new(Icon::ChevronLeft.glyph())
                 .control_size(ControlSize::Regular)
                 .variant(IconButtonVariant::GhostMuted)
-                .expanded(s.chat_search_open)
-                .label("Search in conversation")
+                .label("Chats")
+                .help("Back to chats")
                 .on_press(|s: &mut Ui| {
-                    s.chat_search_open = !s.chat_search_open;
+                    crate::conversation::fold_back(s);
                 })
                 .build(&theme.kit)
-                .key("chat-search-toggle"),
-        );
-        match status {
-            PlatformStatus::Error => {
-                tb = tb.trailing(retry_button(room.platform, theme));
-            }
-            PlatformStatus::HistoryMissing => {
-                tb = tb.trailing(relink_button(theme));
-            }
-            _ if room.platform == Platform::Slack => {
-                tb = tb.trailing(
-                    crate::design::controls::button(
-                        &theme.kit,
-                        crate::design::controls::Kind::Ghost,
-                        "Sign out",
-                        crate::design::controls::Size::Sm,
-                    )
-                    .on_press(sign_out_slack)
-                    .build(&theme.kit)
-                    .key("slack-sign-out"),
-                );
-            }
-            _ => {}
-        }
-        tb = tb.trailing(
-            IconButton::new(if muted {
-                Icon::Mute.glyph()
-            } else {
-                Icon::Unmute.glyph()
-            })
-            .control_size(ControlSize::Regular)
-            .variant(IconButtonVariant::GhostMuted)
-            .label(if muted { "Unmute" } else { "Mute" })
-            .on_press(move |s: &mut Ui| toggle_room_mute(s, mute_key.clone()))
-            .build(&theme.kit)
-            .key("mute-room"),
-        );
-    } else {
-        tb = tb.leading(
+                .key("fold-back"),
+        )
+        .child(crate::design::avatar::Avatar::new(&title).platform(room.platform).size(44.0).dark(theme.dark).build())
+        .child(
+            col()
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(theme.kit.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(sidebar::platform_status_line(s, theme, room.platform)),
+        )
+        .child(el().grow(1.0))
+        .child(
             row()
-                .key("chat-header")
+                .key("chat-header-actions")
+                .gap(4.0)
+                .center_y(),
+        )
+}
+
+/// The selected room's identity strip (Item 19 grows the full header here).
+fn chat_header_strip(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let selected = s.selected.as_ref().and_then(|(platform, id)| {
+        s.app
+            .rooms()
+            .find(|room| room.platform == *platform && room.id.as_str() == id.as_str())
+    });
+    let Some(room) = selected else {
+        return row()
+            .key("chat-header")
+            .w_full()
+            .h(1.0)
+            .a11y_hidden();
+    };
+    let title = sidebar::room_title(s, room);
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(52.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(crate::design::avatar::Avatar::new(&title).platform(room.platform).size(36.0).dark(theme.dark).build())
+        .child(
+            col()
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(theme.kit.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(sidebar::platform_status_line(s, theme, room.platform)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("chat-header-actions")
+                .gap(4.0)
+                .center_y(),
+        )
+}
+
+/// Item 18: minimal shipping titlebar. Native window controls are drawn by
+/// the runtime over the trailing inset; this band carries only ChatMux
+/// identity, the unified `Ctrl/Cmd+K` search field, and Settings.
+fn fold_titlebar(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let band = WindowTitlebar::from_insets(cx.chrome_insets())
+        .key("fold-titlebar")
+        .fill(c.bg_deep)
+        .leading(
+            row()
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text("Select a room")
+                    text("ChatMux")
                         .font(theme.kit.ty.ui_medium)
-                        .color(theme.kit.c.text_base),
+                        .color(c.text_base),
                 ),
+        )
+        .tabs(
+            row()
+                .w_full()
+                .center_y()
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("fold-search")
+                        .center_y()
+                        .w(320.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .radius(theme.kit.radius.md)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_weak)
+                        .child(Icon::Search.element(14.0, c.text_muted).a11y_hidden())
+                        .child(
+                            text_input(&s.search, theme.kit.ty.ui_compact)
+                                .key("fold-search-input")
+                                .single_line()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .label("Search chats")
+                                .placeholder("Search chats", c.text_faint)
+                                .color(c.text_base)
+                                .on_edit(|s: &mut Ui| {
+                                    s.search_via_titlebar = true;
+                                    s.search_due =
+                                        Some(Instant::now() + SEARCH_DEBOUNCE);
+                                    &mut s.search
+                                })
+                                .on_submit(|s: &mut Ui, _tx| {
+                                    crate::room_list::run_search(s);
+                                }),
+                        )
+                        .no_window_drag(),
+                )
+                .child(el().grow(1.0)),
+        )
+        .trailing(
+            IconButton::new(Icon::Settings.glyph())
+                .control_size(ControlSize::Regular)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Settings")
+                .on_press(|s: &mut Ui| {
+                    if s.screen == Screen::Settings {
+                        crate::settings::settings_back(s);
+                    } else {
+                        crate::settings::open_settings(s);
+                    }
+                })
+                .build(&theme.kit)
+                .key("fold-settings"),
         );
-    }
+    band.build(&theme.kit)
+}
 
-    if caption_pad > 0.0 {
-        tb = tb.trailing(el().w(caption_pad).h(1.0).a11y_hidden());
+/// Item 18: busy platforms read with `Loader` under the titlebar. The old
+/// sidebar's per-platform rows are gone; sync progress now lives in the
+/// conversation header (Item 19) and Settings (Item 20).
+fn syncing_strip(s: &Ui, theme: &AppTheme) -> El {
+    let mut strip = row()
+        .key("syncing-strip")
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .gap(16.0)
+        .center_y();
+    let mut any = false;
+    for platform in crate::ALL_PLATFORMS {
+        let status = sidebar::displayed_platform_status(s, platform);
+        if matches!(
+            status,
+            chat_core::PlatformStatus::Connecting | chat_core::PlatformStatus::Syncing
+        ) {
+            any = true;
+            strip = strip.child(sidebar::platform_busy(s, theme, platform));
+        }
     }
-    tb
+    if any { strip } else { el().key("syncing-strip") }
 }
