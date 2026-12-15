@@ -1028,7 +1028,14 @@ pub(crate) fn render_lightbox(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> Option<E
         overlay = overlay.child(
             row()
                 .key("lightbox-caption")
-                .pin(Some(40.0), None, Some(40.0), Some(64.0))
+                // Item 19: centered above the zoom bar (bar bottom PAD 12 +
+                // height ~36), never over it.
+                .pin(
+                    Some(40.0),
+                    None,
+                    Some(40.0),
+                    Some(crate::design::window::FOLD_CAPTION_BOTTOM),
+                )
                 .justify_center()
                 .child(
                     row()

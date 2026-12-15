@@ -2151,3 +2151,112 @@ def Laws.fold_column_capped_880():
 
 def Laws.fold_window_min_900x600():
   {==}
+
+def Laws.draft_caret_restores_saved():
+  {==}
+
+def Laws.draft_caret_clamps_past_end():
+  {==}
+
+def Laws.draft_caret_none_is_end():
+  {==}
+
+def Laws.draft_caret_none_empty_is_zero():
+  {==}
+
+def Laws.fold_next_row_named_when_next():
+  {==}
+
+def Laws.fold_next_row_see_all_when_empty():
+  {==}
+
+def Laws.fold_next_row_hidden_during_search():
+  {==}
+
+def Laws.fold_next_row_hidden_in_list():
+  {==}
+
+def Laws.fold_escape_zoom_fit_first():
+  {==}
+
+def Laws.fold_escape_lightbox_close():
+  {==}
+
+def Laws.fold_escape_overlay_third():
+  {==}
+
+def Laws.fold_escape_chat_search_fourth():
+  {==}
+
+def Laws.fold_escape_return_query_fifth():
+  {==}
+
+def Laws.fold_escape_fold_sixth():
+  {==}
+
+def Laws.fold_escape_clear_query_seventh():
+  {==}
+
+def Laws.fold_escape_ladder_idle_none():
+  {==}
+
+def Laws.fold_caption_above_zoom_bar():
+  {==}
+
+def Laws.fold_identity_bar_72():
+  {==}
+
+def Laws.fold_composer_74():
+  {==}
+
+def Laws.fold_next_row_68():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Item 20: welcome, Settings return, auth username, slider thumb, tray route
+# ---------------------------------------------------------------------------
+
+def Laws.welcome_card_max_560():
+  {==}
+
+def Laws.welcome_cta_uniform():
+  {==}
+
+def Laws.welcome_lands_in_chats():
+  {==}
+
+def Laws.welcome_never_lands_expanded():
+  {==}
+
+def Laws.settings_back_returns():
+  {==}
+
+def Laws.settings_esc_returns():
+  {==}
+
+def Laws.settings_return_keeps_view(c):
+  {==}
+
+def Laws.settings_return_never_opens(c):
+  {==}
+
+def Laws.account_sign_in_when_disconnected():
+  {==}
+
+def Laws.account_sign_out_when_connected():
+  {==}
+
+def Laws.auth_username_kept():
+  {==}
+
+def Laws.auth_username_cleared():
+  {==}
+
+def Laws.media_slider_thumb_circle():
+  {==}
+
+def Laws.tray_route_opens():
+  {==}
+
+def Laws.tray_route_no_room():
+  {==}

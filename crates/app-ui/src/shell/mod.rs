@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use chat_core::{FoldView, Platform, ThemePreference};
+use chat_core::{FoldLayer, FoldView, Platform, ThemePreference, fold_escape_ladder_step};
 use rune::tok;
 use rune::{Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 use rune_kit::shell::WindowTitlebar;
@@ -80,29 +80,64 @@ pub(crate) fn platform_icon(platform: Platform) -> Icon {
 /// - `Cmd/Ctrl+,`: toggle Settings screen
 /// - `Escape`: dismiss the top layer, then the two-step search return path
 ///   (return to the query, clear it, then fold), then nothing.
-pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::media::handle_lightbox_key(s, ev) {
         return true;
     }
-    if ev.key == Key::Escape {
-        if s.media_ui.context_menu.take().is_some() {
-            return true;
-        }
-        if s.quick_react_for.take().is_some() {
-            return true;
-        }
-        if s.emoji_open {
-            s.emoji_open = false;
-            a11y::focus_overlay(false, "emoji-button", tx);
-            return true;
-        }
-        if s.chat_search_open {
-            s.chat_search_open = false;
-            s.chat_search = TextEdit::new("");
-            return true;
-        }
-        if s.screen == Screen::Main && escape_search_step(s) {
-            return true;
+    // Item 20: Escape in Settings returns to the previous Main context.
+    if ev.key == Key::Escape && s.screen == Screen::Settings {
+        crate::settings::settings_back(s);
+        return true;
+    }
+    if ev.key == Key::Escape && s.screen == Screen::Main {
+        // Item 19: the nested ladder. Top layer first: zoom-fit, lightbox
+        // close, overlays, chat search, expanded conversation, query, clear.
+        let lightbox_open = s.media_ui.lightbox.is_some();
+        let zoomed = lightbox_open && s.media_ui.lightbox_zoom.owns_escape();
+        let overlay_open = s.media_ui.context_menu.is_some()
+            || s.quick_react_for.is_some()
+            || s.emoji_open;
+        let has_query = !s.search_query.is_empty() || !s.search.text.is_empty();
+        match fold_escape_ladder_step(
+            lightbox_open,
+            zoomed,
+            overlay_open,
+            s.chat_search_open,
+            s.fold_view == FoldView::Expanded,
+            has_query,
+        ) {
+            FoldLayer::ZoomFit => {
+                s.media_ui.lightbox_zoom.fit(tx);
+                return true;
+            }
+            FoldLayer::Lightbox => {
+                crate::media::clear_lightbox(s);
+                return true;
+            }
+            FoldLayer::Overlay => {
+                if s.media_ui.context_menu.take().is_some() {
+                    return true;
+                }
+                if s.quick_react_for.take().is_some() {
+                    return true;
+                }
+                if s.emoji_open {
+                    s.emoji_open = false;
+                    a11y::focus_overlay(false, "emoji-button", tx);
+                    return true;
+                }
+                // Unreachable: overlay_open was computed from these three.
+                return false;
+            }
+            FoldLayer::ChatSearch => {
+                s.chat_search_open = false;
+                s.chat_search = TextEdit::new("");
+                return true;
+            }
+            FoldLayer::Fold | FoldLayer::ReturnQuery | FoldLayer::ClearQuery => {
+                return escape_search_step(s);
+            }
+            FoldLayer::None => {}
         }
     }
     // Alt+N: explicit Next-Unread activation only. Never timer/receipt/incoming.
@@ -113,11 +148,11 @@ pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return crate::conversation::activate_next_unread(s);
     }
     if ev.is_command(',') {
-        s.screen = if s.screen == Screen::Settings {
-            Screen::Main
+        if s.screen == Screen::Settings {
+            crate::settings::settings_back(s);
         } else {
-            Screen::Settings
-        };
+            crate::settings::open_settings(s);
+        }
         return true;
     }
     if s.screen == Screen::Main {
@@ -223,9 +258,11 @@ pub(crate) fn main_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
         .child(column)
 }
 
-/// Item 19 hook: Expanded mounts `chat_area` here. In List the selected
-/// room's header strip keeps the `chat-header` key (smoke hook) and names
-/// the provider the row will open, per the identity line budget.
+/// Item 19: Expanded mounts the in-place conversation here: the 72pt
+/// identity bar (Back/Chats return), then `chat_area` (growing history,
+/// 74pt composer, 68pt named Next row). In List the selected room's header
+/// strip keeps the `chat-header` key (smoke hook) and names the provider
+/// the row will open, per the identity line budget.
 fn fold_body(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
     match s.fold_view {
         FoldView::List => col()
@@ -240,9 +277,66 @@ fn fold_body(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(chat_header_strip(s, theme))
+            .child(expanded_identity_bar(s, theme))
             .child(chat_area(s, cx, theme)),
     }
+}
+
+/// Item 19: the 72pt identity bar. Names the provider (never a bare room
+/// name); Back/Chats folds back without opening anything.
+fn expanded_identity_bar(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let selected = s.selected.as_ref().and_then(|(platform, id)| {
+        s.app
+            .rooms()
+            .find(|room| room.platform == *platform && room.id.as_str() == id.as_str())
+    });
+    let Some(room) = selected else {
+        return row()
+            .key("chat-header")
+            .w_full()
+            .h(window::FOLD_IDENTITY_H)
+            .a11y_hidden();
+    };
+    let title = sidebar::room_title(s, room);
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(window::FOLD_IDENTITY_H)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            IconButton::new(Icon::ChevronLeft.glyph())
+                .control_size(ControlSize::Regular)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Chats")
+                .help("Back to chats")
+                .on_press(|s: &mut Ui| {
+                    crate::conversation::fold_back(s);
+                })
+                .build(&theme.kit)
+                .key("fold-back"),
+        )
+        .child(crate::design::avatar::Avatar::new(&title).platform(room.platform).size(44.0).dark(theme.dark).build())
+        .child(
+            col()
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(theme.kit.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(sidebar::platform_status_line(s, theme, room.platform)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("chat-header-actions")
+                .gap(4.0)
+                .center_y(),
+        )
 }
 
 /// The selected room's identity strip (Item 19 grows the full header here).
@@ -354,11 +448,11 @@ fn fold_titlebar(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Settings")
                 .on_press(|s: &mut Ui| {
-                    s.screen = if s.screen == Screen::Settings {
-                        Screen::Main
+                    if s.screen == Screen::Settings {
+                        crate::settings::settings_back(s);
                     } else {
-                        Screen::Settings
-                    };
+                        crate::settings::open_settings(s);
+                    }
                 })
                 .build(&theme.kit)
                 .key("fold-settings"),

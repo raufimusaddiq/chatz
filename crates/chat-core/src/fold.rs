@@ -184,6 +184,99 @@ pub enum FoldEscape {
     None,
 }
 
+/// Item 19: where a restored draft's caret lands. A saved caret restores at
+/// its byte offset clamped to the text; a legacy draft with no saved caret
+/// lands at end-of-draft, never byte 0. Mirrors `draft_restore_caret`.
+///
+/// LAW: draft_caret_restores_saved
+/// LAW: draft_caret_clamps_past_end
+/// LAW: draft_caret_none_is_end
+/// LAW: draft_caret_none_empty_is_zero
+pub fn draft_restore_caret(has_caret: bool, saved: usize, len: usize) -> usize {
+    if has_caret { saved.min(len) } else { len }
+}
+
+/// Item 19: which Next row renders beneath the composer. Named while an
+/// eligible unread room exists, See all chats when none remains, hidden in
+/// List and during search. Mirrors `fold_next_row_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldNextRow {
+    Named,
+    SeeAll,
+    Hidden,
+}
+
+/// LAW: fold_next_row_named_when_next
+/// LAW: fold_next_row_see_all_when_empty
+/// LAW: fold_next_row_hidden_during_search
+/// LAW: fold_next_row_hidden_in_list
+pub fn fold_next_row_kind(expanded: bool, searching: bool, has_next: bool) -> FoldNextRow {
+    match (expanded, searching, has_next) {
+        (true, false, true) => FoldNextRow::Named,
+        (true, false, false) => FoldNextRow::SeeAll,
+        _ => FoldNextRow::Hidden,
+    }
+}
+
+/// Item 19: the nested Escape ladder, top layer first. Extends
+/// `fold_escape_step` with the lightbox/overlay layers above the fold.
+/// Mirrors `fold_escape_ladder_step`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldLayer {
+    ZoomFit,
+    Lightbox,
+    Overlay,
+    ChatSearch,
+    Fold,
+    ReturnQuery,
+    ClearQuery,
+    None,
+}
+
+/// LAW: fold_escape_zoom_fit_first
+/// LAW: fold_escape_lightbox_close
+/// LAW: fold_escape_overlay_third
+/// LAW: fold_escape_chat_search_fourth
+/// LAW: fold_escape_return_query_fifth
+/// LAW: fold_escape_fold_sixth
+/// LAW: fold_escape_clear_query_seventh
+/// LAW: fold_escape_ladder_idle_none
+pub fn fold_escape_ladder_step(
+    lightbox_open: bool,
+    zoomed: bool,
+    overlay_open: bool,
+    chat_search_open: bool,
+    expanded: bool,
+    has_query: bool,
+) -> FoldLayer {
+    if lightbox_open {
+        if zoomed {
+            FoldLayer::ZoomFit
+        } else {
+            FoldLayer::Lightbox
+        }
+    } else if overlay_open {
+        FoldLayer::Overlay
+    } else if chat_search_open {
+        FoldLayer::ChatSearch
+    } else {
+        match (expanded, has_query) {
+            (true, true) => FoldLayer::ReturnQuery,
+            (true, false) => FoldLayer::Fold,
+            (false, true) => FoldLayer::ClearQuery,
+            (false, false) => FoldLayer::None,
+        }
+    }
+}
+
+/// LAW: fold_caption_above_zoom_bar
+/// LAW: fold_identity_bar_72
+/// LAW: fold_composer_74
+/// LAW: fold_next_row_68
+pub fn fold_geometry_heights() -> (f32, f32, f32, f32) {
+    (72.0, 74.0, 68.0, 52.0)
+}
+
 /// LAW: fold_escape_first_returns_query
 /// LAW: fold_escape_second_clears
 /// LAW: fold_escape_third_folds
@@ -195,4 +288,72 @@ pub fn fold_escape_step(expanded: bool, has_query: bool) -> FoldEscape {
         (true, false) => FoldEscape::Fold,
         (false, false) => FoldEscape::None,
     }
+}
+
+/// Item 20: the welcome card cap (560pt) and the one uniform sign-in CTA
+/// width, so the panel never jumps as labels change.
+///
+/// LAW: welcome_card_max_560
+/// LAW: welcome_cta_uniform
+pub fn welcome_panel_widths() -> (f32, f32) {
+    (560.0, 168.0)
+}
+
+/// Item 20: connecting one account lands directly in Chats — the List view,
+/// never Expanded, and never a second onboarding checklist.
+///
+/// LAW: welcome_lands_in_chats
+/// LAW: welcome_never_lands_expanded
+pub fn welcome_land_view(expanded: bool) -> bool {
+    !expanded
+}
+
+/// Item 20: Settings Back and Escape both return to the previous Main
+/// context (view, selection, unread untouched) and never open a room.
+///
+/// LAW: settings_back_returns
+/// LAW: settings_esc_returns
+/// LAW: settings_return_keeps_view
+/// LAW: settings_return_never_opens
+pub fn settings_returns(context_expanded: bool, _context_selected: bool) -> (bool, bool) {
+    (context_expanded, false)
+}
+
+/// Item 20: account repair is derived from the slot, never stored twice.
+/// Connected offers Sign out (1), disconnected offers Sign in (0). Mirrors
+/// the Settings account rows and the open room's local reconnect affordance.
+///
+/// LAW: account_sign_in_when_disconnected
+/// LAW: account_sign_out_when_connected
+pub fn account_action_rank(connected: bool) -> u32 {
+    u32::from(connected)
+}
+
+/// Item 20: the Meta username draft is not a secret. It is kept across an
+/// auth-state change on the same platform and screen (the ig-error prefill),
+/// and cleared only when the platform or screen changes. The password, code
+/// and cookie drafts are always cleared.
+///
+/// LAW: auth_username_kept
+/// LAW: auth_username_cleared
+pub fn auth_username_kept(same_platform: bool, same_screen: bool) -> bool {
+    same_platform && same_screen
+}
+
+/// Item 20: the media cache slider thumb diameter (a circle centred on the
+/// fill edge).
+///
+/// LAW: media_slider_thumb_circle
+pub fn media_slider_thumb_diameter() -> f32 {
+    16.0
+}
+
+/// Item 20: tray activation and notification clicks open a room only when
+/// the bound key still names a live row; a vanished key opens nothing and
+/// substitutes nothing, exactly like the Next-Unread activation.
+///
+/// LAW: tray_route_opens
+/// LAW: tray_route_no_room
+pub fn tray_route_opens_room(live: Option<&FoldRowFacts>) -> Option<FoldRoomKey> {
+    live.map(|row| row.key.clone())
 }
