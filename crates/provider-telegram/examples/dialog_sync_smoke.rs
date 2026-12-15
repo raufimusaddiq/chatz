@@ -106,6 +106,50 @@ fn main() {
     assert_eq!(compact_badge_label(121_891), "99K+");
     assert_eq!(compact_badge_label(99_000), "99K+");
 
+    // Folder 1 (Archive): the raw pass forces archived even when Telegram
+    // omits folder_id; the main folder archives only on folder_id == 1.
+    assert!(provider_telegram::dialog_archived(true, None));
+    assert!(provider_telegram::dialog_archived(true, Some(0)));
+    assert!(provider_telegram::dialog_archived(false, Some(1)));
+    assert!(!provider_telegram::dialog_archived(false, None));
+    assert!(!provider_telegram::dialog_archived(false, Some(0)));
+
+    // Archive pager: only a full page with a cursor anchor continues; a short
+    // page or a missing anchor ends the pass (no infinite loop).
+    assert!(provider_telegram::archive_pager_continues(true, true));
+    assert!(!provider_telegram::archive_pager_continues(false, true));
+    assert!(!provider_telegram::archive_pager_continues(true, false));
+
+    // An archived dialog maps into the core: the room row plus its archived
+    // flag survive the reducer, the room keeps its own count but adds nothing
+    // to totals (law unread_total_excludes_archived).
+    let archived_id = RoomId::new("-3003");
+    let mut archived_app = AppState::default();
+    for event in dialog_events(DialogSnapshot {
+        room_id: String::from("-3003"),
+        title: String::from("Quiet Lounge"),
+        peer_kind: PeerKind::Group,
+        unread: 7,
+        pinned: false,
+        archived: true,
+        mute_until: None,
+        preview: None,
+        last_timestamp: Some(30),
+    }) {
+        archived_app.reduce(event);
+    }
+    assert_eq!(
+        archived_app
+            .room(Platform::Telegram, &archived_id)
+            .map(|room| room.is_archived()),
+        Some(true)
+    );
+    assert_eq!(
+        archived_app.unread_count(Platform::Telegram, &archived_id),
+        7
+    );
+    assert_eq!(archived_app.total_unread(0), 0);
+
     // T-25 unread race: a snapshot stores the dialog's last-message watermark.
     // A live message at/behind it is already in the server count; a newer one
     // adds on top; an older snapshot never lowers the count.

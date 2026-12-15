@@ -45,8 +45,8 @@ now encrypted at rest with the OS secret store and written atomically
 (temp + fsync + rename). Delete it to force a fresh login.
 
 - **Windows:** DPAPI user scope (`CryptProtectData`) via the maintained,
-  safe `windows-dpapi` crate. No raw FFI lives in this crate; it is
-  `#![forbid(unsafe_code)]` and the wrapper hides the Win32 unsafe calls.
+  safe `windows-dpapi` crate, wrapped by the shared `session-crypto` crate.
+  No raw FFI lives in provider crates; they are `#![forbid(unsafe_code)]`.
 - **Linux/macOS:** a random 256-bit key is stored in the OS keychain with the
   `keyring` crate (Secret Service on Linux, Keychain on macOS) and the file is
   encrypted with XChaCha20-Poly1305 (`chacha20poly1305`).
@@ -94,9 +94,12 @@ one-to-one with the Bend law in `spec/LAWS.bend`:
   older messages also land in SQLite.
 - The sender map (room -> `PeerRef`) lives on the worker; the UI only holds a
   bounded command sender. No `Arc<Mutex<AppState>>`.
-- **Known limitation:** archived chats are not synced yet. `iter_dialogs` in
-  `grammers` 0.12 pages the main folder only; the archive (folder 1) is not
-  fetched until a separate raw `messages.getDialogs` pass is added.
+- **Archived chats:** `iter_dialogs` pages the main folder only, so the worker
+  runs a second raw `messages.getDialogs` pass for folder 1 (Archive) and maps
+  every dialog it returns with `archived = true` into `chat-core` rooms. The
+  pass pages with a cursor (date/id/peer of the page's oldest message) and
+  ends on a short, final or `DialogsNotModified` page (laws
+  `archive_pass_always_archives` / `archive_pager_*` in `spec/LAWS.bend`).
 
 ## Session storage
 
@@ -115,14 +118,15 @@ rusqlite; the two define the same C symbols and fail at link time on Windows.
 No unit tests. Run the gate:
 
 ```powershell
-powershell -File spec/check.ps1
+cargo xtask check
 ```
 
-or just the auth/runtime check:
+or just the provider checks:
 
 ```powershell
 cargo run -p provider-telegram --example auth_flow_smoke
 cargo run -p provider-telegram --example session_encryption_smoke
+cargo run -p provider-telegram --example dialog_sync_smoke
 ```
 
 A real phone/OTP login cannot be completed headlessly (it needs a code from

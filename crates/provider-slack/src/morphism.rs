@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use crate::{
     CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackSocketAction,
     SlackSocketError, SlackTransport, media, slack_error_class, slack_socket_error_class,
+    socket_signal_kept,
 };
 
 /// Socket Mode listener type for the Hyper connector.
@@ -159,6 +160,25 @@ impl MorphismTransport {
         self.pending_avatars.push(avatar);
     }
 
+    /// Drop the failure signals the replaced socket left queued: they would
+    /// replay as another disconnect/reconnect cycle after the new socket is
+    /// up. Messages are content and always survive.
+    fn drain_stale_signals(&mut self) {
+        // `connect` is replacing the socket, so every failure signal already
+        // queued is stale (LAW: slack_stale_failure_dropped).
+        let mut kept: Vec<TransportSignal> = Vec::new();
+        while let Ok(signal) = self.incoming.try_recv() {
+            let failed = matches!(signal, TransportSignal::Failed(_));
+            if socket_signal_kept(failed, true) {
+                kept.push(signal);
+            }
+        }
+        for signal in kept {
+            // The queue was just drained, so re-queueing cannot be full.
+            let _ = self.incoming_tx.try_send(signal);
+        }
+    }
+
     fn record_user_avatar(&mut self, avatar: AvatarRef, room: Option<&RoomId>) {
         if self.known_users.len() >= MAX_KNOWN_USERS {
             self.known_users.clear();
@@ -231,6 +251,8 @@ impl SlackTransport for MorphismTransport {
         if let Some(listener) = self.listener.take() {
             listener.shutdown().await;
         }
+        // Failure signals the dead socket queued are stale from here on.
+        self.drain_stale_signals();
         let session = self.client.open_session(&self.token);
         let auth = session.auth_test().await.map_err(map_error)?;
         self.self_user = Some(auth.user_id.0.clone());
@@ -361,11 +383,11 @@ impl SlackTransport for MorphismTransport {
     }
 
     /// T-29: upload one file and post it as a Slack file message. The ack
-    /// carries the local path so a Failed file row can retry.
-    // ponytail: files.upload is deprecated by Slack in favour of the external
-    // upload flow; it still works and keeps this one call. Upgrade when a
-    // second file feature needs the external flow anyway.
-    #[allow(deprecated)]
+    /// carries the local path so a Failed file row can retry. Item 8: Slack
+    /// deprecated `files.upload`, so the send is the external upload flow —
+    /// `files.getUploadURLExternal`, upload the bytes to the returned URL,
+    /// then `files.completeUploadExternal` sharing the file to the room. Any
+    /// step failing fails the whole send; a retry reruns all three steps.
     async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError> {
         let bytes = std::fs::read(path).map_err(|error| SlackError::Retryable {
             detail: error.to_string(),
@@ -376,15 +398,35 @@ impl SlackTransport for MorphismTransport {
             .unwrap_or_else(|| String::from("file"));
         let size = bytes.len() as u64;
         let session = self.client.open_session(&self.token);
-        let request = SlackApiFilesUploadRequest::new()
-            .with_channels(vec![SlackChannelId(room.as_str().to_owned())])
-            .with_filename(name.clone())
-            .with_binary_content(bytes);
-        let response = session.files_upload(&request).await.map_err(map_error)?;
+        let url_request =
+            SlackApiFilesGetUploadUrlExternalRequest::new(name.clone(), bytes.len());
+        let prepared = session
+            .get_upload_url_external(&url_request)
+            .await
+            .map_err(map_error)?;
+        let file_id = prepared.file_id;
+        let upload_request = SlackApiFilesUploadViaUrlRequest::new(
+            prepared.upload_url,
+            bytes,
+            String::from("application/octet-stream"),
+        );
+        session
+            .files_upload_via_url(&upload_request)
+            .await
+            .map_err(map_error)?;
+        let complete_request =
+            SlackApiFilesCompleteUploadExternalRequest::new(vec![SlackApiFilesComplete::new(
+                file_id.clone(),
+            )])
+            .with_channel_id(SlackChannelId(room.as_str().to_owned()));
+        session
+            .files_complete_upload_external(&complete_request)
+            .await
+            .map_err(map_error)?;
         let mut message = UnifiedMessage::new(
             Platform::Slack,
             room.clone(),
-            MessageId::new(response.file.id.0.clone()),
+            MessageId::new(file_id.0.clone()),
             now_millis(),
             true,
             MessageContent::File {
@@ -698,8 +740,9 @@ fn slack_ts_millis(ts: &str) -> i64 {
     seconds.saturating_mul(1_000).saturating_add(millis)
 }
 
-/// Wall-clock milliseconds for the file-send ack timestamp (T-29). The file
-/// upload response carries no usable ts, so the ack lands at send time.
+/// Wall-clock milliseconds for the file-send ack timestamp (T-29). The
+/// external upload responses carry no ts this path uses, so the ack lands at
+/// send time.
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
