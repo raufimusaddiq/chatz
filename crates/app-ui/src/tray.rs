@@ -1,8 +1,8 @@
 //! System tray icon, desktop notifications, and unread badge publishing.
 
 use chat_core::{
-    AppState, MessageContent, Settings, UnifiedMessage, burst_individual, burst_summary,
-    toast_body, toast_preview,
+    AppState, FoldRoomKey, MessageContent, Platform, RoomId, Settings, UnifiedMessage,
+    burst_individual, burst_summary, toast_body, toast_preview, tray_route_opens_room,
 };
 use rune::{Taskbar, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowHandle, WindowOptions};
 use rune_kit::shell::TOOLBAR_HEIGHT;
@@ -43,6 +43,7 @@ pub fn run() {
             }
         });
     let app_handle = app.handle();
+    register_app_handle(app_handle.clone());
     let ready = app_handle.clone();
     let app = app.on_ready(move |window: &WindowHandle| {
         if let Some(saved) = saved_geometry
@@ -142,7 +143,25 @@ fn save_window_geometry(s: &Ui) {
     }
 }
 
-/// Builds the system tray: primary click and "Show" reopen, "Quit" exits.
+/// Item 20: tray/notification activation goes through the same explicit
+/// room-opening route as a row click. Only a live bound key opens; a vanished
+/// room opens nothing and substitutes nothing. The `tray_route_*` laws are
+/// tagged on the chat-core mirror.
+pub(crate) fn tray_activate(s: &mut Ui, platform: Platform, room: &RoomId) -> bool {
+    let key = FoldRoomKey::new(platform, room.clone());
+    let live = crate::room_list::inbox_entries(s)
+        .iter()
+        .map(|entry| crate::room_list::fold_row_facts(s, entry))
+        .find(|facts| facts.key == key);
+    let Some(open_key) = tray_route_opens_room(live.as_ref()) else {
+        return false;
+    };
+    crate::conversation::open_room(s, open_key.platform, open_key.room);
+    true
+}
+
+/// Builds the system tray: primary click and "Show" reopen the previous
+/// surface (a focused expanded room if one is open, else Chats); "Quit" exits.
 pub(crate) fn make_tray(handle: rune::AppHandle<Ui>) -> Result<Tray, rune::TrayError> {
     let spec = TraySpec::new("chatmux", "ChatMux", tray_icon())
         .tooltip("ChatMux")
@@ -154,11 +173,17 @@ pub(crate) fn make_tray(handle: rune::AppHandle<Ui>) -> Result<Tray, rune::TrayE
         TrayEvent::Activate { .. } => {
             handle.show();
             handle.focus();
+            handle.update(|s: &mut Ui, _tx| {
+                s.screen = crate::Screen::Main;
+            });
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "show" => {
                 handle.show();
                 handle.focus();
+                handle.update(|s: &mut Ui, _tx| {
+                    s.screen = crate::Screen::Main;
+                });
             }
             "quit" => handle.quit(),
             _ => {}
@@ -188,19 +213,37 @@ pub(crate) fn tray_icon() -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
-/// Shows at most `INDIVIDUAL_TOASTS` individual toasts and collapses the rest
-/// into one summary, so a poll produces `TOAST_BUDGET` toasts at most.
-pub(crate) fn show_notifications(app: &AppState, settings: Settings, messages: &[UnifiedMessage]) {
+pub(crate) fn show_notifications(
+    app: &AppState,
+    settings: Settings,
+    messages: &[UnifiedMessage],
+) {
+    let handle = WINDOW_HANDLE.get().cloned();
+    show_notifications_with(app, settings, messages, handle.as_ref());
+}
+
+fn show_notifications_with(
+    app: &AppState,
+    settings: Settings,
+    messages: &[UnifiedMessage],
+    handle: Option<&rune::AppHandle<Ui>>,
+) {
     let mut shown = 0_usize;
     for (index, message) in messages.iter().enumerate() {
         if burst_individual(index) {
-            notify_incoming(app, settings, message);
+            notify_incoming(app, settings, message, handle);
             shown = shown.saturating_add(1);
         }
     }
     if burst_summary(messages.len()) {
         notify_summary(messages.len().saturating_sub(shown));
     }
+}
+
+static WINDOW_HANDLE: std::sync::OnceLock<rune::AppHandle<Ui>> = std::sync::OnceLock::new();
+
+pub(crate) fn register_app_handle(handle: rune::AppHandle<Ui>) {
+    let _ = WINDOW_HANDLE.set(handle);
 }
 
 /// Pushes the summed unread count to the tray tooltip and the taskbar badge.
@@ -232,8 +275,14 @@ pub(crate) fn publish_badge(window: Option<&WindowHandle>, total: u32) {
 }
 
 /// Shows one native toast for a message the gate already allowed. Failures are
-/// visible on the console but never log message bodies.
-fn notify_incoming(app: &AppState, settings: Settings, message: &UnifiedMessage) {
+/// visible on the console but never log message bodies. A click routes to the
+/// same explicit room-opening route as a tray activation.
+fn notify_incoming(
+    app: &AppState,
+    settings: Settings,
+    message: &UnifiedMessage,
+    handle: Option<&rune::AppHandle<Ui>>,
+) {
     let sender = app
         .rooms()
         .find(|room| {
@@ -253,13 +302,32 @@ fn notify_incoming(app: &AppState, settings: Settings, message: &UnifiedMessage)
     let body = toast_preview(&body);
     // Settings: previews off keeps the sender and sends an empty body.
     let body = toast_body(settings.previews, &body);
-    if let Err(error) = notify_rust::Notification::new()
-        .appname("ChatMux")
-        .summary(&sender)
-        .body(body)
-        .show()
-    {
-        eprintln!("chatmux: notification failed: {error}");
+    let platform = message.platform();
+    let room_id = message.room_id().clone();
+    let mut notification = notify_rust::Notification::new();
+    notification.appname("ChatMux").summary(&sender).body(body);
+    if handle.is_some() {
+        // The default action id opens the bound room on click.
+        notification.action("default", "Open");
+    }
+    match notification.show() {
+        Ok(toast) => {
+            if let Some(handle) = handle.cloned() {
+                let room_id = room_id.clone();
+                std::thread::spawn(move || {
+                    toast.wait_for_action(move |action| {
+                        if action == "default" || action == "__closed" {
+                            handle.show();
+                            handle.focus();
+                            handle.update(move |s: &mut Ui, _tx| {
+                                tray_activate(s, platform, &room_id);
+                            });
+                        }
+                    });
+                });
+            }
+        }
+        Err(error) => eprintln!("chatmux: notification failed: {error}"),
     }
 }
 

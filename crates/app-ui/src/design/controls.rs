@@ -46,6 +46,12 @@ pub fn kit_with_accent(dark: bool, accent: Color) -> Kit {
     k.c.submit_hover = Color::BLACK.alpha(0.22);
     k.c.contrast_hover = Color::BLACK.alpha(0.22);
     k.c.contrast_pressed = Color::BLACK.alpha(0.5);
+    // The kit derives the switch/radio knob from `fg` (palette.rs): in Light
+    // that is dark ink, so the knob painted as a dark metallic pill under
+    // its sheen. The thumb is the control's handle — crisp white in both
+    // appearances (item 16).
+    k.c.knob = Color::WHITE;
+    k.c.knob_on = Color::WHITE;
     k
 }
 
@@ -86,15 +92,17 @@ impl Kind {
 }
 
 /// A push button: `button(&kit, Kind::Primary, "Send", Size::Md).on_press(..)
-/// .build(&kit)`. The spinner slot is reserved (invisible) so swapping to
-/// [`loading_button`] never changes the width. Handlers attach on the returned
-/// builder; a disabled button drops them.
+/// .build(&kit)`. A resting button carries no hidden spinner slot, so its
+/// label sits at the button's padding edge (item 16: the reserved 12 pt
+/// [`Loader`] slot plus its gaps pushed the label ~24 pt in).
+/// [`loading_button`] draws the spinner when a button swaps into loading.
+/// Handlers attach on the returned builder; a disabled button drops them.
 pub fn button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size) -> Button {
     action_button(k, kind, label, size, false)
 }
 
 /// The loading state: the button's own variant colour, built disabled (no
-/// hover, press or click) with its spinner visible in the reserved slot.
+/// hover, press or click) with its spinner in place of the label slot.
 pub fn loading_button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size) -> El {
     action_button(k, kind, label, size, true).build(k)
 }
@@ -107,14 +115,18 @@ fn action_button(k: &Kit, kind: Kind, label: impl Into<String>, size: Size, load
         .control_size(control_size(size))
         .disabled(loading)
         .label_with(move |font, ink| {
+            let label = text(label_text).font(font).color(ink);
+            if !loading {
+                return label;
+            }
             let slot = || Loader::new().size(12.0).color(ink).build(&kit);
             row()
                 .gap(6.0)
                 .center()
-                .child(slot().opacity(if loading { 1.0 } else { 0.0 }))
-                .child(text(label_text).font(font).color(ink))
-                // A matching invisible trailing spacer: the rest-state label
-                // stays centred, and loading never changes the width.
+                .child(slot())
+                .child(label)
+                // A matching invisible trailing spacer: the spinner and the
+                // label stay centred while the button is loading.
                 .child(slot().opacity(0.0))
         })
 }
