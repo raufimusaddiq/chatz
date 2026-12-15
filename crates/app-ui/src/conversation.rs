@@ -40,8 +40,15 @@ use crate::shell::AppTheme;
 use crate::{HISTORY_PAGE, Ui, content_text, now_ms, platform_label, queue_reaction};
 
 /// Platform whose auth panel replaces the chat surface when it is not connected.
+/// The panel lives in Expanded (`chat_area`); List keeps the room list so a
+/// disconnected platform sitting behind the inbox never hides the chats.
 pub(crate) fn auth_panel_for(s: &Ui) -> Option<Platform> {
-    (s.app.auth_state(s.active) != chat_core::AuthState::Connected).then_some(s.active)
+    let connected = s.app.auth_state(s.active) == chat_core::AuthState::Connected;
+    if chat_core::auth_panel_visible(connected, s.fold_view == FoldView::Expanded) {
+        Some(s.active)
+    } else {
+        None
+    }
 }
 
 /// Backstop for a provider fetch that never reports done.
@@ -228,12 +235,42 @@ fn status_ticks(status: MessageStatus, theme: &AppTheme, from_me: bool) -> El {
 pub(crate) fn chat_area(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
     let c = &theme.kit.c;
     if let Some(auth_platform) = auth_panel_for(s) {
-        return match auth_platform {
+        let panel = match auth_platform {
             Platform::WhatsApp => whatsapp_auth_area(s, theme),
             Platform::Instagram | Platform::Messenger => meta_auth_area(s, theme, auth_platform),
             Platform::Slack => slack_auth_area(s, theme),
             Platform::Telegram => telegram_auth_area(s, theme),
         };
+        return col()
+            .key("auth-wrap")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(
+                row()
+                    .key("auth-back-bar")
+                    .w_full()
+                    .h(52.0)
+                    .px(16.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        IconButton::new(Icon::ChevronLeft.glyph())
+                            .control_size(ControlSize::Regular)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Chats")
+                            .help("Back to chats")
+                            .on_press(|s: &mut Ui| crate::auth::auth_back(s))
+                            .build(&theme.kit)
+                            .key("auth-back"),
+                    )
+                    .child(
+                        text(crate::platform_label(auth_platform))
+                            .font(theme.kit.ty.ui_medium)
+                            .color(c.text_base),
+                    ),
+            )
+            .child(panel);
     }
 
     let selected = s.selected.as_ref().and_then(|(platform, id)| {

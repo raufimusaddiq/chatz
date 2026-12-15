@@ -236,6 +236,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if tray_route_opens_room(None).is_some() {
         return Err(String::from("fold: tray route opened a vanished room").into());
     }
+    // Sign-in mount: disconnected panels mount only in Expanded; starting one
+    // lands Expanded, a connected sign-in keeps List, and auth back folds.
+    if !chat_core::auth_panel_visible(false, true)
+        || chat_core::auth_panel_visible(false, false)
+        || chat_core::auth_panel_visible(true, true)
+    {
+        return Err(String::from("fold: auth panel visibility diverged").into());
+    }
+    if !chat_core::sign_in_lands_expanded(false) || chat_core::sign_in_lands_expanded(true) {
+        return Err(String::from("fold: sign-in landing diverged").into());
+    }
+    if !chat_core::auth_back_folds(true) || !chat_core::auth_back_folds(false) {
+        return Err(String::from("fold: auth back diverged").into());
+    }
     println!("fold_smoke: OK");
     Ok(())
 }

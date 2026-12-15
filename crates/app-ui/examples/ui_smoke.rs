@@ -149,6 +149,10 @@ fn main() -> ExitCode {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
+    if let Err(reason) = sign_in_from_list_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
     if let Err(reason) = fold_visual_matrix() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
@@ -732,6 +736,118 @@ fn fold_onboarding_checks() -> Result<(), String> {
             "Item20: slider thumb {}x{} != 16x16",
             rect[2], rect[3]
         ));
+    }
+    Ok(())
+}
+
+/// Regression: with Telegram connected in the Fold List, opening Settings
+/// and clicking Sign in on a disconnected platform mounts its auth panel on
+/// screen (Expanded) — WhatsApp shows the QR grid — and Esc folds back to
+/// List without opening a room. Connected Telegram sign-in keeps List.
+fn sign_in_from_list_checks() -> Result<(), String> {
+    let esc = rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    for (platform, panel, extra) in [
+        (Platform::WhatsApp, "wa-auth-panel", "wa-qr"),
+        (Platform::Instagram, "instagram-auth-panel", ""),
+        (Platform::Messenger, "messenger-auth-panel", ""),
+        (Platform::Telegram, "auth-panel", "auth-input"),
+        (Platform::Slack, "slack-auth-panel", "slack-auth-sign-in"),
+    ] {
+        let mut rt = App::new(headless_spec_for(Screen::Main))
+            .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let mut errs: Vec<String> = Vec::new();
+        rt.update(|s, _tx| {
+            // Telegram is the already-connected inbox platform.
+            app_ui::fold_set_connected(s, Platform::Telegram, true);
+            app_ui::fold_set_connected(s, platform, false);
+            if platform == Platform::Slack {
+                app_ui::fold_set_slack_stub(s);
+            }
+            // The Fold List is the precondition (Telegram inbox, room list).
+            app_ui::fold_set_expanded(s, false);
+            fold_open_settings(s);
+            app_ui::fold_begin_sign_in_headless(s, platform);
+            if app_ui::fold_auth_active(s) != platform {
+                errs.push(String::from("active platform not switched"));
+            }
+            if !app_ui::fold_is_expanded(s) {
+                errs.push(String::from("sign-in did not land Expanded"));
+            }
+            if platform == Platform::WhatsApp {
+                app_ui::fold_wa_qr_set(s, "8@repair-qr-payload");
+                app_ui::fold_set_connected(s, Platform::WhatsApp, false);
+            }
+            if platform == Platform::Telegram {
+                app_ui::fold_set_connected(s, Platform::Telegram, false);
+            }
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        for key in ["fold-expanded", "auth-back", panel, extra] {
+            if key.is_empty() {
+                continue;
+            }
+            if !rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some(key) || e.path.rsplit('/').next() == Some(key)
+            }) {
+                errs.push(format!(
+                    "{key}: auth panel not laid out for {} (expanded check below)",
+                    platform.as_str()
+                ));
+            }
+        }
+
+        // Back/Esc: fold to List cleanly, panel gone, no room opened.
+        rt.update(|s, tx| {
+            if !app_ui::fold_on_key(s, &esc, tx) {
+                errs.push(String::from("auth Escape not consumed"));
+                return;
+            }
+            if app_ui::fold_is_expanded(s) {
+                errs.push(String::from("auth Escape stayed Expanded"));
+            }
+            if fold_on_settings(s) {
+                errs.push(String::from("auth Escape landed in Settings"));
+            }
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        if rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some(panel) || e.path.rsplit('/').next() == Some(panel)
+        }) {
+            errs.push(String::from("panel still mounted after Escape"));
+        }
+        if !errs.is_empty() {
+            return Err(format!(
+                "sign-in-from-List {}: {}",
+                platform.as_str(),
+                errs.join("; ")
+            ));
+        }
+    }
+    // A connected platform's sign-in keeps List (Chats), never Expanded.
+    let mut rt = App::new(headless_spec_for(Screen::Main))
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let mut errs: Vec<String> = Vec::new();
+    rt.update(|s, _tx| {
+        app_ui::fold_set_connected(s, Platform::Telegram, true);
+        fold_open_settings(s);
+        app_ui::fold_begin_sign_in_headless(s, Platform::Telegram);
+        if app_ui::fold_is_expanded(s) {
+            errs.push(String::from("connected sign-in landed Expanded"));
+        }
+    });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    if !errs.is_empty() {
+        return Err(format!("sign-in-connected: {}", errs.join("; ")));
     }
     Ok(())
 }
