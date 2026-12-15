@@ -12,17 +12,17 @@ use std::process::{Command, ExitCode};
 
 use app_ui::{
     Screen, SnapScreen, album_continues, attachment_retry_check, clear_search, drop_paste_file,
-    fold_back, fold_on_settings, fold_open_settings, fold_settings_back, fold_set_auth_username,
-    fold_auth_username, fold_tray_activate, headless_spec_for, headless_spec_for_snap,
-    lightbox_step, open_room_fold, open_search_fold, select_unread_filter, settle_ready_avatar,
-    sweep_pastes, visible_avatar_owners,
+    fold_back, fold_on_settings, fold_open_settings, fold_settings_back, fold_set_appearance,
+    fold_set_auth_username, fold_auth_username, fold_tray_activate, headless_spec_for,
+    headless_spec_for_snap, lightbox_step, open_room_fold, open_search_fold,
+    select_unread_filter, settle_ready_avatar, sweep_pastes, visible_avatar_owners,
 };
 use chat_core::{
     AVATAR_TICK_BUDGET, AppState, AvatarOwner, AvatarQueue, AvatarRef, MessageContent, MessageId,
     Platform, ProviderEvent, Room, RoomId, Settings, ThemePreference, UnifiedMessage,
     WhatsAppBackend,
 };
-use rune::{App, Env};
+use rune::{App, ElementInfo, Env};
 
 /// T-29 review: paste temp files live for one session (dispatch deletes them,
 /// startup sweeps the rest), and the file retry re-validates its stored path.
@@ -118,6 +118,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = fold_onboarding_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = fold_visual_matrix() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = fold_send_state_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = fold_search_key_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -692,6 +704,397 @@ fn fold_onboarding_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// Item 21: the Fold viewports — the 900x600 window minimum up to a
+/// 1440x900 desktop — crossed with the Settings zoom band's four presets
+/// (90..130%), high contrast and reduced motion, in both themes.
+const FOLD_VIEWPORTS: [(f32, f32); 3] = [(900.0, 600.0), (1024.0, 640.0), (1440.0, 900.0)];
+const FOLD_ZOOMS: [u16; 4] = [90, 100, 115, 130];
+
+/// One Fold surface of the matrix: the snap that seeds it, the keys it must
+/// lay out in every cell, the keys it must not, and whether the centred
+/// single column (the Main shell) applies.
+struct FoldSurface {
+    snap: SnapScreen,
+    name: &'static str,
+    keys: &'static [&'static str],
+    absent: &'static [&'static str],
+    column: bool,
+}
+
+const FOLD_SURFACES: &[FoldSurface] = &[
+    FoldSurface {
+        snap: SnapScreen::Main,
+        name: "inbox-all",
+        keys: &[
+            "fold-shell",
+            "fold-column",
+            "fold-titlebar",
+            "fold-search-input",
+            "fold-settings",
+            "fold-list",
+            "rooms",
+            "rooms-title",
+            "inbox-filter",
+            "rooms-scroll",
+            "room-rows",
+            "room-telegram-tg-team",
+            "chat-header",
+        ],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::InboxUnread,
+        name: "inbox-unread",
+        keys: &[
+            "fold-shell",
+            "fold-column",
+            "fold-list",
+            "rooms",
+            "inbox-filter",
+            "rooms-scroll",
+            "room-rows",
+            "room-whats_app-wa-family",
+        ],
+        // The seed's open room is read: the Unread filter drops it.
+        absent: &["room-telegram-tg-team"],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::FoldConversation,
+        name: "conversation",
+        keys: &[
+            "fold-shell",
+            "fold-column",
+            "fold-expanded",
+            "chat-header",
+            "fold-back",
+            "chat",
+            "composer-stack",
+            "composer",
+            "fold-next",
+            "messages-scroll",
+            "messages",
+            // The two unsettled sends close the seeded room (Item 21 demo
+            // reorder), so they are mounted — and on screen — in every cell.
+            "row-demo-tg-team-17",
+            "row-demo-tg-team-18",
+            "msg-retry-demo-tg-team-18",
+            "msg-discard-demo-tg-team-18",
+        ],
+        absent: &["fold-next-see-all"],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::FoldSeeAll,
+        name: "see-all",
+        keys: &[
+            "fold-expanded",
+            "chat-header",
+            "fold-back",
+            "chat",
+            "composer-stack",
+            "composer",
+            "fold-next-see-all",
+        ],
+        absent: &["fold-next"],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::SearchActive,
+        name: "search",
+        keys: &[
+            "fold-shell",
+            "fold-column",
+            "fold-titlebar",
+            "fold-search-input",
+            "fold-list",
+            "search-box",
+            "search-input",
+            "search-results",
+            "hit-demo-tg-team-3",
+            "hit-demo-tg-team-4",
+            "hit-copy",
+        ],
+        // The results surface replaces the rows, and the Next row hides.
+        absent: &["room-rows", "fold-next"],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::TgPhone,
+        name: "tg-phone",
+        keys: &["fold-expanded", "chat", "auth-panel", "auth-input", "auth-submit"],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::TgTwoFactor,
+        name: "tg-2fa",
+        keys: &["fold-expanded", "chat", "auth-panel", "auth-input", "auth-submit"],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::WaQr,
+        name: "wa-qr",
+        keys: &["fold-expanded", "chat", "wa-auth-panel", "wa-qr"],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::SlackOauth,
+        name: "slack-oauth",
+        keys: &["fold-expanded", "chat", "slack-auth-panel", "slack-auth-sign-in"],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::MetaCookies,
+        name: "meta-cookies",
+        keys: &[
+            "fold-expanded",
+            "chat",
+            "instagram-cookie-shell",
+            "instagram-cookie-input",
+            "meta-auth-toggle",
+        ],
+        absent: &[],
+        column: true,
+    },
+    FoldSurface {
+        snap: SnapScreen::Settings,
+        name: "settings",
+        keys: &[
+            "settings-screen",
+            "settings-back",
+            "settings-appearance",
+            "settings-theme",
+            "settings-zoom",
+            "settings-accent-swatches",
+            "settings-toggle-reduce-motion",
+            "settings-toggle-notifications",
+            "settings-toggle-previews",
+            "settings-toggle-start-minimized",
+            "settings-media-cache-slider",
+            "settings-media-cache-thumb",
+            "settings-clear-media-cache",
+            "settings-laws",
+            "settings-account-telegram",
+            "settings-account-whats_app",
+            "settings-account-slack",
+            "settings-account-instagram",
+            "settings-account-messenger",
+        ],
+        absent: &[],
+        column: false,
+    },
+    FoldSurface {
+        snap: SnapScreen::Lightbox,
+        name: "lightbox",
+        keys: &["media-lightbox", "lightbox-caption", "image-preview-controls"],
+        absent: &[],
+        column: false,
+    },
+];
+
+/// Item 21: an element is laid out when a node carries the key, or when a
+/// virtual row's path ends with it — rows are keyed by their row key in the
+/// path, not as element keys (rune's own virtual-row tests read them so).
+fn laid_out(elements: &[ElementInfo], key: &str) -> bool {
+    elements.iter().any(|element| {
+        element.key.as_deref() == Some(key) || element.path.rsplit('/').next() == Some(key)
+    })
+}
+
+/// Item 21: every Fold surface lays out across the three viewports, both
+/// themes, the 90..130% zoom band, high contrast and reduced motion; the
+/// column cap and the Item 19 geometry budgets hold in every cell.
+fn fold_visual_matrix() -> Result<(), String> {
+    for surface in FOLD_SURFACES {
+        let mut runtime = App::new(headless_spec_for_snap(surface.snap))
+            .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        for (vw, vh) in FOLD_VIEWPORTS {
+            for dark in [true, false] {
+                for zoom in FOLD_ZOOMS {
+                    for high_contrast in [false, true] {
+                        for reduce_motion in [false, true] {
+                            runtime.set_viewport((vw, vh), 1.0);
+                            runtime.set_system_increased_contrast(high_contrast);
+                            runtime.update(|s, _| {
+                                fold_set_appearance(
+                                    s,
+                                    if dark {
+                                        ThemePreference::Dark
+                                    } else {
+                                        ThemePreference::Light
+                                    },
+                                    zoom,
+                                    reduce_motion,
+                                );
+                            });
+                            runtime.frame(0.0);
+                            runtime.settle_all();
+                            runtime.frame(0.0);
+                            let elements = runtime.elements();
+                            let mut errs: Vec<String> = Vec::new();
+                            for key in surface.keys {
+                                if !laid_out(&elements, key) {
+                                    errs.push(format!("{key}: missing"));
+                                }
+                            }
+                            for key in surface.absent {
+                                if laid_out(&elements, key) {
+                                    errs.push(format!("{key}: present"));
+                                }
+                            }
+                            // Item 18: the column caps at 880 and centres. The
+                            // view lays out over the zoom (rune zoom.rs), so the
+                            // centre sits at the zoomed viewport's half-width.
+                            if surface.column
+                                && let Some((rect, _)) = runtime.presented("fold-column")
+                            {
+                                let w = rect[2];
+                                let centre = rect[0] + w / 2.0;
+                                let zoom_k = f32::from(zoom) / 100.0;
+                                let expected_centre = (vw / zoom_k) / 2.0;
+                                if w <= 0.0 || w > 880.0 + 1.0 {
+                                    errs.push(format!("fold-column: width {w} outside 1..=880"));
+                                }
+                                if (centre - expected_centre).abs() > 1.5 {
+                                    errs.push(format!(
+                                        "fold-column: centre {centre} != {expected_centre}"
+                                    ));
+                                }
+                            }
+                            // Item 19: the 72/74/68 budgets are fixed points,
+                            // zoom-invariant in the layout space.
+                            if surface.snap == SnapScreen::FoldConversation {
+                                for (key, expected) in [
+                                    ("chat-header", 72.0),
+                                    ("composer-stack", 74.0),
+                                    ("fold-next", 68.0),
+                                ] {
+                                    if let Some((rect, _)) = runtime.presented(key)
+                                        && (rect[3] - expected).abs() > 1.0
+                                    {
+                                        errs.push(format!("{key}: height {} != {expected}", rect[3]));
+                                    }
+                                }
+                            }
+                            // Item 19: the lightbox caption stays above the zoom bar.
+                            if surface.snap == SnapScreen::Lightbox
+                                && let (Some((cap, _)), Some((bar, _))) = (
+                                    runtime.presented("lightbox-caption"),
+                                    runtime.presented("image-preview-controls"),
+                                ) && cap[1] + cap[3] > bar[1] + 1.0
+                            {
+                                errs.push(format!(
+                                    "lightbox-caption: bottom {} overlaps zoom bar top {}",
+                                    cap[1] + cap[3],
+                                    bar[1]
+                                ));
+                            }
+                            if !errs.is_empty() {
+                                return Err(format!(
+                                    "Item21: {} at {}x{} {}%{}{}{}: {}",
+                                    surface.name,
+                                    vw,
+                                    vh,
+                                    zoom,
+                                    if dark { " dark" } else { " light" },
+                                    if high_contrast { " hc" } else { "" },
+                                    if reduce_motion { " rm" } else { "" },
+                                    errs.join("; ")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Item 21: the Sending and Failed+Retry rows are scrolled into view and
+/// actually rendered on screen — clip-visible inside the history viewport at
+/// every Fold viewport, including the 130% zoom worst case at the minimum.
+fn fold_send_state_checks() -> Result<(), String> {
+    for (vw, vh) in FOLD_VIEWPORTS {
+        for zoom in [100u16, 130] {
+            let mut runtime = App::new(headless_spec_for_snap(SnapScreen::SendStates))
+                .headless_runtime((vw, vh), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            runtime.update(|s, tx| {
+                fold_set_appearance(s, ThemePreference::Dark, zoom, false);
+                tx.scroll_into_view("row-demo-tg-team-18");
+            });
+            runtime.frame(0.0);
+            runtime.settle_all();
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let mut errs: Vec<String> = Vec::new();
+            for key in ["row-demo-tg-team-17", "row-demo-tg-team-18"] {
+                let on_screen = elements.iter().any(|element| {
+                    element.path.rsplit('/').next() == Some(key) && element.visible[3] > 0.0
+                });
+                if !on_screen {
+                    errs.push(format!("{key}: not rendered on screen"));
+                }
+            }
+            for key in ["msg-retry-demo-tg-team-18", "msg-discard-demo-tg-team-18"] {
+                if !laid_out(&elements, key) {
+                    errs.push(format!("{key}: missing"));
+                }
+            }
+            if !errs.is_empty() {
+                return Err(format!(
+                    "Item21: send-states at {}x{} {}%: {}",
+                    vw,
+                    vh,
+                    zoom,
+                    errs.join("; ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Item 21: Ctrl/Cmd+K focuses the same titlebar search field from the
+/// expanded conversation — one field from any view.
+fn fold_search_key_checks() -> Result<(), String> {
+    let mut runtime = App::new(headless_spec_for(Screen::Main))
+        .headless_runtime((1024.0, 640.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    let mut errs: Vec<String> = Vec::new();
+    runtime.update(|s, tx| {
+        open_room_fold(s, Platform::Telegram, RoomId::new("tg-team"));
+        let chord = rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: rune::Mods::default(),
+        };
+        if !app_ui::fold_on_key(s, &chord, tx) {
+            errs.push(String::from("Ctrl+K not consumed"));
+        }
+    });
+    runtime.frame(0.0);
+    runtime.settle_all();
+    runtime.frame(0.0);
+    let focused = runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some("fold-search-input") && element.focused
+    });
+    if !focused {
+        errs.push(String::from("fold-search-input: not focused after Ctrl+K"));
+    }
+    if !errs.is_empty() {
+        return Err(format!("Item21: {}", errs.join("; ")));
+    }
+    Ok(())
+}
+
 /// Settings must survive an atomic save/load without a config file existing.
 fn settings_roundtrip() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("chatmux-settings-{}", std::process::id()));
@@ -749,9 +1152,12 @@ fn settings_roundtrip() -> Result<(), String> {
     Ok(())
 }
 
-/// The child mode: `--snap-screen main|welcome|settings|ig-signin|ig-error|ig-2fa|msg-signin|large-unread`
+/// The child mode: `--snap-screen main|welcome|settings|ig-signin|ig-error|ig-2fa|msg-signin|large-unread|...`
 /// plus Rune's own args (`--snap path`, `--size`, `--scale`, ...). Kept in this
 /// example so the gate's normal `cargo run` needs no separate binary.
+///
+/// Item 21 adds the Fold surfaces: `inbox-unread`, `conversation`, `see-all`,
+/// `search`, `tg-phone`, `tg-2fa`, `wa-qr`, `slack-oauth`, `meta-cookies`.
 fn snapshot_screen() -> Option<SnapScreen> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -770,6 +1176,15 @@ fn snapshot_screen() -> Option<SnapScreen> {
                 Some("send-states") => Some(SnapScreen::SendStates),
                 Some("attachment") => Some(SnapScreen::Attachment),
                 Some("lightbox") => Some(SnapScreen::Lightbox),
+                Some("inbox-unread") => Some(SnapScreen::InboxUnread),
+                Some("conversation") => Some(SnapScreen::FoldConversation),
+                Some("see-all") => Some(SnapScreen::FoldSeeAll),
+                Some("search") => Some(SnapScreen::SearchActive),
+                Some("tg-phone") => Some(SnapScreen::TgPhone),
+                Some("tg-2fa") => Some(SnapScreen::TgTwoFactor),
+                Some("wa-qr") => Some(SnapScreen::WaQr),
+                Some("slack-oauth") => Some(SnapScreen::SlackOauth),
+                Some("meta-cookies") => Some(SnapScreen::MetaCookies),
                 _ => None,
             };
         }
@@ -892,6 +1307,10 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
 
 /// Best effort: a machine without a headless GPU renderer still passes the
 /// layout checks above; the PNGs are for the ticket report.
+///
+/// Item 21: every Fold surface at the three viewports in both themes. Zoom,
+/// high contrast and reduced motion are verified in the in-process matrix;
+/// the PNGs are the report's visual record.
 fn screenshots() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -900,26 +1319,50 @@ fn screenshots() {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    for name in ["welcome", "settings"] {
-        let path = dir.join(format!("{name}.png"));
-        let status = Command::new(&exe)
-            .arg("--snap-screen")
-            .arg(name)
-            .arg("--snap")
-            .arg(&path)
-            .arg("--size")
-            .arg("1280x800")
-            .arg("--theme")
-            .arg("dark")
-            .status();
-        match status {
-            Ok(status) if status.success() => {
-                println!("ui_smoke: wrote {}", path.display());
+    snap_child(&exe, &dir, "welcome", "welcome", "1280x800", "dark");
+    snap_child(&exe, &dir, "settings", "settings", "1280x800", "dark");
+    for (name, snap) in [
+        ("inbox-all", "main"),
+        ("inbox-unread", "inbox-unread"),
+        ("conversation", "conversation"),
+        ("send-states", "send-states"),
+        ("see-all", "see-all"),
+        ("search", "search"),
+        ("tg-phone", "tg-phone"),
+        ("tg-2fa", "tg-2fa"),
+        ("wa-qr", "wa-qr"),
+        ("slack-oauth", "slack-oauth"),
+        ("meta-cookies", "meta-cookies"),
+        ("settings-fold", "settings"),
+        ("lightbox", "lightbox"),
+    ] {
+        for size in ["900x600", "1024x640", "1440x900"] {
+            for theme in ["dark", "light"] {
+                snap_child(&exe, &dir, name, snap, size, theme);
             }
-            _ => eprintln!(
-                "ui_smoke: screenshot {} skipped (headless GPU unavailable)",
-                path.display()
-            ),
         }
+    }
+}
+
+fn snap_child(exe: &Path, dir: &Path, name: &str, snap: &str, size: &str, theme: &str) {
+    let path = dir.join(format!("{name}-{size}-{theme}.png"));
+    let status = Command::new(exe)
+        .arg("--snap-screen")
+        .arg(snap)
+        .arg("--snap")
+        .arg(&path)
+        .arg("--size")
+        .arg(size)
+        .arg("--theme")
+        .arg(theme)
+        .status();
+    match status {
+        Ok(status) if status.success() => {
+            println!("ui_smoke: wrote {}", path.display());
+        }
+        _ => eprintln!(
+            "ui_smoke: screenshot {} skipped (headless GPU unavailable)",
+            path.display()
+        ),
     }
 }

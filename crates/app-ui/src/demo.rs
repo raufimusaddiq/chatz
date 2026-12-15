@@ -258,10 +258,6 @@ static ROOMS: &[DemoRoom] = &[
                 "Mara",
                 "Heads up before the call: the full release checklist with every artifact link now lives at https://internal.example.com/chatmux/releases/2026-12-06/windows-installer-and-macos-signing/checklist.md so nobody has to dig through the pinned thread again.",
             ),
-            // T-29: the send pipeline's two unsettled states, visible in the
-            // headless screenshots: a Sending row and a Failed row with Retry.
-            me_sending("Uploading the signed artifact now - 40 MB, bear with me."),
-            me_failed("Push failed: the release branch moved. Retry when ready."),
             // T-31: inline image + caption, 3-image album, unbubbled sticker,
             // video poster, voice note, and file card (all bundled/generated).
             them_image_caption(
@@ -304,6 +300,11 @@ static ROOMS: &[DemoRoom] = &[
             them_video("Ravi", "installer-demo.mp4", 24_000, 4_200_000),
             them_voice("Mara", 18_000, 42_500),
             them_file_meta("Mara", "release-checklist.pdf", 28_400),
+            // T-29 + Item 21: the send pipeline's two unsettled states close the
+            // room — a Sending row and a Failed row with Retry — so the Fold
+            // history's stick-bottom renders them on screen at every viewport.
+            me_sending("Uploading the signed artifact now - 40 MB, bear with me."),
+            me_failed("Push failed: the release branch moved. Retry when ready."),
         ],
     },
     DemoRoom {
@@ -754,7 +755,8 @@ pub(crate) fn seed_state(now: i64) -> AppState {
         let mut album_step: i64 = 0;
         for (msg_index, msg) in room.msgs.iter().enumerate() {
             // tg-team spans yesterday and today (date separators) with a tight
-            // same-sender pair (grouping) and ends on media previews.
+            // same-sender pair (grouping) and ends on its two unsettled sends
+            // (the media previews sit above them, T-31).
             let timestamp = if matches!(msg.body, Body::AlbumItem { .. }) {
                 let base_ts = *album_base_ts.get_or_insert_with(|| {
                     now.saturating_sub((90 - (msg_index as i64) * 4).saturating_mul(MINUTE_MS))
