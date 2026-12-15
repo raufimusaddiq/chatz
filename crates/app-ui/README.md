@@ -1,39 +1,44 @@
-# app-ui (Phase 1 Rune skeleton)
+# app-ui
 
-Native GPU UI for ChatMux, built on [`anomalyco/rune`](
-https://github.com/anomalyco/rune) pinned at
-`8b877aa2bb055a26a9f53d7021f3afb414b2c6a0`.
+Native GPU UI for ChatMux, built on [`anomalyco/rune`](https://github.com/anomalyco/rune)
+pinned at `8b877aa2bb055a26a9f53d7021f3afb414b2c6a0`.
 
-Three columns: platform sidebar, virtualized room list (`El::virtual_rows`
-+ `GrowthSpec`), and a chat area with a native `TextEdit` composer and
-`El::system_material`. Telegram is served by the real native provider (`provider-telegram`) when
-`TG_API_ID`/`TG_API_HASH` (or `%APPDATA%\ChatMux\telegram.json`) are set;
-otherwise the Telegram pane shows how to configure them. WhatsApp, Instagram
-and Slack still use the mock provider. Sends and provider events cross bounded
-`tokio::sync::mpsc::channel(256)` channels.
+The app has a Welcome screen and the main three-column view: platform sidebar,
+virtualized room list (`El::virtual_rows` + `GrowthSpec`), chat area with a
+native `TextEdit` composer, `El::system_material`, media cards/lightbox, and a
+Settings screen (appearance, motion, accounts, notifications, media and
+storage, general, data location, about).
 
-### Telegram auth
+All five platforms use real providers:
 
-Selecting the Telegram platform while disconnected shows the auth panel: a
-native `TextEdit` for the phone number, then the login code, then the 2FA
-password. Each submit is reduced through `AppState::reduce(AppAction::AuthInput)`
-and forwarded to the provider. A persisted session reconnects on restart.
+- **Telegram:** `provider-telegram` (native MTProto via `grammers`).
+- **WhatsApp:** `provider-whatsapp` (`whatsapp-rust`, the default);
+  `provider-sidecar` + `sidecar-go` remain selectable as a fallback.
+- **Slack:** `provider-slack` (`slack-morphism`, browser OAuth).
+- **Instagram and Messenger:** `provider-sidecar` + `sidecar-go` (`messagix`).
+
+Sends and provider events cross bounded `tokio::sync::mpsc::channel(256)` channels.
+`AppState` is single-owner on the UI thread and changes only through
+`AppState::reduce`.
+
+The embedded sidecar is built by `build.rs` (`go build` in `sidecar-go/`) and
+included with `include_bytes!`. A missing Go toolchain fails the build with a
+clear message.
 
 ## Run
 
 ```powershell
-$env:TG_API_ID='123456'
-$env:TG_API_HASH='...'
 cargo run -p app-ui
 ```
 
-Without credentials the app still starts and the Telegram pane explains the
-missing config. The session and SQLite cache live under `%APPDATA%\ChatMux`.
+Release builds bake the developer's Telegram and Slack app credentials at
+build time; debug builds accept runtime env overrides (`TG_API_ID`/`TG_API_HASH`,
+`SLACK_CLIENT_ID`/etc., `slack.json`) and `%APPDATA%\ChatMux\telegram.json`.
+End users only sign in.
 
-Expected: a 1280x800 dark window with the Telegram sidebar selected, two
-rooms, seeded messages, and a working composer. Type in the field and press
-Enter (or click Send): the message appears immediately as "sending", then
-advances to sent -> delivered -> read.
+App data lives under `%APPDATA%\ChatMux` (settings, `chatmux.sqlite`, media
+cache, Telegram and native WhatsApp sessions); sidecar data and logs live under
+`%LOCALAPPDATA%\ChatMux`. The Settings screen shows both with **Open** buttons.
 
 ## Headless snapshots
 
@@ -51,7 +56,8 @@ timers can run:
 cargo run -p app-ui -- --script crates/app-ui/demo-send.json --realtime --snap target/ui-send.png --at 2.0
 ```
 
-Both write PNGs under `target/` and print rune's frame statistics.
+`cargo xtask check` renders the Welcome and Settings screens headlessly
+(`ui_smoke`) and writes PNGs under `target/screens`.
 
 ## API notes for this pinned revision
 
