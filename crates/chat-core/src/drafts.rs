@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Platform, RoomId};
 
-/// The on-disk shape: `"platform\u{1}room id"` -> draft text.
+/// The on-disk shape: `"platform\u{1}room id"` -> draft text, plus the saved
+/// caret byte offset per room (Item 19; absent in legacy files -> end).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct DraftFile {
     #[serde(default)]
     entries: Vec<(String, String)>,
+    #[serde(default)]
+    carets: Vec<(String, usize)>,
 }
 
 fn draft_key(platform: Platform, room: &RoomId) -> String {
@@ -29,7 +32,10 @@ fn parse_key(key: &str) -> Option<(Platform, RoomId)> {
 /// The per-room draft book. Empty drafts are removed, so the file holds only
 /// rooms that actually have text.
 #[derive(Debug, Default)]
-pub struct Drafts(BTreeMap<(Platform, RoomId), String>);
+pub struct Drafts {
+    texts: BTreeMap<(Platform, RoomId), String>,
+    carets: BTreeMap<(Platform, RoomId), usize>,
+}
 
 impl Drafts {
     /// T-29: the draft one room holds, exactly what its composer showed when
@@ -38,10 +44,15 @@ impl Drafts {
     ///
     /// LAW: draft_survives_switch
     pub fn get(&self, platform: Platform, room: &RoomId) -> Option<&str> {
-        self.0
+        self.texts
             .get(&(platform, room.clone()))
             .map(String::as_str)
             .filter(|text| !text.is_empty())
+    }
+
+    /// Item 19: the saved caret byte offset for one room, when one was saved.
+    pub fn caret(&self, platform: Platform, room: &RoomId) -> Option<usize> {
+        self.carets.get(&(platform, room.clone())).copied()
     }
 
     /// T-29: write one room's draft. The BTreeMap entry write touches only
@@ -53,9 +64,23 @@ impl Drafts {
     pub fn set(&mut self, platform: Platform, room: &RoomId, text: &str) {
         let key = (platform, room.clone());
         if text.is_empty() {
-            self.0.remove(&key);
+            self.texts.remove(&key);
+            self.carets.remove(&key);
         } else {
-            self.0.insert(key, text.to_owned());
+            self.texts.insert(key, text.to_owned());
+        }
+    }
+
+    /// Item 19: write one room's draft with its caret byte offset (clamped to
+    /// the text length). An empty text removes text and caret, like `set`.
+    pub fn set_with_caret(&mut self, platform: Platform, room: &RoomId, text: &str, caret: usize) {
+        let key = (platform, room.clone());
+        if text.is_empty() {
+            self.texts.remove(&key);
+            self.carets.remove(&key);
+        } else {
+            self.carets.insert(key.clone(), caret.min(text.len()));
+            self.texts.insert(key, text.to_owned());
         }
     }
 
@@ -72,7 +97,12 @@ impl Drafts {
         let mut drafts = Self::default();
         for (key, text) in file.entries {
             if let Some((platform, room)) = parse_key(&key) && !text.is_empty() {
-                drafts.0.insert((platform, room), text);
+                drafts.texts.insert((platform, room), text);
+            }
+        }
+        for (key, caret) in file.carets {
+            if let Some((platform, room)) = parse_key(&key) {
+                drafts.carets.insert((platform, room), caret);
             }
         }
         drafts
@@ -88,9 +118,14 @@ impl Drafts {
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         let file = DraftFile {
             entries: self
-                .0
+                .texts
                 .iter()
                 .map(|((platform, room), text)| (draft_key(*platform, room), text.clone()))
+                .collect(),
+            carets: self
+                .carets
+                .iter()
+                .map(|((platform, room), caret)| (draft_key(*platform, room), *caret))
                 .collect(),
         };
         let body = serde_json::to_vec_pretty(&file)

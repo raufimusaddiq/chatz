@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use chat_core::{
-    AppAction, AppState, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus,
-    Platform, RoomId, UnifiedMessage, WhatsAppBackend, WindowState, date_separator,
-    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
+    AppAction, AppState, FetchOutcome, FoldNextRow, FoldReturnAnchor, FoldRoomKey, FoldSignal,
+    FoldView, HistoryShift, MessageContent, MessageId, MessageStatus, Platform, RoomId,
+    UnifiedMessage, WhatsAppBackend, WindowState, date_separator, draft_restore_caret,
+    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, fold_collapse,
+    fold_expand, fold_next_row_kind, fold_open_clears_only, fold_room_key_eq, group_continues,
     history_fetch_allowed, window_capacity,
 };
 use rune::tok::{self, motion, radius, space};
@@ -25,7 +27,7 @@ use crate::design::avatar::Avatar;
 use crate::design::chat_fx::{self, ActionBarAction};
 use crate::design::feedback::{ToastKind, ToastSpec};
 use crate::design::icons::Icon;
-use crate::design::theme::BUBBLE_RADIUS;
+use crate::design::theme::{BUBBLE_RADIUS, contrast};
 use crate::media::{
     album_continues, is_sticker_message, is_visual_media, message_media_caption,
     render_album_grid, render_message_media,
@@ -74,13 +76,25 @@ fn date_separator_row(label: &str, theme: &AppTheme) -> El {
     chat_fx::date_separator(label, &theme.kit)
 }
 
-fn name_color(name: &str) -> rune::Color {
+/// The sender name's colour: the FNV name ramp the avatars use, with `dark`
+/// picking the palette. The light palette's accents wash out on the
+/// `#e0e2e6` bubble (2.3–3.3:1), so the ink darkens toward black until the
+/// pair clears 4.5:1 — the same pattern as `accent_fill` in `design::theme`.
+/// Dark bubbles already clear the floor, so the loop exits at once there.
+pub fn name_color(name: &str, dark: bool, bubble: rune::Color) -> rune::Color {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    tok::accent((hash % 6) as usize, true)
+    let mut color = tok::accent((hash % 6) as usize, dark);
+    for _ in 0..20 {
+        if contrast(color, bubble) >= 4.55 {
+            return color;
+        }
+        color = color.mix(rune::Color::BLACK, 0.05);
+    }
+    color
 }
 
 fn unread_divider(theme: &AppTheme) -> El {
@@ -456,6 +470,7 @@ pub(crate) fn chat_area(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
         );
     }
     body = body.child(composer_stack(s, theme));
+    body = body.child(next_unread_row_el(s, theme));
 
     let mut chat = col()
         .key("chat")
@@ -562,7 +577,7 @@ fn message_row(
         bubble = bubble.child(
             text(sender.to_owned())
                 .font(theme.kit.ty.text_xsmall_medium)
-                .color(name_color(sender)),
+                .color(name_color(sender, theme.dark, theme.roles.bubble_in)),
         );
     }
     if let Some(media_el) = render_message_media(s, message, theme, max_w, from_me) {
@@ -689,6 +704,9 @@ fn message_row(
                         tx.focus("composer", false);
                     }
                     ActionBarAction::React => {
+                        // ponytail: the bar hides React and More until
+                        // reaction persistence lands (item 16); the arms
+                        // stay wired for that day.
                         if s.quick_react_for.as_ref() == Some(&react_id) {
                             s.quick_react_for = None;
                         } else {
@@ -697,9 +715,11 @@ fn message_row(
                     }
                     ActionBarAction::Copy => {
                         tx.copy(copy_preview.clone());
+                        // Item 16: the toast says only "Copied message" —
+                        // a long or sensitive body must not echo over the
+                        // conversation.
                         s.toasts.show(
-                            ToastSpec::new(ToastKind::Info, "Copied message")
-                                .description(copy_preview.clone()),
+                            ToastSpec::new(ToastKind::Info, "Copied message"),
                             s.toast_now,
                         );
                     }
@@ -767,7 +787,7 @@ fn album_row(s: &Ui, items: &[DisplayMessage], theme: &AppTheme, max_w: f32) -> 
         bubble = bubble.child(
             text(sender.to_owned())
                 .font(theme.kit.ty.text_xsmall_medium)
-                .color(name_color(sender)),
+                .color(name_color(sender, theme.dark, theme.roles.bubble_in)),
         );
     }
     let refs: Vec<&UnifiedMessage> = items.iter().map(|d| &d.message).collect();
@@ -1183,12 +1203,24 @@ pub(crate) fn ensure_message_loaded(
 pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::WhatsApp {
         ensure_whatsapp(s);
-        // T-49: the native worker marks the opened chat read on the server
-        // (whole-chat read; the local badge is already cleared by RoomOpened).
-        if s.wa_backend == WhatsAppBackend::Native
-            && let Some(provider) = s.wa_native.as_ref()
-        {
-            let _ = provider.mark_read(room_id.clone());
+        // T-49 + Item 19: explicit room opening marks the chat read on the
+        // server, on whichever backend is live. Native marks the whole chat;
+        // the sidecar gets the first unread id as its read marker (the Go
+        // sidecar's per-message MarkRead). Never on preview/theme/Settings.
+        match s.wa_backend {
+            WhatsAppBackend::Native => {
+                if let Some(provider) = s.wa_native.as_ref() {
+                    let _ = provider.mark_read(room_id.clone());
+                }
+            }
+            WhatsAppBackend::Sidecar => {
+                if let Some(provider) = s.whatsapp.as_ref() {
+                    let marker = first_unread_message_for_read(s, platform, &room_id);
+                    if let Some(message_id) = marker {
+                        let _ = provider.mark_read(room_id.clone(), message_id);
+                    }
+                }
+            }
         }
     }
     if platform == Platform::Instagram {
@@ -1197,6 +1229,8 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::Messenger {
         ensure_messenger(s);
     }
+    capture_fold_anchor(s, platform, &room_id);
+    s.fold_view = fold_expand(s.fold_view, FoldSignal::Open);
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
     // T-29: the composer belongs to the room being opened: its draft is
@@ -1207,7 +1241,15 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
         .get(platform, &room_id)
         .unwrap_or_default()
         .to_owned();
-    s.composer.set_caret(0);
+    // Item 19: restore the saved caret (clamped), else end-of-draft, so a
+    // resumed draft continues where the user left it. Never byte 0.
+    let saved_caret = s.drafts.caret(platform, &room_id);
+    let caret = draft_restore_caret(
+        saved_caret.is_some(),
+        saved_caret.unwrap_or(0),
+        s.composer.text.len(),
+    );
+    s.composer.set_caret(caret);
     s.reply_to = None;
     s.attachment = None;
     s.composer_notice = None;
@@ -1215,8 +1257,11 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     s.typing = None;
     s.typing_last = None;
     s.hovered = None;
-    // Capture the first unread id before RoomOpened resets the badge.
-    let unread = s.app.unread_count(platform, &room_id);
+    // Capture the first unread id before RoomOpened resets the badge. The
+    // fold guard proves the clear touches only this room's key.
+    let opened_key = FoldRoomKey::new(platform, room_id.clone());
+    let unread_before = s.app.unread_count(platform, &room_id);
+    let unread = fold_open_clears_only(Some(&opened_key), &opened_key, unread_before);
     s.first_unread = if unread > 0 {
         s.app
             .room(platform, &room_id)
@@ -1249,6 +1294,202 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
         // store upsert, so Slack pages land in SQLite like every provider.
         let _ = slack.mark_read(room_id.clone());
         let _ = slack.fetch_history(room_id, None, 50);
+    }
+}
+
+/// Item 17: capture the list context before expanding. Kept while expanded;
+/// a later explicit open from another row re-captures from that row.
+pub(crate) fn capture_fold_anchor(s: &mut Ui, platform: Platform, room_id: &RoomId) {
+    if s.fold_view == FoldView::Expanded {
+        return;
+    }
+    s.fold_anchor = Some(FoldReturnAnchor {
+        filter: s.filter,
+        query: s.search_query.clone(),
+        room_key: Some(FoldRoomKey::new(platform, room_id.clone())),
+        room_cursor: s.room_cursor,
+        scroll_offset_rows: s.room_cursor,
+    });
+}
+
+/// Item 17: Back/Escape fold. Restores filter/query/cursor from the anchor,
+/// focuses the nearest surviving row, never opens a room or clears unread.
+pub fn fold_back(s: &mut Ui) -> bool {
+    let anchor = match s.fold_anchor.clone() {
+        Some(anchor) => anchor,
+        None => {
+            s.fold_view = FoldView::List;
+            return true;
+        }
+    };
+    let (view, kept) = fold_collapse(s.fold_view, anchor.clone());
+    s.fold_view = view;
+    s.fold_anchor = Some(kept);
+    s.filter = anchor.filter;
+    if !anchor.query.is_empty() {
+        s.search_query.clone_from(&anchor.query);
+        s.search.text = anchor.query.clone();
+    } else if s.search_query == anchor.query {
+        // ponytail: no scroll-offset API queried here; cursor row restore is the ceiling.
+    }
+    let entries = crate::room_list::inbox_entries(s);
+    let anchor_index = anchor.room_key.as_ref().and_then(|key| {
+        entries.iter().position(|entry| {
+            fold_room_key_eq(
+                key,
+                &FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+            )
+        })
+    });
+    let Some(index) = chat_core::fold_restore_target(anchor_index, entries.len()) else {
+        return true;
+    };
+    s.room_cursor = index;
+    if let Some(entry) = entries.get(index) {
+        let (platform, room_id) = (entry.room.platform, entry.room.id.clone());
+        s.active = platform;
+        s.selected = Some((platform, room_id));
+    } else {
+        s.selected = None;
+    }
+    true
+}
+
+/// Item 17: explicit Next-Unread. Bound key from render is rechecked against
+/// the live row; stale/mismatched/ineligible stays put, substitutes nothing.
+pub(crate) fn activate_next_unread(s: &mut Ui) -> bool {
+    if !s.search_query.is_empty() {
+        return false;
+    }
+    let Some(bound) = crate::room_list::next_unread_row(s) else {
+        return false;
+    };
+    let Some(entry) = crate::room_list::inbox_entries(s)
+        .into_iter()
+        .find(|entry| {
+            fold_room_key_eq(
+                &bound,
+                &FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+            )
+        })
+    else {
+        return false;
+    };
+    let live = crate::room_list::fold_row_facts(s, &entry);
+    let Some(key) = chat_core::fold_next_activation(Some(&bound), Some(&live)) else {
+        return false;
+    };
+    open_room(s, key.platform, key.room);
+    true
+}
+
+/// Item 17: row activation through the fold seam (also the smoke entry).
+pub fn open_room_fold(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    open_room(s, platform, room_id);
+}
+
+/// Item 17: search-hit activation; bound key is the hit's owned room key.
+pub fn open_search_fold(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    capture_fold_anchor(s, platform, &room_id);
+    s.fold_view = fold_expand(s.fold_view, FoldSignal::SearchOpen);
+    open_room(s, platform, room_id);
+}
+
+/// Item 19: the 68pt row beneath the composer. Named (provider + room)
+/// while an eligible unread room exists; `See all chats` when none remains;
+/// hidden in List and during search. Activation rechecks the bound key.
+fn next_unread_row_el(s: &Ui, theme: &AppTheme) -> El {
+    let c = &theme.kit.c;
+    let expanded = s.fold_view == FoldView::Expanded;
+    let searching = !s.search_query.is_empty();
+    let bound = crate::room_list::next_unread_row(s);
+    match fold_next_row_kind(expanded, searching, bound.is_some()) {
+        FoldNextRow::Hidden => el().key("fold-next").a11y_hidden(),
+        FoldNextRow::SeeAll => row()
+            .key("fold-next-see-all")
+            .w_full()
+            .h(crate::design::window::FOLD_NEXT_H)
+            .px(16.0)
+            .gap(8.0)
+            .center_y()
+            .role("button")
+            .label("See all chats")
+            .on_press(|s: &mut Ui| {
+                fold_back(s);
+            })
+            .child(
+                text("See all chats")
+                    .font(theme.kit.ty.ui_medium)
+                    .color(theme.accent),
+            )
+            .child(el().grow(1.0))
+            .child(Icon::ChevronRight.element(14.0, c.text_muted).a11y_hidden()),
+        FoldNextRow::Named => {
+            let Some(key) = bound else {
+                return el().key("fold-next").a11y_hidden();
+            };
+            let room = s
+                .app
+                .rooms()
+                .find(|room| room.platform == key.platform && room.id.as_str() == key.room.as_str());
+            let (title, label) = match room {
+                Some(room) => {
+                    let platform_label = crate::platform_label(room.platform);
+                    (
+                        crate::shell::sidebar::room_title(s, room),
+                        format!("{platform_label} · Next unread (Alt+N)"),
+                    )
+                }
+                None => (String::from("Next unread"), String::from("Next unread (Alt+N)")),
+            };
+            let platform = key.platform;
+            row()
+                .key("fold-next")
+                .w_full()
+                .h(crate::design::window::FOLD_NEXT_H)
+                .px(16.0)
+                .gap(8.0)
+                .center_y()
+                .role("button")
+                .label(format!("Next unread (Alt+N): {title}"))
+                .on_press(move |s: &mut Ui| {
+                    activate_next_unread(s);
+                    let _ = platform;
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(theme.kit.ty.ui_medium)
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(label)
+                                .font(theme.kit.ty.small)
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(Icon::ChevronRight.element(14.0, c.text_muted).a11y_hidden())
+        }
+    }
+}
+
+/// Item 19: the sidecar MarkRead marker — the room's first unread message
+/// when the badge is non-zero, else its newest message. Native WhatsApp
+/// needs no marker (whole-chat read), so this only feeds the sidecar path.
+fn first_unread_message_for_read(s: &Ui, platform: Platform, room_id: &RoomId) -> Option<MessageId> {
+    let state = s.app.room(platform, room_id)?;
+    let unread = s.app.unread_count(platform, room_id);
+    if unread > 0 {
+        first_unread_message(state, unread)
+    } else {
+        state.messages().last().map(|message| message.id().clone())
     }
 }
 

@@ -260,9 +260,14 @@ pub enum ActionBarAction {
     More,
 }
 
-/// The action bar over a hovered message: reply, react, copy, more. It is
-/// mounted by the caller while the row is hovered, so its entrance is the
-/// presence fade; each button's hover and press run on [`Motion::control`].
+/// The action bar over a hovered message: reply and copy. It is mounted by
+/// the caller while the row is hovered, so its entrance is the presence
+/// fade; each button's hover and press run on [`Motion::control`].
+///
+/// React and more stay in [`ActionBarAction`] but leave the bar until
+/// reaction persistence and sync land (item 16): the picker, the chips and
+/// the duplicate More are local-only for now. Reply and Copy keep their
+/// pointer and keyboard access.
 pub fn message_action_bar<S: 'static>(
     kit: &Kit,
     motion: &Motion,
@@ -299,9 +304,7 @@ pub fn message_action_bar_tx<S: 'static>(
         .gap(spacing::S1)
         .items_end()
         .child(button(Icon::Reply, "reply", ActionBarAction::Reply))
-        .child(button(Icon::Smiley, "react", ActionBarAction::React))
         .child(button(Icon::Copy, "copy", ActionBarAction::Copy))
-        .child(button(Icon::More, "more", ActionBarAction::More))
 }
 
 /// The six quick reactions the picker offers.
