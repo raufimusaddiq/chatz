@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AVATAR_TICK_BUDGET, AppAction, AppState, AuthState, AvatarOwner, AvatarQueue, AvatarRef,
-    DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome, MediaEvent, MediaFetcher, MediaKey,
+    DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome, FoldReturnAnchor, FoldView,
+    MediaEvent, MediaFetcher, MediaKey,
     MediaService, MediaSettings, MediaVariant, MessageContent, MessageId, MessageStatus, Platform,
     PlatformStatus, ProviderEvent, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
     SyncPhase, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
@@ -50,6 +51,7 @@ mod shell;
 mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use conversation::{open_room_fold, open_search_fold};
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
@@ -320,6 +322,10 @@ pub struct Ui {
     pub(crate) slack_auth_detail: Option<String>,
     pub(crate) active: Platform,
     pub(crate) selected: Option<(Platform, RoomId)>,
+    /// Item 17: Fold view (list vs expanded room) and its return anchor.
+    /// Starts at List; explicit activation only expands.
+    pub(crate) fold_view: FoldView,
+    pub(crate) fold_anchor: Option<FoldReturnAnchor>,
     /// Sidebar filter: `None` is the unified "All chats" inbox.
     pub(crate) filter: Option<Platform>,
     /// Global search box and the page it last loaded.
@@ -837,6 +843,8 @@ fn headless_init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected,
+        fold_view: FoldView::List,
+        fold_anchor: None,
         filter: None,
         search: TextEdit::new(""),
         search_query: String::new(),
@@ -2197,6 +2205,8 @@ fn init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected: None,
+        fold_view: FoldView::List,
+        fold_anchor: None,
         filter: None,
         search: TextEdit::new(""),
         search_query: String::new(),

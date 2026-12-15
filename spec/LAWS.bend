@@ -5404,3 +5404,336 @@ law lightbox_next_advances:
 
 law lightbox_next_stops_at_end:
   {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 17: Fold navigation, return anchor, and Next-Unread
+# ---------------------------------------------------------------------------
+# The Fold view is private UI state, never AppState: List shows the unified
+# inbox; Expanded shows one room in place of the list. Opening a room keeps
+# the list context it came from in a return anchor; Back restores that context
+# by owned room key, focuses the nearest surviving row when the key vanished,
+# and never re-opens a room. Incoming messages, receipts and timers never
+# change the view or the selection: only an explicit user action (row
+# activation, Alt+N, search-hit activation, tray/notification activation)
+# expands a room, and only an explicit activation opens it in the reducer.
+# The Next-Unread row binds a key at render time and rechecks it on
+# activation: a stale or mismatched key stays put and substitutes nothing.
+# Muted and archived rooms keep their badges but are never the next room.
+# Rust counterparts: chat_core::fold::{fold_expand, fold_collapse,
+# fold_next_unread, fold_next_activation, fold_restore_target, fold_room_key_eq},
+# called from app-ui navigation.
+
+type FoldView is Data:
+  FoldList{}
+  FoldExpanded{room: Nat}
+
+type FoldSignal is Data:
+  FoldOpen{room: Nat}
+  FoldBack{}
+  FoldTimer{}
+  FoldReceipt{}
+  FoldIncoming{}
+  FoldSearchOpen{room: Nat}
+
+def fold_expand_back(curr: FoldView) -> FoldView:
+  match curr:
+    case FoldExpanded{_}:
+      FoldList{}
+    case _:
+      curr
+
+def fold_expand(curr: FoldView, signal: FoldSignal) -> FoldView:
+  match signal:
+    case FoldOpen{room}:
+      FoldExpanded{room}
+    case FoldSearchOpen{room}:
+      FoldExpanded{room}
+    case FoldBack{}:
+      fold_expand_back(curr)
+    case _:
+      curr
+
+law fold_open_expands:
+  for curr: FoldView
+  for room: Nat
+  {fold_expand(curr, FoldOpen{room}) == FoldExpanded{room} : FoldView}
+
+law fold_search_open_expands:
+  for curr: FoldView
+  for room: Nat
+  {fold_expand(curr, FoldSearchOpen{room}) == FoldExpanded{room} : FoldView}
+
+law fold_back_collapses:
+  for room: Nat
+  {fold_expand(FoldExpanded{room}, FoldBack{}) == FoldList{} : FoldView}
+
+law fold_back_in_list_stays:
+  {fold_expand(FoldList{}, FoldBack{}) == FoldList{} : FoldView}
+
+law fold_timer_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldTimer{}) == curr : FoldView}
+
+law fold_receipt_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldReceipt{}) == curr : FoldView}
+
+law fold_incoming_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldIncoming{}) == curr : FoldView}
+
+# The return anchor is exact: filter, query, owned room key and scroll offset
+# survive the round trip Expanded -> List unchanged. A collapse from List is
+# the identity, so a stray Back can never invent or clear an anchor.
+type FoldAnchor is Data:
+  MkFoldAnchor{filter: Nat, query: Nat, room_key: Nat, offset: Nat}
+
+type FoldState is Data:
+  MkFoldState{view: FoldView, anchor: FoldAnchor}
+
+def fold_anchor(a: FoldState) -> FoldAnchor:
+  match a:
+    case MkFoldState{_, anchor}:
+      anchor
+
+def fold_view_of(a: FoldState) -> FoldView:
+  match a:
+    case MkFoldState{view, _}:
+      view
+
+def fold_state_with_view(v: FoldView, anchor: FoldAnchor) -> FoldState:
+  MkFoldState{v, anchor}
+
+def fold_collapse_with_anchor(state: FoldState) -> FoldState:
+  match state:
+    case MkFoldState{view, anchor}:
+      fold_state_with_view(fold_expand_back(view), anchor)
+
+law fold_collapse_keeps_anchor:
+  for state: FoldState
+  {fold_anchor(fold_collapse_with_anchor(state)) == fold_anchor(state) : FoldAnchor}
+
+law fold_anchor_round_trip:
+  {fold_anchor(fold_collapse_with_anchor(MkFoldState{FoldExpanded{4n}, MkFoldAnchor{1n, 2n, 4n, 9n}})) == MkFoldAnchor{1n, 2n, 4n, 9n} : FoldAnchor}
+
+law fold_collapse_in_list_keeps_anchor:
+  for anchor: FoldAnchor
+  {fold_anchor(fold_collapse_with_anchor(MkFoldState{FoldList{}, anchor})) == anchor : FoldAnchor}
+
+# Two rooms may share a display name on different providers (the two Mayas).
+# Selection, anchors and Next-Unread bind the owned (platform, room) key,
+# never the name, so equal names stay distinct and a key never matches a
+# same-named room on another provider.
+type FoldRoomKey is Data:
+  MkFoldKey{platform: Nat, room: Nat, name: Nat}
+
+def fold_key_parts_match(pa: Nat, pb: Nat, ra: Nat, rb: Nat) -> Bool:
+  match pa:
+    case 0n:
+      match pb:
+        case 0n:
+          nat_eq(ra, rb)
+        case 1n+q:
+          False{}
+    case 1n+p:
+      match pb:
+        case 0n:
+          False{}
+        case 1n+q:
+          bool_and(nat_eq(1n+p, 1n+q), nat_eq(ra, rb))
+
+def fold_room_key_eq(a: FoldRoomKey, b: FoldRoomKey) -> Bool:
+  match a:
+    case MkFoldKey{pa, ra, _}:
+      match b:
+        case MkFoldKey{pb, rb, _}:
+          fold_key_parts_match(pa, pb, ra, rb)
+
+law fold_same_name_distinct_keys:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{2n, 7n, 3n}) == False{} : Bool}
+
+law fold_same_key_matches:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{1n, 7n, 3n}) == True{} : Bool}
+
+law fold_same_name_same_room_other_platform:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{2n, 9n, 3n}) == False{} : Bool}
+
+# Row eligibility for Next-Unread: a room is eligible exactly when it is
+# unread and neither muted nor archived. The open room is excluded by the
+# caller through fold_next_unread's skip. Order is the existing inbox order:
+# the first eligible row in that order wins, simultaneously arrived rows
+# included, so two arrivals in one frame resolve to the same next room
+# regardless of arrival sequence within the frame.
+type FoldRow is Data:
+  MkFoldRow{key: Nat, unread: Nat, muted: Bool, archived: Bool}
+
+def fold_row_eligible(r: FoldRow) -> Bool:
+  match r:
+    case MkFoldRow{_, unread, muted, archived}:
+      match unread:
+        case 0n:
+          False{}
+        case 1n+p:
+          match muted:
+            case True{}:
+              False{}
+            case False{}:
+              match archived:
+                case True{}:
+                  False{}
+                case False{}:
+                  True{}
+
+# Leaf helpers first (defs are checked in file order); the recursive walk
+# below passes its tail result in, like ordered_insert above.
+def fold_skip_match(has_skip: Bool, is_skip: Bool) -> Bool:
+  match has_skip:
+    case False{}:
+      False{}
+    case True{}:
+      is_skip
+
+def fold_take_head_rest(eligible: Bool, key: Nat, skip_key: Nat, has_skip: Bool) -> Bool:
+  bool_and(eligible, bool_not(fold_skip_match(has_skip, nat_eq(key, skip_key))))
+
+def fold_take_head(key: Nat, unread: Nat, muted: Bool, archived: Bool, skip_key: Nat, has_skip: Bool) -> Bool:
+  fold_take_head_rest(fold_row_eligible(MkFoldRow{0n, unread, muted, archived}), key, skip_key, has_skip)
+
+def fold_next_take_pick(key: Nat, tail: Nat, take: Bool) -> Nat:
+  match take:
+    case True{}:
+      key
+    case False{}:
+      tail
+
+def fold_first_unread_go(+rows: +List<FoldRow>, +skip_key: Nat, +has_skip: Bool) -> Nat:
+  match rows:
+    case Nil{}:
+      0n
+    case Con{+h, +t}:
+      match h:
+        case MkFoldRow{key, unread, muted, archived}:
+          fold_next_take_pick(key, fold_first_unread_go(t, skip_key, has_skip), fold_take_head(key, unread, muted, archived, skip_key, has_skip))
+
+def fold_next_unread(+rows: +List<FoldRow>, skip_key: Nat, has_skip: Bool) -> Nat:
+  fold_first_unread_go(rows, skip_key, has_skip)
+
+law fold_muted_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, True{}, False{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_archived_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, True{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_read_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_open_room_skipped:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, False{}}, Con{MkFoldRow{5n, 1n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_only_unread_is_open_room:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, False{}}, Nil{}}, 4n, True{}) == 0n : Nat}
+
+law fold_last_unread_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Con{MkFoldRow{5n, 3n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_first_eligible_wins:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Con{MkFoldRow{5n, 2n, False{}, False{}}, Con{MkFoldRow{6n, 9n, False{}, False{}}, Nil{}}}}, 0n, False{}) == 5n : Nat}
+
+law fold_simultaneous_arrivals_ordered:
+  {fold_next_unread(Con{MkFoldRow{5n, 4n, False{}, False{}}, Con{MkFoldRow{6n, 1n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_no_next_during_search:
+  {fold_next_unread(Nil{}, 0n, False{}) == 0n : Nat}
+
+# Activation rechecks the bound key against the live row. Valid and matching
+# opens exactly that room; stale, vanished, read, muted, archived or mismatched
+# keys stay put and substitute nothing. Search activation likewise resolves
+# only its own bound key.
+type FoldActivation is Data:
+  FoldActivateNext{}
+  FoldActivateRow{bound: Nat}
+  FoldActivateSearch{bound: Nat}
+
+def fold_bound_matches(bound: Nat, live: Nat, has_live: Bool) -> Bool:
+  match has_live:
+    case False{}:
+      False{}
+    case True{}:
+      nat_eq(bound, live)
+
+def fold_next_activation(bound: Nat, live: Nat, has_live: Bool, eligible: Bool) -> Bool:
+  bool_and(eligible, fold_bound_matches(bound, live, has_live))
+
+law fold_next_activation_matches:
+  {fold_next_activation(5n, 5n, True{}, True{}) == True{} : Bool}
+
+law fold_next_activation_stale:
+  {fold_next_activation(5n, 6n, True{}, True{}) == False{} : Bool}
+
+law fold_next_activation_vanished:
+  {fold_next_activation(5n, 0n, False{}, True{}) == False{} : Bool}
+
+law fold_next_activation_ineligible:
+  {fold_next_activation(5n, 5n, True{}, False{}) == False{} : Bool}
+
+law fold_next_activation_search_bound:
+  {fold_next_activation(5n, 5n, True{}, True{}) == fold_bound_matches(5n, 5n, True{}) : Bool}
+
+# Folding back restores focus by stable key. When the anchored row vanished,
+# the nearest survivor takes focus: the first row, or the last row when the
+# anchor pointed past the end. An empty list has no target. Collapsing never
+# calls the room-open route, so no badge is cleared by a fold.
+def fold_restore_end_pick(at_end: Bool, +p: Nat) -> Nat:
+  match at_end:
+    case True{}:
+      1n+p
+    case False{}:
+      1n
+
+def fold_restore_nonempty_pick(at_end: Bool, count: Nat) -> Nat:
+  match count:
+    case 0n:
+      0n
+    case 1n+p:
+      fold_restore_end_pick(at_end, p)
+
+def fold_restore_pick(found: Bool, at_end: Bool, count: Nat) -> Nat:
+  match found:
+    case True{}:
+      1n
+    case False{}:
+      fold_restore_nonempty_pick(at_end, count)
+
+def fold_restore_target(+anchor_index: Nat, +count: Nat) -> Nat:
+  match count:
+    case 0n:
+      0n
+    case 1n+p:
+      fold_restore_pick(nat_eq(anchor_index, anchor_index), nat_eq(anchor_index, Succ{p}), Succ{p})
+
+law fold_restore_empty:
+  {fold_restore_target(3n, 0n) == 0n : Nat}
+
+law fold_restore_keeps_room:
+  {fold_restore_target(2n, 5n) == 1n : Nat}
+
+# Opening is the only path that clears a badge, and it clears only the opened
+# room. Previewing, collapsing and restoring never call it.
+def fold_open_clears_pick(eq: Bool, unread: Nat) -> Nat:
+  match eq:
+    case True{}:
+      0n
+    case False{}:
+      unread
+
+def fold_open_clears_only(open_key: Nat, row_key: Nat, unread: Nat) -> Nat:
+  fold_open_clears_pick(nat_eq(open_key, row_key), unread)
+
+law fold_open_clears_opened:
+  {fold_open_clears_only(5n, 5n, 3n) == 0n : Nat}
+
+law fold_open_leaves_other:
+  {fold_open_clears_only(5n, 6n, 3n) == 3n : Nat}
+
+law fold_preview_never_clears:
+  {fold_open_clears_only(0n, 5n, 3n) == 3n : Nat}

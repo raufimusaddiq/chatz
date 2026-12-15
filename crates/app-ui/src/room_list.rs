@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use chat_core::{
-    AppAction, AuthState, Platform, Room, RoomId, SEARCH_PAGE_MAX, UnifiedMessage,
-    inbox_cmp,
+    AppAction, AuthState, FoldRoomKey, FoldRowFacts, Platform, Room, RoomId, SEARCH_PAGE_MAX,
+    UnifiedMessage, fold_next_unread, inbox_cmp,
 };
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use rune::{Cx, El, GrowthSpec, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input};
@@ -81,6 +81,33 @@ pub(crate) fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
         )
     });
     entries
+}
+
+/// Item 17: one entry as fold facts (owned key, raw unread, live mute/archive).
+pub(crate) fn fold_row_facts(s: &Ui, entry: &InboxEntry) -> FoldRowFacts {
+    let state = s.app.room(entry.room.platform, &entry.room.id);
+    FoldRowFacts {
+        key: FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+        unread: entry.unread,
+        muted: state.is_some_and(|state| state.is_muted(now_ms())),
+        archived: state.is_some_and(chat_core::RoomState::is_archived),
+    }
+}
+
+/// Item 17: the bound Next-Unread key in render order. `None` during search,
+/// with no eligible unread, or when only the open room is unread.
+pub(crate) fn next_unread_row(s: &Ui) -> Option<FoldRoomKey> {
+    if !s.search_query.is_empty() {
+        return None;
+    }
+    let entries = inbox_entries(s);
+    let facts: Vec<FoldRowFacts> = entries.iter().map(|entry| fold_row_facts(s, entry)).collect();
+    let open = s
+        .selected
+        .as_ref()
+        .filter(|_| s.fold_view == chat_core::FoldView::Expanded)
+        .map(|(platform, room)| FoldRoomKey::new(*platform, room.clone()));
+    fold_next_unread(&facts, open)
 }
 
 pub(crate) fn room_list(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> El {
@@ -398,7 +425,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, theme: &AppTheme) -> El {
             .fill(c.bg_base.alpha(0.0))
             .on_press_tx(move |s: &mut Ui, tx| {
                 s.highlight = Some(message_id.clone());
-                open_room(s, platform, room_id.clone());
+                crate::conversation::open_search_fold(s, platform, room_id.clone());
                 // An old hit sits outside the 200-message window: load its page
                 // through the reducer before asking the view to reveal it.
                 ensure_message_loaded(s, platform, &room_id, &target);
