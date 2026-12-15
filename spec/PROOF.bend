@@ -1940,6 +1940,15 @@ def Laws.whatsapp_backend_stored_sidecar():
 def Laws.whatsapp_backend_default_native(raw):
   {==}
 
+def Laws.settings_backend_switch_writes_stored(env, stored, picked):
+  {==}
+
+def Laws.settings_backend_switch_follows_at_restart(picked):
+  {==}
+
+def Laws.settings_backend_switch_env_beats(picked):
+  {==}
+
 def Laws.wa_native_session_reuses():
   {==}
 

@@ -13,6 +13,21 @@
 //! The session lives in the app data dir (`wa-native.sqlite`, never
 //! committed, never logged). A stored session reconnects without pairing;
 //! a fresh store -- or one a logout just deleted -- waits for a QR scan.
+//!
+//! ## Backend strategy and the pinned `whatsapp-rust` (T-12)
+//!
+//! Native `whatsapp-rust` is the default WhatsApp backend (since T-50). The
+//! legacy Go sidecar (`whatsmeow`) is the fallback: Settings > General >
+//! "WhatsApp backend" switches between them and persists the choice in
+//! `settings.json`, and `CHATMUX_WHATSAPP_BACKEND=sidecar|native` overrides
+//! that stored choice for one run. Each backend keeps its own session store,
+//! so switching backends may require a fresh QR link, and the switch applies
+//! after a restart.
+//!
+//! Upgrade stability: `whatsapp-rust` is a pre-release library, so the pin is
+//! exact (`=0.8.0`, see Cargo.toml) and the lockfile is the contract. Bump the
+//! pin only after `whatsapp_smoke` passes against it; until a new version has
+//! proven parity, the sidecar fallback stays one Settings switch away.
 
 pub mod appstate;
 pub mod history;

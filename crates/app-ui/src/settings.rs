@@ -4,8 +4,9 @@ use std::path::Path;
 
 use chat_core::{
     AppAction, AuthState, FoldView, MediaKind, MediaService, Platform, Settings, Store, StoreJob,
-    ThemePreference, account_action_rank, auto_download_allowed, format_file_size,
-    media_slider_thumb_diameter, seed_purge_needed, settings_returns,
+    ThemePreference, WhatsAppBackend, account_action_rank, auto_download_allowed, format_file_size,
+    media_slider_thumb_diameter, seed_purge_needed, settings_backend_switch, settings_returns,
+    whatsapp_backend_selection,
 };
 use rune::tok::{self, motion};
 use rune::{Color, Cx, Drag, El, Key, Phase, ScrollSpec, Spring, col, el, row, text};
@@ -716,16 +717,63 @@ fn general_card(s: &Ui, theme: &AppTheme) -> El {
     section_card(
         "settings-general",
         "General",
-        vec![setting_toggle(
-            "settings-toggle-start-minimized",
-            "Start minimized to tray",
-            "Open without a window; use the tray icon to show ChatMux.",
-            s.settings.start_minimized,
-            theme,
-            toggle_start_minimized,
-        )],
+        vec![
+            setting_toggle(
+                "settings-toggle-start-minimized",
+                "Start minimized to tray",
+                "Open without a window; use the tray icon to show ChatMux.",
+                s.settings.start_minimized,
+                theme,
+                toggle_start_minimized,
+            ),
+            whatsapp_backend_row(s, theme),
+        ],
         theme,
     )
+}
+
+/// T-12: WhatsApp backend visibility and fallback switch. The picker edits the
+/// stored setting (persisted via `save_settings`); the hint shows the backend
+/// actually resolved for this run — the same `whatsapp_backend_selection`
+/// startup uses — including when `CHATMUX_WHATSAPP_BACKEND` overrides it.
+fn whatsapp_backend_row(s: &Ui, theme: &AppTheme) -> El {
+    let env_override = std::env::var("CHATMUX_WHATSAPP_BACKEND").ok();
+    let active = whatsapp_backend_selection(env_override.as_deref(), s.settings.whatsapp_backend);
+    let active_label = match active {
+        WhatsAppBackend::Native => "Native whatsapp-rust",
+        WhatsAppBackend::Sidecar => "Legacy Go sidecar (whatsmeow)",
+    };
+    let restart_note =
+        "A switch applies after restart; each backend keeps its own link, so switching may need a QR re-link.";
+    let hint = match env_override.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => format!(
+            "Active: {active_label}. CHATMUX_WHATSAPP_BACKEND={raw} overrides the saved choice. {restart_note}"
+        ),
+        _ => format!("Active: {active_label}. {restart_note}"),
+    };
+    let stored_index = match s.settings.whatsapp_backend {
+        WhatsAppBackend::Sidecar => 0,
+        WhatsAppBackend::Native => 1,
+    };
+    let picker = SegmentedControl::new(&["Native", "Legacy sidecar"], Some(stored_index))
+        .fit()
+        .label("WhatsApp backend")
+        .on_pick(move |s: &mut Ui, idx, _tx| {
+            let picked = if idx == 0 {
+                WhatsAppBackend::Sidecar
+            } else {
+                WhatsAppBackend::Native
+            };
+            s.settings.whatsapp_backend = settings_backend_switch(
+                env_override.as_deref(),
+                s.settings.whatsapp_backend,
+                picked,
+            );
+            save_settings(s);
+        })
+        .build(&theme.kit)
+        .key("settings-wa-backend");
+    setting_row("settings-row-wa-backend", "WhatsApp backend", Some(&hint), picker, theme)
 }
 
 fn data_card(s: &Ui, theme: &AppTheme) -> El {

@@ -1311,6 +1311,7 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             "settings-toggle-notifications",
             "settings-toggle-previews",
             "settings-toggle-start-minimized",
+            "settings-row-wa-backend",
             "settings-media-cache-slider",
             "settings-clear-media-cache",
             "settings-autodl-images",
