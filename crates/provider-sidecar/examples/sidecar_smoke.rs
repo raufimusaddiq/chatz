@@ -21,13 +21,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chat_core::{
-    AppAction, AppState, AuthState, HistoryShift, MessageContent, Platform, ProviderEvent, RoomId,
-    Store, SyncPhase, UnifiedMessage, is_live_message, whatsapp_history_missing,
+    AppAction, AppState, AuthState, ChatProvider, HistoryShift, MessageContent, MessageId,
+    Platform, ProviderEvent, RoomId, Store, SyncPhase, UnifiedMessage, is_live_message,
+    whatsapp_history_missing,
 };
 use provider_sidecar::ipc::IpcReader;
 use provider_sidecar::{
-    Backoff, SidecarConfig, SidecarPhase, SidecarSignal, WhatsAppAuthSignal, WhatsAppMark,
-    backoff_after_run, phase_transition, should_attach, spawn, whatsapp_auth_transition,
+    Backoff, InstagramMark, MessengerMark, SidecarConfig, SidecarPhase, SidecarSignal,
+    WhatsAppAuthSignal, WhatsAppMark, backoff_after_run, phase_transition, should_attach, spawn,
+    whatsapp_auth_transition,
 };
 use tokio::sync::mpsc;
 
@@ -425,6 +427,35 @@ fn main() -> Result<(), Box<dyn Error>> {
             && !whatsapp_history_missing(true, false, 500)
             && !whatsapp_history_missing(false, false, 0),
         "missed-history state did not match the law",
+    )?;
+    // Item 9: the reaction capability is per platform — whatsmeow yes,
+    // messagix (Instagram/Messenger) no. The UI gates dispatch on these.
+    check(
+        <provider_sidecar::SidecarProvider<WhatsAppMark> as ChatProvider>::SUPPORTS_REACTIONS,
+        "the WhatsApp sidecar carries the reaction capability",
+    )?;
+    check(
+        !<provider_sidecar::SidecarProvider<InstagramMark> as ChatProvider>::SUPPORTS_REACTIONS,
+        "the Instagram sidecar has no reaction primitive",
+    )?;
+    check(
+        !<provider_sidecar::SidecarProvider<MessengerMark> as ChatProvider>::SUPPORTS_REACTIONS,
+        "the Messenger sidecar has no reaction primitive",
+    )?;
+    // The wire shape the Go sidecar parses (cmd + reaction fields).
+    let wire = serde_json::to_string(&chat_core::SidecarCommand::SetReaction {
+        room_id: RoomId::new("1234@s.whatsapp.net"),
+        message_id: MessageId::new("ABC"),
+        sender: Some(RoomId::new("5678@s.whatsapp.net")),
+        emoji: String::from("\u{1f44d}"),
+        present: true,
+    })?;
+    check(
+        wire.contains("\"cmd\":\"set_reaction\"")
+            && wire.contains("\"emoji\":\"\u{1f44d}\"")
+            && wire.contains("\"present\":true")
+            && wire.contains("\"sender\":\"5678@s.whatsapp.net\""),
+        &format!("the SetReaction wire shape drifted: {wire}"),
     )?;
 
     // 1) Real process: start, kill, require a crash followed by a restart that

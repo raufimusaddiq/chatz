@@ -251,23 +251,17 @@ pub fn date_separator(label: &str, kit: &Kit) -> El {
 // ---------------------------------------------------------------------------
 
 /// What a pressed action-bar button means. The conversation view maps these
-/// to reply, the picker, the clipboard and a menu later.
+/// to reply, the picker and the clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionBarAction {
     Reply,
     React,
     Copy,
-    More,
 }
 
-/// The action bar over a hovered message: reply and copy. It is mounted by
-/// the caller while the row is hovered, so its entrance is the presence
-/// fade; each button's hover and press run on [`Motion::control`].
-///
-/// React and more stay in [`ActionBarAction`] but leave the bar until
-/// reaction persistence and sync land (item 16): the picker, the chips and
-/// the duplicate More are local-only for now. Reply and Copy keep their
-/// pointer and keyboard access.
+/// The action bar over a hovered message: reply, react, copy. It is
+/// mounted by the caller while the row is hovered, so its entrance is the
+/// presence fade; each button's hover and press run on [`Motion::control`].
 pub fn message_action_bar<S: 'static>(
     kit: &Kit,
     motion: &Motion,

@@ -18,8 +18,9 @@ use slack_morphism::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::{
-    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackSocketAction,
-    SlackSocketError, SlackTransport, media, slack_error_class, slack_socket_error_class,
+    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackInbound,
+    SlackSocketAction, SlackSocketError, SlackTransport, media, slack_error_class,
+    slack_socket_error_class, socket_signal_kept,
 };
 
 /// Socket Mode listener type for the Hyper connector.
@@ -31,6 +32,13 @@ enum TransportSignal {
     Message {
         message: UnifiedMessage,
         avatar: Option<AvatarRef>,
+    },
+    /// Item 9: a remote reaction change (reaction_added / reaction_removed).
+    Reaction {
+        room: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
     },
     Failed(SlackError),
 }
@@ -159,6 +167,25 @@ impl MorphismTransport {
         self.pending_avatars.push(avatar);
     }
 
+    /// Drop the failure signals the replaced socket left queued: they would
+    /// replay as another disconnect/reconnect cycle after the new socket is
+    /// up. Messages are content and always survive.
+    fn drain_stale_signals(&mut self) {
+        // `connect` is replacing the socket, so every failure signal already
+        // queued is stale (LAW: slack_stale_failure_dropped).
+        let mut kept: Vec<TransportSignal> = Vec::new();
+        while let Ok(signal) = self.incoming.try_recv() {
+            let failed = matches!(signal, TransportSignal::Failed(_));
+            if socket_signal_kept(failed, true) {
+                kept.push(signal);
+            }
+        }
+        for signal in kept {
+            // The queue was just drained, so re-queueing cannot be full.
+            let _ = self.incoming_tx.try_send(signal);
+        }
+    }
+
     fn record_user_avatar(&mut self, avatar: AvatarRef, room: Option<&RoomId>) {
         if self.known_users.len() >= MAX_KNOWN_USERS {
             self.known_users.clear();
@@ -231,6 +258,8 @@ impl SlackTransport for MorphismTransport {
         if let Some(listener) = self.listener.take() {
             listener.shutdown().await;
         }
+        // Failure signals the dead socket queued are stale from here on.
+        self.drain_stale_signals();
         let session = self.client.open_session(&self.token);
         let auth = session.auth_test().await.map_err(map_error)?;
         self.self_user = Some(auth.user_id.0.clone());
@@ -361,11 +390,11 @@ impl SlackTransport for MorphismTransport {
     }
 
     /// T-29: upload one file and post it as a Slack file message. The ack
-    /// carries the local path so a Failed file row can retry.
-    // ponytail: files.upload is deprecated by Slack in favour of the external
-    // upload flow; it still works and keeps this one call. Upgrade when a
-    // second file feature needs the external flow anyway.
-    #[allow(deprecated)]
+    /// carries the local path so a Failed file row can retry. Item 8: Slack
+    /// deprecated `files.upload`, so the send is the external upload flow —
+    /// `files.getUploadURLExternal`, upload the bytes to the returned URL,
+    /// then `files.completeUploadExternal` sharing the file to the room. Any
+    /// step failing fails the whole send; a retry reruns all three steps.
     async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError> {
         let bytes = std::fs::read(path).map_err(|error| SlackError::Retryable {
             detail: error.to_string(),
@@ -376,15 +405,35 @@ impl SlackTransport for MorphismTransport {
             .unwrap_or_else(|| String::from("file"));
         let size = bytes.len() as u64;
         let session = self.client.open_session(&self.token);
-        let request = SlackApiFilesUploadRequest::new()
-            .with_channels(vec![SlackChannelId(room.as_str().to_owned())])
-            .with_filename(name.clone())
-            .with_binary_content(bytes);
-        let response = session.files_upload(&request).await.map_err(map_error)?;
+        let url_request =
+            SlackApiFilesGetUploadUrlExternalRequest::new(name.clone(), bytes.len());
+        let prepared = session
+            .get_upload_url_external(&url_request)
+            .await
+            .map_err(map_error)?;
+        let file_id = prepared.file_id;
+        let upload_request = SlackApiFilesUploadViaUrlRequest::new(
+            prepared.upload_url,
+            bytes,
+            String::from("application/octet-stream"),
+        );
+        session
+            .files_upload_via_url(&upload_request)
+            .await
+            .map_err(map_error)?;
+        let complete_request =
+            SlackApiFilesCompleteUploadExternalRequest::new(vec![SlackApiFilesComplete::new(
+                file_id.clone(),
+            )])
+            .with_channel_id(SlackChannelId(room.as_str().to_owned()));
+        session
+            .files_complete_upload_external(&complete_request)
+            .await
+            .map_err(map_error)?;
         let mut message = UnifiedMessage::new(
             Platform::Slack,
             room.clone(),
-            MessageId::new(response.file.id.0.clone()),
+            MessageId::new(file_id.0.clone()),
             now_millis(),
             true,
             MessageContent::File {
@@ -397,7 +446,7 @@ impl SlackTransport for MorphismTransport {
         Ok(message)
     }
 
-    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
+    async fn next_message(&mut self) -> Result<Option<SlackInbound>, SlackError> {
         match self.incoming.recv().await {
             Some(TransportSignal::Message { message, avatar }) => {
                 let room_id = message.room_id().clone();
@@ -407,11 +456,52 @@ impl SlackTransport for MorphismTransport {
                     self.fetch_user_avatar(sender_id.as_str(), Some(&room_id))
                         .await;
                 }
-                Ok(Some(message))
+                Ok(Some(SlackInbound::Message(message)))
             }
+            // Item 9: a remote reaction change passes through untouched.
+            Some(TransportSignal::Reaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            }) => Ok(Some(SlackInbound::Reaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            })),
             Some(TransportSignal::Failed(error)) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// Item 9: reactions.add / reactions.remove against the message's channel
+    /// and ts (Slack keys a reaction by channel + message timestamp).
+    async fn set_reaction(
+        &mut self,
+        room: &RoomId,
+        message_id: &MessageId,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), SlackError> {
+        let session = self.client.open_session(&self.token);
+        let channel = SlackChannelId(room.as_str().to_owned());
+        let name = SlackReactionName(emoji.to_owned());
+        let timestamp = SlackTs(message_id.as_str().to_owned());
+        if present {
+            session
+                .reactions_add(
+                    &SlackApiReactionsAddRequest::new(channel, name, timestamp),
+                )
+                .await
+                .map_err(map_error)?;
+        } else {
+            session
+                .reactions_remove(&SlackApiReactionsRemoveRequest::new(name).with_channel(channel).with_timestamp(timestamp))
+                .await
+                .map_err(map_error)?;
+        }
+        Ok(())
     }
 
     async fn take_avatars(&mut self) -> Vec<AvatarRef> {
@@ -552,8 +642,36 @@ async fn push_event(
         {
             note_drop(&context.dropped, "event");
         }
+        return Ok(());
+    }
+    // Item 9: reaction_added / reaction_removed carry the target message's
+    // channel + ts; a file reaction carries no message and is skipped.
+    if let Some(signal) = reaction_signal(&event.event)
+        && context.signals.try_send(signal).is_err()
+    {
+        note_drop(&context.dropped, "reaction");
     }
     Ok(())
+}
+
+/// Item 9: one Socket Mode reaction event as a transport signal. `None` when
+/// the event is not a reaction or its item is not a message.
+fn reaction_signal(body: &SlackEventCallbackBody) -> Option<TransportSignal> {
+    let (name, item, present) = match body {
+        SlackEventCallbackBody::ReactionAdded(event) => (&event.reaction, &event.item, true),
+        SlackEventCallbackBody::ReactionRemoved(event) => (&event.reaction, &event.item, false),
+        _ => return None,
+    };
+    let SlackReactionsItem::Message(message) = item else {
+        return None;
+    };
+    let channel = message.origin.channel.as_ref()?;
+    Some(TransportSignal::Reaction {
+        room: RoomId::new(channel.0.clone()),
+        message_id: MessageId::new(message.origin.ts.0.clone()),
+        emoji: name.0.clone(),
+        present,
+    })
 }
 
 fn note_drop(dropped: &AtomicU64, what: &str) {
@@ -589,6 +707,20 @@ fn inline_sender_avatar(
         .user_profile
         .as_ref()
         .and_then(|profile| media::user_profile_avatar(user_id, profile))
+}
+
+/// Item 9: the reaction names a Slack message payload carries (`content.reactions`).
+fn reaction_names(content: &SlackMessageContent) -> Vec<String> {
+    content
+        .reactions
+        .as_ref()
+        .map(|reactions| {
+            reactions
+                .iter()
+                .map(|reaction| reaction.name.0.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn event_message(
@@ -628,6 +760,9 @@ pub fn event_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, &room, &id, files));
+    if let Some(content) = event.content.as_ref() {
+        unified.set_reactions(reaction_names(content));
+    }
     let inline_avatar = inline_sender_avatar(&event.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }
@@ -661,6 +796,7 @@ pub fn history_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, room, &id, files));
+    unified.set_reactions(reaction_names(&message.content));
     let inline_avatar = inline_sender_avatar(&message.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }
@@ -698,8 +834,9 @@ fn slack_ts_millis(ts: &str) -> i64 {
     seconds.saturating_mul(1_000).saturating_add(millis)
 }
 
-/// Wall-clock milliseconds for the file-send ack timestamp (T-29). The file
-/// upload response carries no usable ts, so the ack lands at send time.
+/// Wall-clock milliseconds for the file-send ack timestamp (T-29). The
+/// external upload responses carry no ts this path uses, so the ack lands at
+/// send time.
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

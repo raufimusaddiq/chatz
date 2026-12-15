@@ -267,6 +267,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         return config_child(second.as_deref());
     }
 
+    // Item 9: the capability flag the UI gates reaction dispatch on.
+    check(
+        <TelegramProvider as ChatProvider>::SUPPORTS_REACTIONS,
+        "Telegram carries the reaction capability",
+    )?;
+
     let mut app = AppState::default();
     check(
         app.auth_state(Platform::Telegram) == AuthState::Disconnected,

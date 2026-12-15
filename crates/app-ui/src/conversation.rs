@@ -9,7 +9,7 @@ use chat_core::{
     UnifiedMessage, WhatsAppBackend, WindowState, date_separator, draft_restore_caret,
     exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, fold_collapse,
     fold_expand, fold_next_row_kind, fold_open_clears_only, fold_room_key_eq, group_continues,
-    history_fetch_allowed, window_capacity,
+    history_fetch_allowed, reaction_next_present, window_capacity,
 };
 use rune::tok::{self, motion, radius, space};
 use rune::{
@@ -22,7 +22,10 @@ use crate::auth::{
     ensure_instagram, ensure_messenger, ensure_whatsapp, meta_auth_area, slack_auth_area,
     telegram_auth_area, whatsapp_auth_area,
 };
-use crate::composer::{ReplyTarget, composer_stack, discard_failed_row, retry_failed_send};
+use crate::composer::{
+    ReplyTarget, composer_stack, discard_failed_row, reaction_supported, retry_failed_send,
+    set_reaction_to,
+};
 use crate::design::avatar::Avatar;
 use crate::design::chat_fx::{self, ActionBarAction};
 use crate::design::feedback::{ToastKind, ToastSpec};
@@ -34,7 +37,7 @@ use crate::media::{
 };
 use crate::room_list::{clock_time, day_separator_label, full_date, local_day};
 use crate::shell::AppTheme;
-use crate::{HISTORY_PAGE, Ui, content_text, now_ms};
+use crate::{HISTORY_PAGE, Ui, content_text, now_ms, platform_label, queue_reaction};
 
 /// Platform whose auth panel replaces the chat surface when it is not connected.
 pub(crate) fn auth_panel_for(s: &Ui) -> Option<Platform> {
@@ -599,9 +602,9 @@ fn message_row(
             _ => bubble,
         };
     }
-    if let Some(reactions) = s.local_reactions.get(message.id())
-        && !reactions.is_empty()
-    {
+    // Item 9: the persisted, provider-synced reaction set (newest first).
+    let reactions = message.reactions();
+    if !reactions.is_empty() {
         let mut pills = row().gap(4.0).flex_wrap().pt(2.0);
         for emoji in reactions {
             pills = pills.child(
@@ -611,7 +614,7 @@ fn message_row(
                     .radius(10.0)
                     .fill(c.layer_02)
                     .border(1.0, c.border_weak)
-                    .child(text((*emoji).to_owned()).font(theme.kit.ty.text_xsmall)),
+                    .child(text(emoji.to_owned()).font(theme.kit.ty.text_xsmall)),
             );
         }
         bubble = bubble.child(pills);
@@ -723,13 +726,6 @@ fn message_row(
                             s.toast_now,
                         );
                     }
-                    ActionBarAction::More => {
-                        if s.quick_react_for.as_ref() == Some(&react_id) {
-                            s.quick_react_for = None;
-                        } else {
-                            s.quick_react_for = Some(react_id.clone());
-                        }
-                    }
                 }
             });
         let mut tray = col()
@@ -738,17 +734,28 @@ fn message_row(
             .items_end()
             .child(actions);
         if react_open {
+            // Item 9: the picker's one-shot state. `current` is the set the
+            // row shows while the picker is open (one pick per open: the
+            // picker closes right after), so `reaction_next_present` over it
+            // is the exact toggle target.
             let pick_id = message_id.clone();
+            let pick_platform = message.platform();
+            let pick_room = message.room_id().clone();
+            let pick_sender = message.sender_id().cloned();
+            let current = message.reactions().to_vec();
             tray = tray.child(chat_fx::quick_reaction_picker(
                 &theme.kit,
                 &theme.motion,
                 move |s: &mut Ui, emoji| {
-                    let entry = s.local_reactions.entry(pick_id.clone()).or_default();
-                    if let Some(pos) = entry.iter().position(|existing| *existing == emoji) {
-                        entry.remove(pos);
-                    } else {
-                        entry.push(emoji);
-                    }
+                    toggle_reaction(
+                        s,
+                        pick_platform,
+                        &pick_room,
+                        &pick_id,
+                        pick_sender.as_ref(),
+                        &current,
+                        emoji,
+                    );
                     s.quick_react_for = None;
                 },
             ));
@@ -756,6 +763,82 @@ fn message_row(
         line = line.child(tray);
     }
     line.motion(motion::SNAPPY)
+}
+
+/// Item 9: one picker click. The capability gate runs first (an unsupported
+/// platform reports, never silently no-ops); otherwise the pure
+/// `reaction_next_present`/`apply_reaction` rules move the set through
+/// `AppState::reduce`, the store persists it, and the provider is asked. A
+/// provider queue failure rolls the local set back with the same rule's
+/// complement (law `reaction_failure_rolls_back`).
+fn toggle_reaction(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    message_id: &MessageId,
+    sender: Option<&RoomId>,
+    current: &[String],
+    emoji: &str,
+) {
+    if !reaction_supported(platform, s.wa_backend) {
+        s.toasts.show(
+            ToastSpec::new(
+                ToastKind::Info,
+                format!("Reactions aren't supported on {}", platform_label(platform)),
+            )
+            .description(emoji.to_owned()),
+            s.toast_now,
+        );
+        return;
+    }
+    let present = reaction_next_present(current, emoji);
+    s.app.reduce(AppAction::ReactionChanged {
+        platform,
+        room_id: room_id.clone(),
+        message_id: message_id.clone(),
+        emoji: emoji.to_owned(),
+        present,
+    });
+    queue_reaction(
+        s,
+        platform,
+        room_id.clone(),
+        message_id.clone(),
+        emoji.to_owned(),
+        present,
+    );
+    if let Err(error) = set_reaction_to(
+        s,
+        platform,
+        room_id.clone(),
+        message_id.clone(),
+        sender.cloned(),
+        emoji,
+        present,
+    ) {
+        // Roll the local set back: the complement re-applies the pure rule
+        // (law `reaction_failure_rolls_back`).
+        s.app.reduce(AppAction::ReactionChanged {
+            platform,
+            room_id: room_id.clone(),
+            message_id: message_id.clone(),
+            emoji: emoji.to_owned(),
+            present: !present,
+        });
+        queue_reaction(
+            s,
+            platform,
+            room_id.clone(),
+            message_id.clone(),
+            emoji.to_owned(),
+            !present,
+        );
+        s.toasts.show(
+            ToastSpec::new(ToastKind::Info, format!("Reaction failed: {error}"))
+                .description(emoji.to_owned()),
+            s.toast_now,
+        );
+    }
 }
 
 fn album_row(s: &Ui, items: &[DisplayMessage], theme: &AppTheme, max_w: f32) -> El {

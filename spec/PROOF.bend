@@ -1996,6 +1996,65 @@ def Laws.lightbox_next_stops_at_end():
   {==}
 
 # ---------------------------------------------------------------------------
+# Item 9: message emoji reactions
+# ---------------------------------------------------------------------------
+
+def Laws.reaction_add_absent_adds():
+  {==}
+
+def Laws.reaction_add_dedups():
+  {==}
+
+def Laws.reaction_add_idempotent():
+  {==}
+
+def Laws.reaction_remove_removes():
+  {==}
+
+def Laws.reaction_remove_idempotent():
+  {==}
+
+def Laws.reaction_sync_last_write_wins():
+  {==}
+
+def Laws.reaction_toggle_picks_absent():
+  {==}
+
+def Laws.reaction_toggle_clears_present():
+  {==}
+
+def Laws.reaction_failure_rolls_back():
+  {==}
+# Telegram archived chats sync (folder 1)
+# ---------------------------------------------------------------------------
+
+def Laws.archive_pass_always_archives():
+  {==}
+
+def Laws.main_folder_archived_by_folder_id():
+  {==}
+
+def Laws.main_folder_plain_not_archived():
+  {==}
+
+def Laws.archive_pager_short_page_ends():
+  {==}
+
+def Laws.archive_pager_full_page_needs_anchor():
+  {==}
+
+def Laws.archive_pager_full_page_with_anchor_continues():
+  {==}
+# Item 8: Slack external uploads + stale Socket Mode failure signals.
+def Laws.slack_stale_failure_dropped():
+  {==}
+
+def Laws.slack_live_failure_kept():
+  {==}
+
+def Laws.slack_message_always_kept():
+  {==}
+# ---------------------------------------------------------------------------
 # Item 17: Fold navigation, return anchor, and Next-Unread
 # ---------------------------------------------------------------------------
 
