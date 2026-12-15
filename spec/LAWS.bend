@@ -5404,3 +5404,48 @@ law lightbox_next_advances:
 
 law lightbox_next_stops_at_end:
   {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}
+
+# ---------------------------------------------------------------------------
+# Telegram archived chats sync (folder 1)
+# ---------------------------------------------------------------------------
+# `iter_dialogs` pages the main folder only, so the provider runs a raw
+# `messages.getDialogs` pass for folder 1 (Archive). A dialog fetched from
+# that pass is archived even when Telegram omits folder_id; a main-folder
+# dialog is archived only when its raw folder_id is 1. The pager continues
+# only on a full page that carries a cursor anchor (the page's oldest
+# message), so a short page, a final `Dialogs`, a `DialogsNotModified` or a
+# missing anchor always ends it. Rust counterparts:
+# provider_telegram::dialog_archived (via dialog_snapshot) and
+# provider_telegram::archive_pager_continues (via load_archived_dialogs).
+
+def dialog_archived(from_archive_pass: Bool, raw_folder_is_archive: Bool) -> Bool:
+  match from_archive_pass:
+    case True{}:
+      True{}
+    case False{}:
+      raw_folder_is_archive
+
+def archive_pager_continues(page_full: Bool, has_anchor: Bool) -> Bool:
+  match page_full:
+    case True{}:
+      has_anchor
+    case False{}:
+      False{}
+
+law archive_pass_always_archives:
+  {dialog_archived(True{}, False{}) == True{} : Bool}
+
+law main_folder_archived_by_folder_id:
+  {dialog_archived(False{}, True{}) == True{} : Bool}
+
+law main_folder_plain_not_archived:
+  {dialog_archived(False{}, False{}) == False{} : Bool}
+
+law archive_pager_short_page_ends:
+  {archive_pager_continues(False{}, True{}) == False{} : Bool}
+
+law archive_pager_full_page_needs_anchor:
+  {archive_pager_continues(True{}, False{}) == False{} : Bool}
+
+law archive_pager_full_page_with_anchor_continues:
+  {archive_pager_continues(True{}, True{}) == True{} : Bool}

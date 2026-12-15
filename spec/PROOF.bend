@@ -1985,3 +1985,25 @@ def Laws.lightbox_next_advances():
 
 def Laws.lightbox_next_stops_at_end():
   {==}
+
+# ---------------------------------------------------------------------------
+# Telegram archived chats sync (folder 1)
+# ---------------------------------------------------------------------------
+
+def Laws.archive_pass_always_archives():
+  {==}
+
+def Laws.main_folder_archived_by_folder_id():
+  {==}
+
+def Laws.main_folder_plain_not_archived():
+  {==}
+
+def Laws.archive_pager_short_page_ends():
+  {==}
+
+def Laws.archive_pager_full_page_needs_anchor():
+  {==}
+
+def Laws.archive_pager_full_page_with_anchor_continues():
+  {==}
