@@ -21,7 +21,7 @@ use chat_core::{
     MediaEvent, MediaFetcher, MediaKey,
     MediaService, MediaSettings, MediaVariant, MessageContent, MessageId, MessageStatus, Platform,
     PlatformStatus, ProviderEvent, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
-    SyncPhase, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
+    SyncPhase, ThemePreference, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
     notify_decision, notify_on_new_row, notifications_allowed, open_writer,
     own_message_while_shifted, room_record, send_timeout_settle, whatsapp_backend_selection,
     whatsapp_history_missing,
@@ -149,6 +149,20 @@ pub fn fold_tray_activate(s: &mut Ui, platform: Platform, room: &RoomId) -> bool
 
 pub fn fold_next_unread_key(s: &Ui) -> Option<(Platform, RoomId)> {
     crate::room_list::next_unread_row(s).map(|key| (key.platform, key.room))
+}
+
+/// Item 21 smoke accessor: the appearance knobs the visual-regression matrix
+/// drives directly (theme, text zoom, reduced motion) instead of clicking
+/// through the Settings surface.
+pub fn fold_set_appearance(
+    s: &mut Ui,
+    theme: ThemePreference,
+    text_zoom: u16,
+    reduce_motion: bool,
+) {
+    s.settings.theme = theme;
+    s.settings.text_zoom = text_zoom;
+    s.settings.reduce_motion = reduce_motion;
 }
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
@@ -637,6 +651,9 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
 /// T-29 adds the composer states: a multiline draft, the reply-to preview,
 /// the Sending/Failed+Retry send rows, and an attachment chip.
 /// T-31 adds the media lightbox snapshot.
+/// Item 21 adds the Fold surfaces: the unread inbox, the in-place expanded
+/// conversation (whose seed ends on the two unsettled sends), the See-all
+/// state, the active global search, and the four provider sign-in flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapScreen {
     Main,
@@ -652,6 +669,15 @@ pub enum SnapScreen {
     SendStates,
     Attachment,
     Lightbox,
+    InboxUnread,
+    FoldConversation,
+    FoldSeeAll,
+    SearchActive,
+    TgPhone,
+    TgTwoFactor,
+    WaQr,
+    SlackOauth,
+    MetaCookies,
 }
 
 pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
@@ -684,6 +710,18 @@ fn snap_init(snap: SnapScreen) -> fn() -> Ui {
         SnapScreen::ComposerReply => headless_composer_reply_init,
         SnapScreen::Attachment => headless_attachment_init,
         SnapScreen::Lightbox => headless_lightbox_init,
+        // Item 21: the expanded conversation and the send-state snapshot are
+        // the same surface — the demo seed ends the room on its two unsettled
+        // sends, so the stick-bottom history renders them on screen.
+        SnapScreen::FoldConversation | SnapScreen::SendStates => headless_conversation_init,
+        SnapScreen::InboxUnread => headless_inbox_unread_init,
+        SnapScreen::FoldSeeAll => headless_fold_see_all_init,
+        SnapScreen::SearchActive => headless_search_active_init,
+        SnapScreen::TgPhone => headless_tg_phone_init,
+        SnapScreen::TgTwoFactor => headless_tg_2fa_init,
+        SnapScreen::WaQr => headless_wa_qr_init,
+        SnapScreen::SlackOauth => headless_slack_oauth_init,
+        SnapScreen::MetaCookies => headless_meta_cookies_init,
         _ => headless_init,
     }
 }
@@ -702,6 +740,80 @@ fn headless_ig_2fa_init() -> Ui {
 
 fn headless_msg_init() -> Ui {
     headless_snap_init(SnapScreen::MsgSignIn)
+}
+
+fn headless_tg_phone_init() -> Ui {
+    headless_snap_init(SnapScreen::TgPhone)
+}
+
+fn headless_tg_2fa_init() -> Ui {
+    headless_snap_init(SnapScreen::TgTwoFactor)
+}
+
+fn headless_wa_qr_init() -> Ui {
+    headless_snap_init(SnapScreen::WaQr)
+}
+
+fn headless_slack_oauth_init() -> Ui {
+    headless_snap_init(SnapScreen::SlackOauth)
+}
+
+fn headless_meta_cookies_init() -> Ui {
+    headless_snap_init(SnapScreen::MetaCookies)
+}
+
+/// Item 21: the unified inbox narrowed to visible-unread rooms (the Unread
+/// segment). The seeded List view otherwise; the read tg-team drops out.
+fn headless_inbox_unread_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.unread_only = true;
+    ui
+}
+
+/// Item 21: the in-place expanded conversation on the seeded room. The demo
+/// seed ends that room on its two unsettled sends (Sending, Failed+Retry), so
+/// the stick-bottom history renders them on screen at every viewport.
+fn headless_conversation_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.fold_view = FoldView::Expanded;
+    ui
+}
+
+/// Item 21: the See-all-chats state — every other room read, so the named
+/// Next row gives way to "See all chats".
+fn headless_fold_see_all_init() -> Ui {
+    let mut ui = headless_conversation_init();
+    let others: Vec<(Platform, RoomId)> = ui
+        .app
+        .rooms()
+        .map(|room| (room.platform, room.id.clone()))
+        .collect();
+    for (platform, room_id) in others {
+        ui.app.reduce(AppAction::RoomOpened { platform, room_id });
+    }
+    ui
+}
+
+/// Item 21: the active global search — the query, its two seeded result rows
+/// (a message hit and a file hit from the same room) and the list replaced by
+/// the results surface.
+fn headless_search_active_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.fold_view = FoldView::List;
+    ui.search_query = String::from("checklist");
+    ui.search.text = String::from("checklist");
+    ui.search_done = true;
+    if let Some(state) = ui.app.room(Platform::Telegram, &RoomId::new("tg-team")) {
+        for hit_id in ["demo-tg-team-3", "demo-tg-team-4"] {
+            if let Some(hit) = state.messages().find(|msg| msg.id().as_str() == hit_id) {
+                ui.search_hits.push(hit.clone());
+            }
+        }
+    }
+    ui
 }
 
 fn headless_large_unread_init() -> Ui {
@@ -791,33 +903,50 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
     {
         ui.screen = Screen::Main;
         match snap {
-            SnapScreen::IgSignIn => set_meta_snap(
+            SnapScreen::IgSignIn => set_auth_snap(
                 &mut ui,
                 Platform::Instagram,
                 AuthState::WaitingForUsername,
                 None,
             ),
             SnapScreen::IgError => {
-                set_meta_snap(
-                    &mut ui,
-                    Platform::Instagram,
-                    AuthState::Error,
-                    Some("wrong_password"),
-                );
+                set_auth_snap(&mut ui, Platform::Instagram, AuthState::Error, Some("wrong_password"));
                 ui.auth_user.text = String::from("ada@example.com");
             }
-            SnapScreen::IgTwoFactor => set_meta_snap(
+            SnapScreen::IgTwoFactor => set_auth_snap(
                 &mut ui,
                 Platform::Instagram,
                 AuthState::WaitingForCode,
                 Some("challenge:totp"),
             ),
-            SnapScreen::MsgSignIn => set_meta_snap(
+            SnapScreen::MsgSignIn => set_auth_snap(
                 &mut ui,
                 Platform::Messenger,
                 AuthState::WaitingForUsername,
                 None,
             ),
+            // Item 21: the provider sign-in flows, each on its real phase.
+            SnapScreen::TgPhone => {
+                set_auth_snap(&mut ui, Platform::Telegram, AuthState::WaitingForPhone, None);
+            }
+            SnapScreen::TgTwoFactor => {
+                set_auth_snap(&mut ui, Platform::Telegram, AuthState::WaitingForPassword, None);
+            }
+            SnapScreen::WaQr => {
+                set_auth_snap(&mut ui, Platform::WhatsApp, AuthState::WaitingForQr, None);
+                // The QR payload rides AuthChanged.detail through `poll`, which
+                // a snap never runs: seed the on-screen code directly.
+                ui.wa_qr = Some(String::from("8@ChatMux-demo-pairing"));
+            }
+            SnapScreen::SlackOauth => {
+                set_auth_snap(&mut ui, Platform::Slack, AuthState::Disconnected, None);
+            }
+            SnapScreen::MetaCookies => {
+                // The cookie phase is its own auth state: `meta_auth_area`
+                // shows the cookie shell (and the password toggle back) only
+                // under WaitingForCookies, or Error with the mode flipped.
+                set_auth_snap(&mut ui, Platform::Instagram, AuthState::WaitingForCookies, None);
+            }
             SnapScreen::LargeUnread => {
                 let room_id = RoomId::new("tg-news");
                 ui.app.reduce(ProviderEvent::RoomUpserted {
@@ -842,7 +971,7 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
                 ui.filter = None;
             }
             SnapScreen::Main | SnapScreen::Welcome | SnapScreen::Settings => {}
-            // The composer snaps build their own state above.
+            // The other snaps build their own state above.
             _ => {}
         }
     }
@@ -851,10 +980,13 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
 }
 
 #[cfg(debug_assertions)]
-fn set_meta_snap(ui: &mut Ui, platform: Platform, state: AuthState, detail: Option<&str>) {
+fn set_auth_snap(ui: &mut Ui, platform: Platform, state: AuthState, detail: Option<&str>) {
     ui.active = platform;
     ui.selected = None;
     ui.filter = Some(platform);
+    // Item 21: the sign-in panel mounts inside the Expanded conversation (the
+    // Fold `chat_area`); a List snap would show the room list instead.
+    ui.fold_view = FoldView::Expanded;
     ui.auth_detail = detail.map(str::to_owned);
     ui.app.reduce(ProviderEvent::AuthChanged {
         platform,
