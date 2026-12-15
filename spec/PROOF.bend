@@ -2043,6 +2043,7 @@ def Laws.archive_pager_full_page_needs_anchor():
   {==}
 
 def Laws.archive_pager_full_page_with_anchor_continues():
+  {==}
 # Item 8: Slack external uploads + stale Socket Mode failure signals.
 def Laws.slack_stale_failure_dropped():
   {==}
@@ -2051,6 +2052,7 @@ def Laws.slack_live_failure_kept():
   {==}
 
 def Laws.slack_message_always_kept():
+  {==}
 # ---------------------------------------------------------------------------
 # Item 17: Fold navigation, return anchor, and Next-Unread
 # ---------------------------------------------------------------------------
