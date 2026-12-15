@@ -8,6 +8,7 @@ pub mod avatar;
 pub mod auth;
 pub mod drafts;
 pub mod event;
+pub mod fold;
 pub mod media;
 pub mod model;
 pub mod notify;
@@ -23,6 +24,14 @@ pub use avatar::{
     avatar_face, avatar_needs_fetch, url_path_version,
 };
 pub use drafts::Drafts;
+pub use fold::{
+    FoldEscape, FoldLayer, FoldNextRow, FoldReturnAnchor, FoldRoomKey, FoldRowFacts, FoldSignal,
+    FoldView, account_action_rank, auth_username_kept, draft_restore_caret, fold_collapse,
+    fold_escape_ladder_step, fold_escape_step, fold_expand, fold_geometry_heights,
+    fold_next_activation, fold_next_row_kind, fold_next_unread, fold_open_clears_only,
+    fold_restore_target, fold_room_key_eq, fold_unread_visible, media_slider_thumb_diameter,
+    settings_returns, tray_route_opens_room, welcome_land_view, welcome_panel_widths,
+};
 pub use event::{
     AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, Secret,
     SidecarCommand, SyncPhase,

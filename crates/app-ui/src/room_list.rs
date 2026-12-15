@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use chat_core::{
-    AppAction, AuthState, Platform, Room, RoomId, SEARCH_PAGE_MAX, UnifiedMessage,
+    AppAction, AuthState, FoldEscape, FoldRoomKey, FoldRowFacts, FoldView, Platform, Room, RoomId,
+    SEARCH_PAGE_MAX, UnifiedMessage, fold_escape_step, fold_next_unread, fold_unread_visible,
     inbox_cmp,
 };
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
@@ -39,8 +40,35 @@ pub(crate) struct InboxEntry {
 /// message; the view clones the cached entries and repaints as usual.
 pub(crate) struct InboxCache {
     pub(crate) filter: Option<Platform>,
+    pub(crate) unread_only: bool,
     pub(crate) due: Instant,
     pub(crate) entries: Vec<InboxEntry>,
+}
+
+/// Item 18: the unified snapshot narrowed by the `All | Unread` segment.
+pub(crate) fn apply_unread_filter(entries: Vec<InboxEntry>, unread_only: bool) -> Vec<InboxEntry> {
+    if !unread_only {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| fold_unread_visible(entry.unread, entry.muted, false, true))
+        .collect()
+}
+
+/// Item 18: readable rooms with visible unread, for the filter label.
+pub(crate) fn unread_room_count(s: &Ui) -> usize {
+    inbox_entries(s)
+        .iter()
+        .filter(|entry| fold_unread_visible(entry.unread, entry.muted, false, true))
+        .count()
+}
+
+/// Item 18: pick the `All | Unread` segment. Unread narrows the snapshot;
+/// the label counts rooms. The cursor resets to the first survivor.
+pub fn select_unread_filter(s: &mut Ui, unread_only: bool) {
+    s.unread_only = unread_only;
+    s.room_cursor = 0;
 }
 
 pub(crate) fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
@@ -83,6 +111,33 @@ pub(crate) fn inbox_entries(s: &Ui) -> Vec<InboxEntry> {
     entries
 }
 
+/// Item 17: one entry as fold facts (owned key, raw unread, live mute/archive).
+pub(crate) fn fold_row_facts(s: &Ui, entry: &InboxEntry) -> FoldRowFacts {
+    let state = s.app.room(entry.room.platform, &entry.room.id);
+    FoldRowFacts {
+        key: FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+        unread: entry.unread,
+        muted: state.is_some_and(|state| state.is_muted(now_ms())),
+        archived: state.is_some_and(chat_core::RoomState::is_archived),
+    }
+}
+
+/// Item 17: the bound Next-Unread key in render order. `None` during search,
+/// with no eligible unread, or when only the open room is unread.
+pub(crate) fn next_unread_row(s: &Ui) -> Option<FoldRoomKey> {
+    if !s.search_query.is_empty() {
+        return None;
+    }
+    let entries = inbox_entries(s);
+    let facts: Vec<FoldRowFacts> = entries.iter().map(|entry| fold_row_facts(s, entry)).collect();
+    let open = s
+        .selected
+        .as_ref()
+        .filter(|_| s.fold_view == chat_core::FoldView::Expanded)
+        .map(|(platform, room)| FoldRoomKey::new(*platform, room.clone()));
+    fold_next_unread(&facts, open)
+}
+
 pub(crate) fn room_list(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> El {
     let c = &theme.kit.c;
     // T-36: during bulk sync the sorted list is a bounded-freshness cache;
@@ -90,12 +145,17 @@ pub(crate) fn room_list(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> El {
     let entries = s
         .inbox_cache
         .as_ref()
-        .filter(|cache| cache.filter == s.filter && Instant::now() < cache.due)
+        .filter(|cache| {
+            cache.filter == s.filter && cache.unread_only == s.unread_only && Instant::now() < cache.due
+        })
         .map_or_else(|| inbox_entries(s), |cache| cache.entries.clone());
+    let entries = apply_unread_filter(entries, s.unread_only);
     let title = s.filter.map_or("All chats", platform_label);
     let mut list = col()
         .key("rooms")
-        .w(280.0)
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .min_h(0.0)
         .fill(c.bg_base)
@@ -120,7 +180,8 @@ pub(crate) fn room_list(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> El {
                         .font(theme.kit.ty.small)
                         .color(c.text_muted),
                 ),
-        );
+        )
+        .child(filter_segment(s, theme));
     list = list.child(search_box(s, theme));
     let nav: Vec<(Platform, RoomId)> = entries
         .iter()
@@ -190,7 +251,7 @@ fn room_list_key(
     viewport_h: f32,
 ) -> bool {
     if key.key == rune::Key::Escape {
-        return clear_search(s);
+        return escape_search_step(s);
     }
     if key.key == rune::Key::Enter {
         return match s.selected.clone() {
@@ -220,7 +281,7 @@ fn room_list_key(
     false
 }
 
-fn clear_search(s: &mut Ui) -> bool {
+pub fn clear_search(s: &mut Ui) -> bool {
     if s.search_query.is_empty() && s.search.text.is_empty() {
         return false;
     }
@@ -230,7 +291,50 @@ fn clear_search(s: &mut Ui) -> bool {
     s.search_hits.clear();
     s.search_done = true;
     s.search_error = None;
+    s.search_via_titlebar = false;
     true
+}
+
+/// Item 18: the two-step Escape path. First Escape from an expanded room
+/// opened by search returns to the query; the next clears it; only then does
+/// Escape fold. In List, Escape clears the query, then does nothing.
+/// Returns `true` when the key was consumed.
+pub(crate) fn escape_search_step(s: &mut Ui) -> bool {
+    let expanded = s.fold_view == FoldView::Expanded;
+    let has_query = !s.search_query.is_empty() || !s.search.text.is_empty();
+    match fold_escape_step(expanded, has_query) {
+        FoldEscape::ReturnQuery => {
+            // Search-hit room: fold back, keeping the query for the next press.
+            crate::conversation::fold_back(s);
+            true
+        }
+        FoldEscape::ClearQuery => clear_search(s),
+        FoldEscape::Fold => {
+            if expanded {
+                crate::conversation::fold_back(s);
+                true
+            } else {
+                false
+            }
+        }
+        FoldEscape::None => false,
+    }
+}
+
+/// Item 18: the `All | Unread` segment. The Unread label counts rooms.
+fn filter_segment(s: &Ui, theme: &AppTheme) -> El {
+    use rune_kit::SegmentedControl;
+    let unread_rooms = unread_room_count(s);
+    let labels = [
+        String::from("All"),
+        format!("Unread ({unread_rooms})"),
+    ];
+    SegmentedControl::new(&labels, Some(usize::from(s.unread_only)))
+        .fit()
+        .label("Filter chats")
+        .on_pick(|s: &mut Ui, idx, _tx| select_unread_filter(s, idx == 1))
+        .build(&theme.kit)
+        .key("inbox-filter")
 }
 
 /// Runs the search box query from the first page.
@@ -318,6 +422,7 @@ fn search_box(s: &Ui, theme: &AppTheme) -> El {
                         .color(c.text_base)
                         .on_edit(|s: &mut Ui| {
                             // Debounced: `poll` runs the query once typing pauses.
+                            s.search_via_titlebar = false;
                             s.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
                             &mut s.search
                         })
@@ -398,7 +503,7 @@ fn search_hit_row(s: &Ui, hit: &UnifiedMessage, theme: &AppTheme) -> El {
             .fill(c.bg_base.alpha(0.0))
             .on_press_tx(move |s: &mut Ui, tx| {
                 s.highlight = Some(message_id.clone());
-                open_room(s, platform, room_id.clone());
+                crate::conversation::open_search_fold(s, platform, room_id.clone());
                 // An old hit sits outside the 200-message window: load its page
                 // through the reducer before asking the view to reveal it.
                 ensure_message_loaded(s, platform, &room_id, &target);
@@ -678,6 +783,7 @@ pub(crate) fn full_date(timestamp: i64) -> String {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn toggle_room_mute(s: &mut Ui, key: (Platform, RoomId)) {
     let muted = s
         .app
