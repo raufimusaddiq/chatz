@@ -2024,6 +2024,7 @@ def Laws.reaction_toggle_clears_present():
   {==}
 
 def Laws.reaction_failure_rolls_back():
+  {==}
 # Telegram archived chats sync (folder 1)
 # ---------------------------------------------------------------------------
 
