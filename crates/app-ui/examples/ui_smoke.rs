@@ -12,9 +12,10 @@ use std::process::{Command, ExitCode};
 
 use app_ui::{
     Screen, SnapScreen, album_continues, attachment_retry_check, drop_paste_file,
-    headless_spec_for, headless_spec_for_snap, lightbox_step, settle_ready_avatar, sweep_pastes,
-    visible_avatar_owners,
+    headless_spec_for, headless_spec_for_snap, lightbox_step, name_color, settle_ready_avatar,
+    sweep_pastes, visible_avatar_owners,
 };
+use app_ui::design::{controls, theme};
 use chat_core::{
     AVATAR_TICK_BUDGET, AppState, AvatarOwner, AvatarQueue, AvatarRef, MessageContent, MessageId,
     Platform, ProviderEvent, Room, RoomId, Settings, ThemePreference, UnifiedMessage,
@@ -104,6 +105,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = media_ui_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = name_contrast_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -293,6 +298,25 @@ fn media_ui_checks() -> Result<(), String> {
     lb_rt.frame(0.0);
     if lb_rt.find("media-lightbox").is_none() {
         return Err(String::from("T-31: lightbox overlay did not lay out"));
+    }
+    Ok(())
+}
+
+/// Item 16: sender names clear 4.5:1 on their theme's bubble, across the FNV
+/// ramp's hues (60 names exercise all six).
+fn name_contrast_checks() -> Result<(), String> {
+    for dark in [true, false] {
+        let appearance = if dark { "dark" } else { "light" };
+        let bubble = theme::Roles::of(&controls::kit(dark)).bubble_in;
+        for index in 0..60u32 {
+            let name = format!("Sender {index}");
+            let ratio = theme::contrast(name_color(&name, dark, bubble), bubble);
+            if ratio < 4.5 {
+                return Err(format!(
+                    "item 16: {appearance} name {name:?}: {ratio:.2}:1 < 4.5:1 on bubble"
+                ));
+            }
+        }
     }
     Ok(())
 }

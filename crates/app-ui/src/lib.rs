@@ -50,6 +50,7 @@ mod shell;
 mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use conversation::name_color;
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
