@@ -2015,6 +2015,7 @@ def Laws.archive_pager_full_page_needs_anchor():
   {==}
 
 def Laws.archive_pager_full_page_with_anchor_continues():
+  {==}
 # Item 8: Slack external uploads + stale Socket Mode failure signals.
 def Laws.slack_stale_failure_dropped():
   {==}
