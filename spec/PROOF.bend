@@ -2023,6 +2023,7 @@ def Laws.slack_live_failure_kept():
   {==}
 
 def Laws.slack_message_always_kept():
+  {==}
 # ---------------------------------------------------------------------------
 # Item 17: Fold navigation, return anchor, and Next-Unread
 # ---------------------------------------------------------------------------
