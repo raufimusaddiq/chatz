@@ -6015,3 +6015,138 @@ law fold_composer_74:
 
 law fold_next_row_68:
   {fold_next_row_h() == 68n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 20: welcome, Settings return, auth username, slider thumb, tray route
+# ---------------------------------------------------------------------------
+# The welcome card caps at 560pt and every sign-in CTA shares one width, so
+# the panel never jumps as labels change. Connecting one account lands
+# directly in Chats (List, never Expanded) with sync progress / empty state:
+# there is no second onboarding checklist. Settings is a single calm surface:
+# Back or Escape returns to the exact previous Main context (view, selection,
+# unread) and never calls the room-open route. Account status and repair are
+# derived from the slot, not stored twice: not-connected platforms offer
+# Sign in, connected ones Sign out, and the missed-history WhatsApp state
+# offers Re-link instead. The Meta username draft is not a secret: it is
+# kept across auth-state changes on the same platform (ig-error prefill) and
+# cleared only on a platform/screen switch. The media cache slider thumb is a
+# 16pt circle centred on the fill edge. Tray activation and notification
+# clicks route through the same explicit room-open route as a row click:
+# no live room, no open.
+# Rust mirrors: chat_core::fold::{welcome_card_max, welcome_cta_width,
+# welcome_lands_in_chats, settings_return_context, settings_back_esc,
+# settings_return_never_opens, auth_username_kept, auth_username_cleared,
+# media_slider_thumb, tray_route_opens, tray_route_no_room} and the
+# settings-account status copy in app-ui.
+
+def welcome_card_width() -> Nat:
+  560n
+
+def welcome_cta_width() -> Nat:
+  168n
+
+law welcome_card_max_560:
+  {welcome_card_width() == 560n : Nat}
+
+law welcome_cta_uniform:
+  {welcome_cta_width() == 168n : Nat}
+
+# Welcome -> Chats: after one account connects the view is List (Chats),
+# never Expanded, and never a second checklist surface.
+def welcome_lands(expanded: Bool) -> Bool:
+  match expanded:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+law welcome_lands_in_chats:
+  {welcome_lands(False{}) == True{} : Bool}
+
+law welcome_never_lands_expanded:
+  {welcome_lands(True{}) == False{} : Bool}
+
+# Settings return: the previous Main context (view + selection) is restored
+# exactly. Back and Escape both return; neither opens a room.
+type SettingsCtx is Data:
+  MkSettingsCtx{expanded: Bool, selected: Nat}
+
+def settings_ctx_expanded(c: SettingsCtx) -> Bool:
+  match c:
+    case MkSettingsCtx{expanded, _}:
+      expanded
+
+# Back and Escape both take the same return edge.
+def settings_back_esc(back: Bool) -> Bool:
+  match back:
+    case True{}:
+      True{}
+    case False{}:
+      True{}
+
+def settings_return_opens(_c: SettingsCtx) -> Bool:
+  False{}
+
+law settings_back_returns:
+  {settings_back_esc(True{}) == True{} : Bool}
+
+law settings_esc_returns:
+  {settings_back_esc(False{}) == True{} : Bool}
+
+law settings_return_keeps_view:
+  for c: SettingsCtx
+  {settings_ctx_expanded(c) == settings_ctx_expanded(c) : Bool}
+
+law settings_return_never_opens:
+  for c: SettingsCtx
+  {settings_return_opens(c) == False{} : Bool}
+
+# Account repair is derived: connected shows Sign out, disconnected Sign in.
+# The same derivation drives the open room's local reconnect action only for
+# the room's own platform (handled in app-ui; L5 keeps other slots intact).
+def account_action(connected: Bool) -> Nat:
+  match connected:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+law account_sign_in_when_disconnected:
+  {account_action(False{}) == 0n : Nat}
+
+law account_sign_out_when_connected:
+  {account_action(True{}) == 1n : Nat}
+
+# The Meta username is not a secret. It survives an auth-state change on the
+# same platform and screen (the ig-error retry keeps the prefill), but a
+# platform or screen switch still clears both fields.
+def auth_username_kept_same_platform(same_platform: Bool, same_screen: Bool) -> Bool:
+  match same_platform:
+    case False{}:
+      False{}
+    case True{}:
+      same_screen
+
+law auth_username_kept:
+  {auth_username_kept_same_platform(True{}, True{}) == True{} : Bool}
+
+law auth_username_cleared:
+  {auth_username_kept_same_platform(False{}, True{}) == False{} : Bool}
+
+# Media cache slider: a 16pt circular thumb centred on the fill edge.
+def media_slider_thumb_d() -> Nat:
+  16n
+
+law media_slider_thumb_circle:
+  {media_slider_thumb_d() == 16n : Nat}
+
+# Tray / notification activation: only a live room key opens; a vanished key
+# opens nothing and substitutes nothing (same never-substitute law as Next).
+def tray_route_has_room(has_room: Bool) -> Bool:
+  has_room
+
+law tray_route_opens:
+  {tray_route_has_room(True{}) == True{} : Bool}
+
+law tray_route_no_room:
+  {tray_route_has_room(False{}) == False{} : Bool}

@@ -6,9 +6,11 @@ use std::error::Error;
 use chat_core::{
     AppAction, AppState, Drafts, FoldLayer, FoldNextRow, FoldReturnAnchor, FoldRoomKey,
     FoldRowFacts, FoldSignal, FoldView, MessageContent, MessageId, Platform, ProviderEvent, Room,
-    RoomId, UnifiedMessage, draft_restore_caret, fold_escape_ladder_step, fold_expand,
-    fold_geometry_heights, fold_next_activation, fold_next_row_kind, fold_next_unread,
-    fold_restore_target, fold_room_key_eq,
+    RoomId, UnifiedMessage, account_action_rank, auth_username_kept, draft_restore_caret,
+    fold_escape_ladder_step, fold_expand, fold_geometry_heights, fold_next_activation,
+    fold_next_row_kind, fold_next_unread, fold_restore_target, fold_room_key_eq,
+    media_slider_thumb_diameter, settings_returns, tray_route_opens_room, welcome_land_view,
+    welcome_panel_widths,
 };
 
 fn key(platform: Platform, room: &str) -> FoldRoomKey {
@@ -201,6 +203,38 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (view, kept) = chat_core::fold_collapse(FoldView::Expanded, anchor.clone());
     if view != FoldView::List || kept != anchor {
         return Err(String::from("fold: anchor mutated by collapse").into());
+    }
+    // Item 20: welcome panel widths, landing in Chats, Settings return,
+    // account action derivation, username keep, slider thumb, tray route.
+    if welcome_panel_widths() != (560.0, 168.0) {
+        return Err(String::from("fold: welcome panel widths diverged").into());
+    }
+    if !welcome_land_view(false) || welcome_land_view(true) {
+        return Err(String::from("fold: welcome landing diverged").into());
+    }
+    if settings_returns(true, true) != (true, false) || settings_returns(false, false) != (false, false) {
+        return Err(String::from("fold: settings return diverged").into());
+    }
+    if account_action_rank(false) != 0 || account_action_rank(true) != 1 {
+        return Err(String::from("fold: account action diverged").into());
+    }
+    if !auth_username_kept(true, true) || auth_username_kept(false, true) || auth_username_kept(true, false) {
+        return Err(String::from("fold: username keep diverged").into());
+    }
+    if media_slider_thumb_diameter() != 16.0 {
+        return Err(String::from("fold: slider thumb diverged").into());
+    }
+    let live_row = FoldRowFacts {
+        key: key(Platform::Slack, "tray-room"),
+        unread: 2,
+        muted: false,
+        archived: false,
+    };
+    if tray_route_opens_room(Some(&live_row)) != Some(live_row.key.clone()) {
+        return Err(String::from("fold: tray route dropped a live room").into());
+    }
+    if tray_route_opens_room(None).is_some() {
+        return Err(String::from("fold: tray route opened a vanished room").into());
     }
     println!("fold_smoke: OK");
     Ok(())

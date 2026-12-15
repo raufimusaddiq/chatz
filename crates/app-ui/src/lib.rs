@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chat_core::{
     AVATAR_TICK_BUDGET, AppAction, AppState, AuthState, AvatarOwner, AvatarQueue, AvatarRef,
     DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome, FoldReturnAnchor, FoldView,
+    welcome_land_view,
     MediaEvent, MediaFetcher, MediaKey,
     MediaService, MediaSettings, MediaVariant, MessageContent, MessageId, MessageStatus, Platform,
     PlatformStatus, ProviderEvent, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
@@ -111,6 +112,39 @@ pub fn fold_set_draft_with_caret(
 
 pub fn fold_set_chat_search_open(s: &mut Ui, open: bool) {
     s.chat_search_open = open;
+}
+
+/// Item 20 smoke accessors: open Settings from Main (capturing the return
+/// context), leave via Back, and inspect the restored context.
+pub fn fold_open_settings(s: &mut Ui) {
+    crate::settings::open_settings(s);
+}
+
+pub fn fold_settings_back(s: &mut Ui) {
+    crate::settings::settings_back(s);
+}
+
+pub fn fold_on_settings(s: &Ui) -> bool {
+    s.screen == Screen::Settings
+}
+
+pub fn fold_screen(s: &Ui) -> Screen {
+    s.screen
+}
+
+/// Item 20 smoke: the username draft the Meta panel shows.
+pub fn fold_auth_username(s: &Ui) -> &str {
+    &s.auth_user.text
+}
+
+/// Item 20 smoke: set the username draft directly.
+pub fn fold_set_auth_username(s: &mut Ui, text: &str) {
+    s.auth_user.text = text.to_owned();
+}
+
+/// Item 20 smoke: tray/notification activation through the explicit route.
+pub fn fold_tray_activate(s: &mut Ui, platform: Platform, room: &RoomId) -> bool {
+    crate::tray::tray_activate(s, platform, room)
 }
 
 pub fn fold_next_unread_key(s: &Ui) -> Option<(Platform, RoomId)> {
@@ -315,9 +349,13 @@ pub struct Ui {
     pub(crate) auth_field_error: Option<(AuthField, &'static str)>,
     /// T-34: the (platform, state) whose first field already got focus.
     pub(crate) auth_focus_state: Option<(Platform, AuthState)>,
-    /// T-34: fingerprint of the sign-in surface. Any change zeroizes the
-    /// shared secret fields and re-masks them.
+    /// T-34: fingerprint of the sign-in surface (platform, filter, screen).
+    /// A platform/screen change zeroizes both fields; an auth-state change
+    /// alone keeps the username draft (Item 20, ig-error prefill).
     pub(crate) auth_context: Option<AuthContext>,
+    /// Item 20: the Main context Settings returns to (view + selection).
+    /// Back/Esc restore it verbatim and never call `open_room`.
+    pub(crate) settings_return: Option<(FoldView, Option<(Platform, RoomId)>)>,
     /// Latest Meta challenge/failure detail (`challenge:totp`,
     /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
     pub(crate) auth_detail: Option<String>,
@@ -878,6 +916,7 @@ fn headless_init() -> Ui {
         auth_field_error: None,
         auth_focus_state: None,
         auth_context: None,
+        settings_return: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events,
@@ -1537,6 +1576,10 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                     // A saved session may connect right after launch.
                     if s.screen == Screen::Welcome {
                         s.screen = Screen::Main;
+                        // Item 20: straight into Chats, never an expanded room.
+                        if welcome_land_view(s.fold_view == FoldView::Expanded) {
+                            s.fold_view = FoldView::List;
+                        }
                     }
                     if !s.settings.welcome_done {
                         s.settings.welcome_done = true;
@@ -1559,6 +1602,8 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         {
             s.auth_detail = detail.clone();
             // The password, code and cookie text never stay in UI state.
+            // The username draft is kept (Item 20): a failed attempt on the
+            // same platform stays editable instead of zeroizing the prefill.
             clear_auth_secrets(s);
             if *state == AuthState::Connected {
                 s.auth_cookie_mode = false;
@@ -2243,6 +2288,7 @@ fn init() -> Ui {
         auth_field_error: None,
         auth_focus_state: None,
         auth_context: None,
+        settings_return: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events: event_rx,

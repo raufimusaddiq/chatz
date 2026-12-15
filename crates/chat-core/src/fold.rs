@@ -289,3 +289,71 @@ pub fn fold_escape_step(expanded: bool, has_query: bool) -> FoldEscape {
         (false, false) => FoldEscape::None,
     }
 }
+
+/// Item 20: the welcome card cap (560pt) and the one uniform sign-in CTA
+/// width, so the panel never jumps as labels change.
+///
+/// LAW: welcome_card_max_560
+/// LAW: welcome_cta_uniform
+pub fn welcome_panel_widths() -> (f32, f32) {
+    (560.0, 168.0)
+}
+
+/// Item 20: connecting one account lands directly in Chats — the List view,
+/// never Expanded, and never a second onboarding checklist.
+///
+/// LAW: welcome_lands_in_chats
+/// LAW: welcome_never_lands_expanded
+pub fn welcome_land_view(expanded: bool) -> bool {
+    !expanded
+}
+
+/// Item 20: Settings Back and Escape both return to the previous Main
+/// context (view, selection, unread untouched) and never open a room.
+///
+/// LAW: settings_back_returns
+/// LAW: settings_esc_returns
+/// LAW: settings_return_keeps_view
+/// LAW: settings_return_never_opens
+pub fn settings_returns(context_expanded: bool, _context_selected: bool) -> (bool, bool) {
+    (context_expanded, false)
+}
+
+/// Item 20: account repair is derived from the slot, never stored twice.
+/// Connected offers Sign out (1), disconnected offers Sign in (0). Mirrors
+/// the Settings account rows and the open room's local reconnect affordance.
+///
+/// LAW: account_sign_in_when_disconnected
+/// LAW: account_sign_out_when_connected
+pub fn account_action_rank(connected: bool) -> u32 {
+    u32::from(connected)
+}
+
+/// Item 20: the Meta username draft is not a secret. It is kept across an
+/// auth-state change on the same platform and screen (the ig-error prefill),
+/// and cleared only when the platform or screen changes. The password, code
+/// and cookie drafts are always cleared.
+///
+/// LAW: auth_username_kept
+/// LAW: auth_username_cleared
+pub fn auth_username_kept(same_platform: bool, same_screen: bool) -> bool {
+    same_platform && same_screen
+}
+
+/// Item 20: the media cache slider thumb diameter (a circle centred on the
+/// fill edge).
+///
+/// LAW: media_slider_thumb_circle
+pub fn media_slider_thumb_diameter() -> f32 {
+    16.0
+}
+
+/// Item 20: tray activation and notification clicks open a room only when
+/// the bound key still names a live row; a vanished key opens nothing and
+/// substitutes nothing, exactly like the Next-Unread activation.
+///
+/// LAW: tray_route_opens
+/// LAW: tray_route_no_room
+pub fn tray_route_opens_room(live: Option<&FoldRowFacts>) -> Option<FoldRoomKey> {
+    live.map(|row| row.key.clone())
+}
