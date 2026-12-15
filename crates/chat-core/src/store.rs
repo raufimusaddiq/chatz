@@ -6,7 +6,7 @@
 //! accepted from Sending, and everything else moves forward only. FTS5 indexes
 //! text bodies.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::avatar::AvatarRef;
 use crate::model::{MessageContent, MessageId, MessageStatus, PeerKind, Platform, RoomId, UnifiedMessage};
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content_json TEXT NOT NULL,
     status TEXT NOT NULL,
     media_json TEXT NOT NULL DEFAULT '',
+    reactions_json TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (platform, room_id, id)
 );
 -- T-36: the room list persists. Written by the batched store writer on every
@@ -73,8 +74,8 @@ END;
 //   sent         -> delivered/read only
 //   delivered    -> read only
 pub(crate) const UPSERT_SQL: &str = r#"
-INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, sender_id, body, content_json, status, media_json)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+INSERT INTO messages (platform, room_id, id, ts, is_from_me, sender_name, sender_id, body, content_json, status, media_json, reactions_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 ON CONFLICT(platform, room_id, id) DO UPDATE SET
     -- T-36: newness guard — an older write does not roll the row back; only
     -- an equal-or-newer ts replaces the payload. Mirrors
@@ -94,6 +95,12 @@ ON CONFLICT(platform, room_id, id) DO UPDATE SET
     media_json = CASE
         WHEN excluded.ts >= messages.ts AND excluded.media_json <> '' THEN excluded.media_json
         ELSE messages.media_json
+    END,
+    -- Item 9: a non-empty server set refreshes the row; an empty payload
+    -- never erases reactions (removals arrive as targeted reaction jobs).
+    reactions_json = CASE
+        WHEN excluded.ts >= messages.ts AND excluded.reactions_json <> '' THEN excluded.reactions_json
+        ELSE messages.reactions_json
     END,
     status = CASE messages.status
         WHEN 'read' THEN 'read'
@@ -132,7 +139,7 @@ WHERE platform = ?1 AND room_id = ?2 AND id = ?3
 "#;
 
 const LATEST_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json, reactions_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
 ORDER BY ts DESC, id DESC
@@ -140,7 +147,7 @@ LIMIT ?3
 "#;
 
 const BEFORE_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json, reactions_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id < ?4))
@@ -149,7 +156,7 @@ LIMIT ?5
 "#;
 
 const AFTER_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json, reactions_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts > ?3 OR (ts = ?3 AND id > ?4))
@@ -158,7 +165,7 @@ LIMIT ?5
 "#;
 
 const AT_SQL: &str = r#"
-SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json
+SELECT platform, room_id, id, ts, is_from_me, sender_name, sender_id, content_json, status, media_json, reactions_json
 FROM messages
 WHERE platform = ?1 AND room_id = ?2
   AND (ts < ?3 OR (ts = ?3 AND id <= ?4))
@@ -167,7 +174,7 @@ LIMIT ?5
 "#;
 
 const SEARCH_SQL: &str = r#"
-SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json
+SELECT m.platform, m.room_id, m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json, m.reactions_json
 FROM messages_fts
 JOIN messages m ON m.rowid = messages_fts.rowid
 WHERE messages_fts MATCH ?1
@@ -222,7 +229,7 @@ FROM contacts
 const LOAD_ROOMS_SQL: &str = r#"
 SELECT r.platform, r.room_id, r.name, r.peer_kind, r.pinned, r.archived, r.mute_until, r.unread,
        r.last_activity_ts, r.last_message_id, r.avatar_json,
-       m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json
+       m.id, m.ts, m.is_from_me, m.sender_name, m.sender_id, m.content_json, m.status, m.media_json, m.reactions_json
 FROM rooms r
 LEFT JOIN messages m
   ON m.platform = r.platform AND m.room_id = r.room_id AND m.id = r.last_message_id
@@ -405,7 +412,7 @@ impl Store {
     ///
     /// LAW: sql_status_guard_matches
     pub fn upsert_message(&self, message: &UnifiedMessage) -> Result<bool, CoreError> {
-        let (content_json, media_json) = message_json(message)?;
+        let (content_json, media_json, reactions_json) = message_json(message)?;
         let is_from_me = if message.is_from_me() { 1_i64 } else { 0_i64 };
         let existed: bool = self
             .conn
@@ -434,10 +441,55 @@ impl Store {
                     content_json,
                     message.status().as_str(),
                     media_json,
+                    reactions_json,
                 ],
             )
             .map_err(store_err)?;
         Ok(!existed)
+    }
+
+    /// Item 9: set or clear one emoji reaction on one stored row, through
+    /// the same pure rule as the reducer (read-modify-write on the reader
+    /// connection — the synchronous fallback when the writer is gone). A
+    /// message outside any window still lands in SQLite. Returns whether the
+    /// row existed.
+    pub fn toggle_reaction(
+        &self,
+        platform: Platform,
+        room_id: &RoomId,
+        message_id: &MessageId,
+        emoji: &str,
+        present: bool,
+    ) -> Result<bool, CoreError> {
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT reactions_json FROM messages WHERE platform = ?1 AND room_id = ?2 AND id = ?3",
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    message_id.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        let updated = toggle_reactions_json(&current, emoji, present)?;
+        self.conn
+            .execute(
+                "UPDATE messages SET reactions_json = ?4 WHERE platform = ?1 AND room_id = ?2 AND id = ?3",
+                params![
+                    platform.as_str(),
+                    room_id.as_str(),
+                    message_id.as_str(),
+                    updated,
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(true)
     }
 
     /// Counts cached rows for one platform. Used by the T-33 missed-history
@@ -1066,6 +1118,15 @@ fn migrate_conn(conn: &Connection) -> Result<(), CoreError> {
         )
         .map_err(store_err)?;
     }
+    // Item 9: reactions persist with the row; existing installs gain the
+    // column once.
+    if !has_column(conn, "messages", "reactions_json")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN reactions_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_err)?;
+    }
     if !has_column(conn, "rooms", "avatar_json")? {
         conn.execute(
             "ALTER TABLE rooms ADD COLUMN avatar_json TEXT NOT NULL DEFAULT ''",
@@ -1091,9 +1152,10 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Core
     Ok(false)
 }
 
-/// Serializes a message's content and media for storage. The synchronous path
-/// and the batched writer share it, so both write byte-identical rows.
-pub(crate) fn message_json(message: &UnifiedMessage) -> Result<(String, String), CoreError> {
+/// Serializes a message's content, media and reactions for storage. The
+/// synchronous path and the batched writer share it, so both write
+/// byte-identical rows.
+pub(crate) fn message_json(message: &UnifiedMessage) -> Result<(String, String, String), CoreError> {
     let content_json = serde_json::to_string(message.content())
         .map_err(|error| CoreError::Json(error.to_string()))?;
     let media_json = match message.media() {
@@ -1102,7 +1164,37 @@ pub(crate) fn message_json(message: &UnifiedMessage) -> Result<(String, String),
         }
         None => String::new(),
     };
-    Ok((content_json, media_json))
+    let reactions_json = reactions_json(message.reactions())?;
+    Ok((content_json, media_json, reactions_json))
+}
+
+/// Item 9: the reactions column encoder/decoder. An empty set stores as `''`
+/// (the DEFAULT), so old rows and empty rows are byte-identical.
+pub(crate) fn reactions_json(reactions: &[String]) -> Result<String, CoreError> {
+    if reactions.is_empty() {
+        return Ok(String::new());
+    }
+    serde_json::to_string(reactions).map_err(|error| CoreError::Json(error.to_string()))
+}
+
+pub(crate) fn parse_reactions_json(raw: &str) -> Result<Vec<String>, CoreError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(raw).map_err(|error| CoreError::Json(error.to_string()))
+}
+
+/// Item 9: the read-modify-write both the synchronous store path and the
+/// batched writer apply: parse the stored set, run the pure `apply_reaction`
+/// rule, serialize. One rule, two writers.
+pub(crate) fn toggle_reactions_json(
+    current: &str,
+    emoji: &str,
+    present: bool,
+) -> Result<String, CoreError> {
+    let parsed = parse_reactions_json(current)?;
+    let next = crate::model::apply_reaction(&parsed, emoji, present);
+    reactions_json(&next)
 }
 
 pub(crate) fn avatar_json(avatar: Option<&AvatarRef>) -> Result<String, CoreError> {
@@ -1191,6 +1283,7 @@ struct StoredRow {
     content_json: String,
     status: String,
     media_json: String,
+    reactions_json: String,
 }
 
 fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
@@ -1205,6 +1298,7 @@ fn read_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         content_json: row.get(7)?,
         status: row.get(8)?,
         media_json: row.get(9)?,
+        reactions_json: row.get(10)?,
     })
 }
 
@@ -1238,6 +1332,7 @@ impl StoredRow {
                     .map_err(|error| CoreError::Json(error.to_string()))?,
             )
         };
+        let reactions = parse_reactions_json(&self.reactions_json)?;
         Ok(UnifiedMessage::restore(
             platform,
             RoomId::new(self.room_id),
@@ -1249,6 +1344,7 @@ impl StoredRow {
             content,
             status,
             media,
+            reactions,
         ))
     }
 }
@@ -1276,6 +1372,7 @@ struct RawRoomRow {
     message_content: Option<String>,
     message_status: Option<String>,
     message_media: Option<String>,
+    message_reactions: Option<String>,
 }
 
 fn read_raw_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRoomRow> {
@@ -1299,6 +1396,7 @@ fn read_raw_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRoomRow> {
         message_content: row.get(16)?,
         message_status: row.get(17)?,
         message_media: row.get(18)?,
+        message_reactions: row.get(19)?,
     })
 }
 
@@ -1340,6 +1438,7 @@ impl RawRoomRow {
             self.message_content,
             self.message_status,
             self.message_media,
+            self.message_reactions,
         ) {
             (
                 Some(id),
@@ -1350,6 +1449,7 @@ impl RawRoomRow {
                 Some(content_json),
                 Some(status),
                 Some(media_json),
+                Some(reactions_json),
             ) => Some(
                 StoredRow {
                     platform: self.platform,
@@ -1362,6 +1462,7 @@ impl RawRoomRow {
                     content_json,
                     status,
                     media_json,
+                    reactions_json,
                 }
                 .into_message()?,
             ),

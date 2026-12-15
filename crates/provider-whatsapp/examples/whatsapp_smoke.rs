@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chat_core::{
-    AuthState, MediaError, MediaFetcher, MediaKind, MediaRef, MediaSource, MediaVariant,
-    MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, RoomId, WhatsAppBackend,
-    backend_from_preference, settings_backend_switch, whatsapp_backend_selection,
+    AuthState, ChatProvider, MediaError, MediaFetcher, MediaKind, MediaRef, MediaSource,
+    MediaVariant, MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, RoomId,
+    WhatsAppBackend, backend_from_preference, settings_backend_switch, whatsapp_backend_selection,
 };
 use provider_sidecar::logs::redact_log_line;
 use provider_sidecar::{SYNC_HISTORY_WAIT_MS, SYNC_QUIET_MS, sync_history_missing, sync_quiet_completes};
@@ -55,6 +55,13 @@ fn find_text(events: &[ProviderEvent]) -> Option<String> {
 }
 
 fn main() {
+    // Item 9: the native whatsapp-rust worker has no reaction primitive; the
+    // UI reports it instead of dispatching (capability gate).
+    check(
+        !<provider_whatsapp::WhatsAppProvider as ChatProvider>::SUPPORTS_REACTIONS,
+        "the native WhatsApp worker has no reaction primitive",
+    );
+
     // --- session reuse vs re-link (wa_native_auth_start laws) ---
     check(
         wa_native_auth_start(true) == AuthState::Connected,

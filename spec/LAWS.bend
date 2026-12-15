@@ -5435,6 +5435,143 @@ law lightbox_next_stops_at_end:
   {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}
 
 # ---------------------------------------------------------------------------
+# Item 9: message emoji reactions (persisted + provider-synced)
+# ---------------------------------------------------------------------------
+# A message's reaction set is a list of emoji. One event carries the target
+# state of a single emoji (`present`): true adds it (deduplicated, placed
+# first), false removes every occurrence. The UI's quick picker derives
+# `present` by flipping membership (`reaction_next_present`); a failed
+# provider send rolls the set back by re-applying the complement, so the
+# set is restored exactly. Remote sync emits the same per-emoji events, so
+# the last event for an emoji always decides, whatever order events arrive
+# in (convergence).
+# Rust counterparts: chat_core::model::{apply_reaction, reaction_next_present},
+# routed through state::RoomState::apply_reaction.
+
+type Emoji is Data:
+  MkEmoji{id: Nat}
+
+def emoji_id(e: Emoji) -> Nat:
+  match e:
+    case MkEmoji{id}:
+      id
+
+def emoji_eq(a: Emoji, b: Emoji) -> Bool:
+  key_eq_cmp(Nat.cmp(emoji_id(a), emoji_id(b)))
+
+# The pure rule, 1-to-1 with chat_core::model::apply_reaction: filter every
+# occurrence of the emoji out of the list (order kept), then place it first
+# when `present` is true. Add is therefore idempotent and deduplicated, and
+# remove is idempotent too.
+def reaction_drop_or_keep(eq: Bool, h: Emoji, kept: +List<Emoji>, +emoji: Emoji) -> +List<Emoji>:
+  match eq:
+    case True{}:
+      kept
+    case False{}:
+      Con{h, kept}
+
+def reaction_filter(+items: +List<Emoji>, +emoji: Emoji) -> +List<Emoji>:
+  match items:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      reaction_drop_or_keep(emoji_eq(h, emoji), h, reaction_filter(t, emoji), emoji)
+
+def apply_reaction(+items: +List<Emoji>, +emoji: Emoji, +present: Bool) -> +List<Emoji>:
+  match present:
+    case True{}:
+      Con{emoji, reaction_filter(items, emoji)}
+    case False{}:
+      reaction_filter(items, emoji)
+
+# The picker's next state for one emoji: membership flipped.
+def reaction_present_choose(eq: Bool, rest: Bool) -> Bool:
+  match eq:
+    case True{}:
+      False{}
+    case False{}:
+      rest
+
+def reaction_next_present(+items: +List<Emoji>, +emoji: Emoji) -> Bool:
+  match items:
+    case Nil{}:
+      True{}
+    case Con{+h, +t}:
+      reaction_present_choose(emoji_eq(h, emoji), reaction_next_present(t, emoji))
+
+law reaction_add_absent_adds:
+  {apply_reaction(Nil{}, MkEmoji{0n}, True{}) == Con{MkEmoji{0n}, Nil{}} : +List<Emoji>}
+
+law reaction_add_dedups:
+  {apply_reaction(Con{MkEmoji{0n}, Con{MkEmoji{0n}, Nil{}}}, MkEmoji{0n}, True{}) == Con{MkEmoji{0n}, Nil{}} : +List<Emoji>}
+
+law reaction_add_idempotent:
+  {apply_reaction(apply_reaction(Con{MkEmoji{1n}, Nil{}}, MkEmoji{0n}, True{}), MkEmoji{0n}, True{}) == Con{MkEmoji{0n}, Con{MkEmoji{1n}, Nil{}}} : +List<Emoji>}
+
+law reaction_remove_removes:
+  {apply_reaction(Con{MkEmoji{0n}, Nil{}}, MkEmoji{0n}, False{}) == Nil{} : +List<Emoji>}
+
+law reaction_remove_idempotent:
+  {apply_reaction(apply_reaction(Con{MkEmoji{0n}, Con{MkEmoji{1n}, Nil{}}}, MkEmoji{0n}, False{}), MkEmoji{0n}, False{}) == Con{MkEmoji{1n}, Nil{}} : +List<Emoji>}
+
+# Remote sync merge: two events for the same emoji collapse to the last one,
+# in any order — the convergence rule a duplicated or reordered remote event
+# must satisfy. (Add-then-remove returns the set unchanged; remove-then-add
+# is the same rule's other face and holds by `reaction_add_absent_adds`.)
+law reaction_sync_last_write_wins:
+  {apply_reaction(apply_reaction(Con{MkEmoji{1n}, Nil{}}, MkEmoji{0n}, True{}), MkEmoji{0n}, False{}) == Con{MkEmoji{1n}, Nil{}} : +List<Emoji>}
+
+law reaction_toggle_picks_absent:
+  {reaction_next_present(Nil{}, MkEmoji{0n}) == True{} : Bool}
+
+law reaction_toggle_clears_present:
+  {reaction_next_present(Con{MkEmoji{0n}, Nil{}}, MkEmoji{0n}) == False{} : Bool}
+
+law reaction_failure_rolls_back:
+  {apply_reaction(apply_reaction(Con{MkEmoji{1n}, Nil{}}, MkEmoji{0n}, True{}), MkEmoji{0n}, False{}) == Con{MkEmoji{1n}, Nil{}} : +List<Emoji>}
+# Telegram archived chats sync (folder 1)
+# ---------------------------------------------------------------------------
+# `iter_dialogs` pages the main folder only, so the provider runs a raw
+# `messages.getDialogs` pass for folder 1 (Archive). A dialog fetched from
+# that pass is archived even when Telegram omits folder_id; a main-folder
+# dialog is archived only when its raw folder_id is 1. The pager continues
+# only on a full page that carries a cursor anchor (the page's oldest
+# message), so a short page, a final `Dialogs`, a `DialogsNotModified` or a
+# missing anchor always ends it. Rust counterparts:
+# provider_telegram::dialog_archived (via dialog_snapshot) and
+# provider_telegram::archive_pager_continues (via load_archived_dialogs).
+
+def dialog_archived(from_archive_pass: Bool, raw_folder_is_archive: Bool) -> Bool:
+  match from_archive_pass:
+    case True{}:
+      True{}
+    case False{}:
+      raw_folder_is_archive
+
+def archive_pager_continues(page_full: Bool, has_anchor: Bool) -> Bool:
+  match page_full:
+    case True{}:
+      has_anchor
+    case False{}:
+      False{}
+
+law archive_pass_always_archives:
+  {dialog_archived(True{}, False{}) == True{} : Bool}
+
+law main_folder_archived_by_folder_id:
+  {dialog_archived(False{}, True{}) == True{} : Bool}
+
+law main_folder_plain_not_archived:
+  {dialog_archived(False{}, False{}) == False{} : Bool}
+
+law archive_pager_short_page_ends:
+  {archive_pager_continues(False{}, True{}) == False{} : Bool}
+
+law archive_pager_full_page_needs_anchor:
+  {archive_pager_continues(True{}, False{}) == False{} : Bool}
+
+law archive_pager_full_page_with_anchor_continues:
+  {archive_pager_continues(True{}, True{}) == True{} : Bool}
 # Item 8: Slack external uploads + stale Socket Mode failure signals
 # ---------------------------------------------------------------------------
 # files.upload is deprecated: a file send is now files.getUploadURLExternal ->

@@ -12,7 +12,7 @@
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, Statement, params};
+use rusqlite::{Connection, OptionalExtension, Statement, params};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::timeout;
 
@@ -21,7 +21,7 @@ use crate::model::{MessageId, MessageStatus, Platform, RoomId, UnifiedMessage};
 use crate::provider::CoreError;
 use crate::store::{
     CONTACTS_AVATAR_UPSERT_SQL, CONTACTS_NAME_UPSERT_SQL, ROOMS_UPSERT_SQL, RoomRecord, STATUS_SQL,
-    UPSERT_SQL, avatar_json, message_json, room_bind, store_err,
+    UPSERT_SQL, avatar_json, message_json, room_bind, store_err, toggle_reactions_json,
 };
 
 /// Largest number of jobs in one transaction. Equal to the queue capacity:
@@ -63,6 +63,16 @@ pub enum StoreJob {
         platform: Platform,
         owner: RoomId,
         avatar: Option<AvatarRef>,
+    },
+    /// Item 9: one emoji reaction set/cleared on a stored row. Applied as a
+    /// read-modify-write through the same pure rule as the reducer, ordered
+    /// behind the message jobs it belongs to: one queue, one connection, FIFO.
+    Reaction {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
     },
     /// Remove one platform's rows. Processed in order: jobs queued before it
     /// are applied, then deleted — nothing for that platform survives.
@@ -165,7 +175,15 @@ struct BatchStatements<'a> {
     status: Statement<'a>,
     contact_name: Statement<'a>,
     contact_avatar: Statement<'a>,
+    /// Item 9: the reaction read-modify-write pair.
+    reaction_read: Statement<'a>,
+    reaction_write: Statement<'a>,
 }
+
+const REACTION_READ_SQL: &str =
+    "SELECT reactions_json FROM messages WHERE platform = ?1 AND room_id = ?2 AND id = ?3";
+const REACTION_WRITE_SQL: &str =
+    "UPDATE messages SET reactions_json = ?4 WHERE platform = ?1 AND room_id = ?2 AND id = ?3";
 
 impl<'a> BatchStatements<'a> {
     fn prepare(conn: &'a Connection) -> Result<Self, CoreError> {
@@ -175,6 +193,8 @@ impl<'a> BatchStatements<'a> {
             status: conn.prepare(STATUS_SQL).map_err(store_err)?,
             contact_name: conn.prepare(CONTACTS_NAME_UPSERT_SQL).map_err(store_err)?,
             contact_avatar: conn.prepare(CONTACTS_AVATAR_UPSERT_SQL).map_err(store_err)?,
+            reaction_read: conn.prepare(REACTION_READ_SQL).map_err(store_err)?,
+            reaction_write: conn.prepare(REACTION_WRITE_SQL).map_err(store_err)?,
         })
     }
 }
@@ -291,6 +311,21 @@ fn apply_store_batch(
                 owner,
                 avatar,
             } => avatar_in_tx(&mut statements.contact_avatar, *platform, owner, avatar.as_ref()),
+            StoreJob::Reaction {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            } => reaction_in_tx(
+                &mut statements.reaction_read,
+                &mut statements.reaction_write,
+                *platform,
+                room_id,
+                message_id,
+                emoji,
+                *present,
+            ),
             StoreJob::Purge(platform) => purge_in_tx(&tx, *platform),
         };
         if let Err(text) = result {
@@ -306,7 +341,8 @@ fn upsert_in_tx(
     statement: &mut Statement<'_>,
     message: &UnifiedMessage,
 ) -> Result<(), String> {
-    let (content_json, media_json) = message_json(message).map_err(|error| error.to_string())?;
+    let (content_json, media_json, reactions_json) =
+        message_json(message).map_err(|error| error.to_string())?;
     let is_from_me = if message.is_from_me() { 1_i64 } else { 0_i64 };
     statement
         .execute(params![
@@ -321,8 +357,48 @@ fn upsert_in_tx(
             content_json,
             message.status().as_str(),
             media_json,
+            reactions_json,
         ])
         .map_err(|error| format!("store upsert failed: {error}"))?;
+    Ok(())
+}
+
+/// Item 9: the writer's reaction read-modify-write, inside the batch's
+/// transaction: read the stored set, apply the pure rule, write it back. A
+/// missing row is skipped (the message was purged or never stored).
+fn reaction_in_tx(
+    read: &mut Statement<'_>,
+    write: &mut Statement<'_>,
+    platform: Platform,
+    room_id: &RoomId,
+    message_id: &MessageId,
+    emoji: &str,
+    present: bool,
+) -> Result<(), String> {
+    let current: Option<String> = read
+        .query_row(
+            params![
+                platform.as_str(),
+                room_id.as_str(),
+                message_id.as_str(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("store reaction read failed: {error}"))?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let updated =
+        toggle_reactions_json(&current, emoji, present).map_err(|error| error.to_string())?;
+    write
+        .execute(params![
+            platform.as_str(),
+            room_id.as_str(),
+            message_id.as_str(),
+            updated,
+        ])
+        .map_err(|error| format!("store reaction write failed: {error}"))?;
     Ok(())
 }
 

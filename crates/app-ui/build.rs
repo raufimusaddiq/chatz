@@ -27,6 +27,9 @@ fn main() -> ExitCode {
 
     println!("cargo:rerun-if-env-changed=CHATZ_SIDECAR_IMAGE");
     println!("cargo:rerun-if-changed={}", go_dir.join("main.go").display());
+    println!("cargo:rerun-if-changed={}", go_dir.join("appstate.go").display());
+    println!("cargo:rerun-if-changed={}", go_dir.join("history.go").display());
+    println!("cargo:rerun-if-changed={}", go_dir.join("logging.go").display());
     println!("cargo:rerun-if-changed={}", go_dir.join("go.mod").display());
     println!("cargo:rerun-if-changed={}", go_dir.join("go.sum").display());
 

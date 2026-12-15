@@ -15,7 +15,8 @@ use app_ui::{
     fold_back, fold_on_settings, fold_open_settings, fold_settings_back, fold_set_appearance,
     fold_set_auth_username, fold_auth_username, fold_tray_activate, headless_spec_for,
     headless_spec_for_snap, lightbox_step, name_color, open_room_fold, open_search_fold,
-    select_unread_filter, settle_ready_avatar, sweep_pastes, visible_avatar_owners,
+    platform_supports_files, select_unread_filter, settle_ready_avatar, sweep_pastes,
+    visible_avatar_owners,
 };
 use app_ui::design::{controls, theme};
 use chat_core::{
@@ -80,6 +81,28 @@ fn paste_and_retry_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// T-51: the composer's file gate. Instagram and Messenger now upload through
+/// messagix's Mercury endpoint, so every platform ChatMux ships accepts a
+/// document; the gate is exhaustive, so a future platform answers it here
+/// instead of failing silently.
+fn file_support_checks() -> Result<(), String> {
+    for platform in [
+        Platform::Telegram,
+        Platform::WhatsApp,
+        Platform::Instagram,
+        Platform::Messenger,
+        Platform::Slack,
+    ] {
+        if !platform_supports_files(platform) {
+            return Err(format!(
+                "T-51: {} must accept file attachments",
+                platform.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     if let Some(screen) = snapshot_screen() {
         return snap(screen);
@@ -99,6 +122,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = paste_and_retry_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = file_support_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
