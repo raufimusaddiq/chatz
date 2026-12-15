@@ -371,6 +371,7 @@ fn accounts_card(s: &Ui, theme: &AppTheme) -> El {
                         if s.app.auth_state(platform) == AuthState::Connected {
                             sign_out_platform(s, platform);
                         } else {
+                            s.settings_return = None;
                             begin_sign_in(s, platform);
                         }
                     })

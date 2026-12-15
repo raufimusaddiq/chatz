@@ -357,3 +357,28 @@ pub fn media_slider_thumb_diameter() -> f32 {
 pub fn tray_route_opens_room(live: Option<&FoldRowFacts>) -> Option<FoldRoomKey> {
     live.map(|row| row.key.clone())
 }
+
+/// Sign-in mount: the auth panel lives in Expanded (`chat_area`), so a
+/// disconnected platform mounts it only there; starting its sign-in lands
+/// Expanded, while a connected platform keeps List. Back/Esc from auth
+/// folds to List and never opens a room. Mirrors `sign_in_mounts` /
+/// `sign_in_lands` / `auth_back_view`.
+///
+/// LAW: sign_in_mounts_panel_when_disconnected_expanded
+/// LAW: sign_in_hidden_when_disconnected_list
+/// LAW: sign_in_hidden_when_connected_expanded
+pub fn auth_panel_visible(connected: bool, expanded: bool) -> bool {
+    !connected && expanded
+}
+
+/// LAW: sign_in_lands_expanded_when_disconnected
+/// LAW: sign_in_lands_list_when_connected
+pub fn sign_in_lands_expanded(connected: bool) -> bool {
+    !connected
+}
+
+/// LAW: auth_back_folds_to_list
+/// LAW: auth_back_stays_list
+pub fn auth_back_folds(_expanded: bool) -> bool {
+    true
+}

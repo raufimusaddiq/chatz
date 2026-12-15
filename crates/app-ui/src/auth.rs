@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use chat_core::{
     AppAction, AppState, AuthInput, AuthState, FoldView, Platform, ProviderEvent,
-    WhatsAppBackend, auth_username_kept, relink_clears_local, relink_next_auth,
-    relink_notifies_removal, welcome_land_view, welcome_panel_widths,
+    WhatsAppBackend, auth_back_folds, auth_username_kept, relink_clears_local, relink_next_auth,
+    relink_notifies_removal, sign_in_lands_expanded, welcome_land_view, welcome_panel_widths,
 };
 use provider_sidecar::{
     InstagramProvider, MessengerProvider, SidecarConfig, WhatsAppProvider,
@@ -231,9 +231,14 @@ pub(crate) fn begin_sign_in(s: &mut Ui, platform: Platform) {
     s.screen = Screen::Main;
     s.active = platform;
     s.selected = None;
-    // Item 20: one sign-in lands directly in Chats (List) — sync progress and
-    // the empty state live there; there is no second onboarding checklist.
-    if welcome_land_view(s.fold_view == FoldView::Expanded) {
+    s.settings_return = None;
+    // Auth panels mount only inside Expanded (`chat_area`): a disconnected
+    // platform must land Expanded or its QR/form is invisible behind the
+    // List (the WhatsApp-after-Fold bug). A connected platform keeps List.
+    if sign_in_lands_expanded(s.app.auth_state(platform) == AuthState::Connected) {
+        capture_auth_anchor(s);
+        s.fold_view = FoldView::Expanded;
+    } else if welcome_land_view(s.fold_view == FoldView::Expanded) {
         s.fold_view = FoldView::List;
     }
     match platform {
@@ -247,6 +252,30 @@ pub(crate) fn begin_sign_in(s: &mut Ui, platform: Platform) {
                 let _ = slack.sign_in();
             }
         }
+    }
+}
+
+/// Capture the pre-auth List context so Back/Esc from the panel folds home
+/// (mirrors `capture_fold_anchor`, but for a sign-in with no room to open).
+fn capture_auth_anchor(s: &mut Ui) {
+    if s.fold_view == FoldView::Expanded {
+        return;
+    }
+    s.fold_anchor = Some(chat_core::FoldReturnAnchor {
+        filter: s.filter,
+        query: s.search_query.clone(),
+        room_key: s.selected.clone().map(|(p, r)| chat_core::FoldRoomKey::new(p, r)),
+        room_cursor: s.room_cursor,
+        scroll_offset_rows: s.room_cursor,
+    });
+}
+
+/// Back/Esc from an auth panel: fold to List, never open a room. The
+/// `auth_back_*` laws are tagged on the chat-core mirror.
+pub(crate) fn auth_back(s: &mut Ui) {
+    let expanded = s.fold_view == FoldView::Expanded;
+    if auth_back_folds(expanded) {
+        crate::conversation::fold_back(s);
     }
 }
 

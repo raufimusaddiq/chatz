@@ -2328,3 +2328,24 @@ def Laws.tray_route_opens():
 
 def Laws.tray_route_no_room():
   {==}
+
+def Laws.sign_in_mounts_panel_when_disconnected_expanded():
+  {==}
+
+def Laws.sign_in_hidden_when_disconnected_list():
+  {==}
+
+def Laws.sign_in_hidden_when_connected_expanded():
+  {==}
+
+def Laws.sign_in_lands_expanded_when_disconnected():
+  {==}
+
+def Laws.sign_in_lands_list_when_connected():
+  {==}
+
+def Laws.auth_back_folds_to_list():
+  {==}
+
+def Laws.auth_back_stays_list():
+  {==}

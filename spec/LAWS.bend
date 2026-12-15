@@ -6358,3 +6358,52 @@ law tray_route_opens:
 
 law tray_route_no_room:
   {tray_route_has_room(False{}) == False{} : Bool}
+
+# Sign-in mount: a disconnected platform's auth panel is visible exactly in
+# Expanded (chat_area), so starting sign-in for one lands in Expanded and
+# Back/Esc leaves it to List. A connected platform never mounts a panel:
+# sign-in keeps List (Chats), and Expanded without a disconnected active
+# platform is an ordinary conversation. Back from auth never opens a room.
+# Rust mirrors: chat_core::fold::{sign_in_mounts_panel, sign_in_lands_expanded,
+# auth_back_folds, auth_panel_visible}.
+def sign_in_mounts(connected: Bool, expanded: Bool) -> Bool:
+  match connected:
+    case True{}:
+      False{}
+    case False{}:
+      expanded
+
+def sign_in_lands(connected: Bool) -> Bool:
+  match connected:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def auth_back_view(expanded: Bool) -> Bool:
+  match expanded:
+    case True{}:
+      False{}
+    case False{}:
+      False{}
+
+law sign_in_mounts_panel_when_disconnected_expanded:
+  {sign_in_mounts(False{}, True{}) == True{} : Bool}
+
+law sign_in_hidden_when_disconnected_list:
+  {sign_in_mounts(False{}, False{}) == False{} : Bool}
+
+law sign_in_hidden_when_connected_expanded:
+  {sign_in_mounts(True{}, True{}) == False{} : Bool}
+
+law sign_in_lands_expanded_when_disconnected:
+  {sign_in_lands(False{}) == True{} : Bool}
+
+law sign_in_lands_list_when_connected:
+  {sign_in_lands(True{}) == False{} : Bool}
+
+law auth_back_folds_to_list:
+  {auth_back_view(True{}) == False{} : Bool}
+
+law auth_back_stays_list:
+  {auth_back_view(False{}) == False{} : Bool}

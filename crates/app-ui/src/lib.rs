@@ -115,6 +115,60 @@ pub fn fold_set_chat_search_open(s: &mut Ui, open: bool) {
     s.chat_search_open = open;
 }
 
+/// WhatsApp-sign-in smoke accessors: begin a platform sign-in from the
+/// current (List/Settings) context, and leave an auth panel via fold-back.
+pub fn fold_begin_sign_in(s: &mut Ui, platform: Platform) {
+    crate::auth::begin_sign_in(s, platform);
+}
+
+/// Smoke-only sign-in landing: the same fold/auth routing as
+/// [`fold_begin_sign_in`] without spawning a real provider worker (the
+/// headless runtime has no network/session and must stay deterministic).
+pub fn fold_begin_sign_in_headless(s: &mut Ui, platform: Platform) {
+    s.screen = Screen::Main;
+    s.active = platform;
+    s.selected = None;
+    s.settings_return = None;
+    if chat_core::sign_in_lands_expanded(s.app.auth_state(platform) == AuthState::Connected) {
+        s.fold_anchor = Some(chat_core::FoldReturnAnchor {
+            filter: s.filter,
+            query: s.search_query.clone(),
+            room_key: None,
+            room_cursor: s.room_cursor,
+            scroll_offset_rows: s.room_cursor,
+        });
+        s.fold_view = FoldView::Expanded;
+    } else if chat_core::welcome_land_view(s.fold_view == FoldView::Expanded) {
+        s.fold_view = FoldView::List;
+    }
+}
+
+pub fn fold_auth_active(s: &Ui) -> Platform {
+    s.active
+}
+
+pub fn fold_wa_qr_set(s: &mut Ui, qr: &str) {
+    s.wa_qr = Some(qr.to_owned());
+}
+
+pub fn fold_set_connected(s: &mut Ui, platform: Platform, connected: bool) {
+    s.app.reduce(ProviderEvent::AuthChanged {
+        platform,
+        state: if connected {
+            AuthState::Connected
+        } else {
+            AuthState::Disconnected
+        },
+        detail: None,
+        flow_id: None,
+    });
+}
+
+pub fn fold_set_slack_stub(s: &mut Ui) {
+    let (tx, _rx) = mpsc::channel::<provider_slack::SlackCommand>(4);
+    s.slack = Some(provider_slack::SlackProvider::new(tx));
+}
+
 /// Item 20 smoke accessors: open Settings from Main (capturing the return
 /// context), leave via Back, and inspect the restored context.
 pub fn fold_open_settings(s: &mut Ui) {
