@@ -1,13 +1,13 @@
 //! Main window shell: theme/motion/a11y resolution, SplitView shell, toolbar, toast overlay, and keyboard shortcuts.
 
-use chat_core::{Platform, PlatformStatus, ThemePreference};
+use chat_core::{FoldSignal, Platform, PlatformStatus, ThemePreference, fold_expand};
 use rune::tok;
 use rune::{Color, Cx, El, Key, KeyEvent, Spring, Tx, col, el, row, text};
 use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView, Toolbar, is_sidebar_toggle};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 use crate::auth::{relink_button, retry_button, sign_out_slack, welcome_view};
-use crate::conversation::{auth_panel_for, chat_area};
+use crate::conversation::{auth_panel_for, chat_area, fold_back};
 use crate::design::a11y;
 use crate::design::avatar::Avatar;
 use crate::design::chat_fx;
@@ -99,6 +99,17 @@ pub(crate) fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.chat_search = rune::TextEdit::new("");
             return true;
         }
+        if fold_expand(s.fold_view, FoldSignal::Back) != s.fold_view {
+            fold_back(s);
+            return true;
+        }
+    }
+    // Alt+N: explicit Next-Unread activation only. Never timer/receipt/incoming.
+    if ev.mods.alt
+        && matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("n"))
+        && s.screen == Screen::Main
+    {
+        return crate::conversation::activate_next_unread(s);
     }
     if ev.is_command(',') {
         s.screen = if s.screen == Screen::Settings {

@@ -1985,3 +1985,129 @@ def Laws.lightbox_next_advances():
 
 def Laws.lightbox_next_stops_at_end():
   {==}
+
+# ---------------------------------------------------------------------------
+# Item 17: Fold navigation, return anchor, and Next-Unread
+# ---------------------------------------------------------------------------
+
+def Laws.fold_open_expands(curr, room):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_search_open_expands(curr, room):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_back_collapses(room):
+  {==}
+
+def Laws.fold_back_in_list_stays():
+  {==}
+
+def Laws.fold_timer_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_receipt_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_incoming_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_collapse_keeps_anchor(state):
+  match state:
+    case Laws.MkFoldState{view, anchor}:
+      match view:
+        case Laws.FoldList{}:
+          {==}
+        case Laws.FoldExpanded{r}:
+          {==}
+
+def Laws.fold_anchor_round_trip():
+  {==}
+
+def Laws.fold_collapse_in_list_keeps_anchor(anchor):
+  {==}
+
+def Laws.fold_same_name_distinct_keys():
+  {==}
+
+def Laws.fold_same_key_matches():
+  {==}
+
+def Laws.fold_same_name_same_room_other_platform():
+  {==}
+
+def Laws.fold_muted_never_next():
+  {==}
+
+def Laws.fold_archived_never_next():
+  {==}
+
+def Laws.fold_read_never_next():
+  {==}
+
+def Laws.fold_open_room_skipped():
+  {==}
+
+def Laws.fold_only_unread_is_open_room():
+  {==}
+
+def Laws.fold_last_unread_next():
+  {==}
+
+def Laws.fold_first_eligible_wins():
+  {==}
+
+def Laws.fold_simultaneous_arrivals_ordered():
+  {==}
+
+def Laws.fold_no_next_during_search():
+  {==}
+
+def Laws.fold_next_activation_matches():
+  {==}
+
+def Laws.fold_next_activation_stale():
+  {==}
+
+def Laws.fold_next_activation_vanished():
+  {==}
+
+def Laws.fold_next_activation_ineligible():
+  {==}
+
+def Laws.fold_next_activation_search_bound():
+  {==}
+
+def Laws.fold_restore_empty():
+  {==}
+
+def Laws.fold_restore_keeps_room():
+  {==}
+
+def Laws.fold_open_clears_opened():
+  {==}
+
+def Laws.fold_open_leaves_other():
+  {==}
+
+def Laws.fold_preview_never_clears():
+  {==}

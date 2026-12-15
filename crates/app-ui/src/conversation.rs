@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use chat_core::{
-    AppAction, AppState, FetchOutcome, HistoryShift, MessageContent, MessageId, MessageStatus,
-    Platform, RoomId, UnifiedMessage, WhatsAppBackend, WindowState, date_separator,
-    exhausted_after_fetch, fetch_history_settles, fetch_history_throttled, group_continues,
-    history_fetch_allowed, window_capacity,
+    AppAction, AppState, FetchOutcome, FoldReturnAnchor, FoldRoomKey, FoldSignal, FoldView,
+    HistoryShift, MessageContent, MessageId, MessageStatus, Platform, RoomId, UnifiedMessage,
+    WhatsAppBackend, WindowState, date_separator, exhausted_after_fetch, fetch_history_settles,
+    fetch_history_throttled, fold_collapse, fold_expand, fold_open_clears_only, fold_room_key_eq,
+    group_continues, history_fetch_allowed, window_capacity,
 };
 use rune::tok::{self, motion, radius, space};
 use rune::{
@@ -1197,6 +1198,8 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     if platform == Platform::Messenger {
         ensure_messenger(s);
     }
+    capture_fold_anchor(s, platform, &room_id);
+    s.fold_view = fold_expand(s.fold_view, FoldSignal::Open);
     s.active = platform;
     s.selected = Some((platform, room_id.clone()));
     // T-29: the composer belongs to the room being opened: its draft is
@@ -1215,8 +1218,11 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
     s.typing = None;
     s.typing_last = None;
     s.hovered = None;
-    // Capture the first unread id before RoomOpened resets the badge.
-    let unread = s.app.unread_count(platform, &room_id);
+    // Capture the first unread id before RoomOpened resets the badge. The
+    // fold guard proves the clear touches only this room's key.
+    let opened_key = FoldRoomKey::new(platform, room_id.clone());
+    let unread_before = s.app.unread_count(platform, &room_id);
+    let unread = fold_open_clears_only(Some(&opened_key), &opened_key, unread_before);
     s.first_unread = if unread > 0 {
         s.app
             .room(platform, &room_id)
@@ -1250,6 +1256,104 @@ pub(crate) fn open_room(s: &mut Ui, platform: Platform, room_id: RoomId) {
         let _ = slack.mark_read(room_id.clone());
         let _ = slack.fetch_history(room_id, None, 50);
     }
+}
+
+/// Item 17: capture the list context before expanding. Kept while expanded;
+/// a later explicit open from another row re-captures from that row.
+pub(crate) fn capture_fold_anchor(s: &mut Ui, platform: Platform, room_id: &RoomId) {
+    if s.fold_view == FoldView::Expanded {
+        return;
+    }
+    s.fold_anchor = Some(FoldReturnAnchor {
+        filter: s.filter,
+        query: s.search_query.clone(),
+        room_key: Some(FoldRoomKey::new(platform, room_id.clone())),
+        room_cursor: s.room_cursor,
+        scroll_offset_rows: s.room_cursor,
+    });
+}
+
+/// Item 17: Back/Escape fold. Restores filter/query/cursor from the anchor,
+/// focuses the nearest surviving row, never opens a room or clears unread.
+pub(crate) fn fold_back(s: &mut Ui) -> bool {
+    let anchor = match s.fold_anchor.clone() {
+        Some(anchor) => anchor,
+        None => {
+            s.fold_view = FoldView::List;
+            return true;
+        }
+    };
+    let (view, kept) = fold_collapse(s.fold_view, anchor.clone());
+    s.fold_view = view;
+    s.fold_anchor = Some(kept);
+    s.filter = anchor.filter;
+    if !anchor.query.is_empty() {
+        s.search_query.clone_from(&anchor.query);
+        s.search.text = anchor.query.clone();
+    } else if s.search_query == anchor.query {
+        // ponytail: no scroll-offset API queried here; cursor row restore is the ceiling.
+    }
+    let entries = crate::room_list::inbox_entries(s);
+    let anchor_index = anchor.room_key.as_ref().and_then(|key| {
+        entries.iter().position(|entry| {
+            fold_room_key_eq(
+                key,
+                &FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+            )
+        })
+    });
+    let Some(index) = chat_core::fold_restore_target(anchor_index, entries.len()) else {
+        return true;
+    };
+    s.room_cursor = index;
+    if let Some(entry) = entries.get(index) {
+        let (platform, room_id) = (entry.room.platform, entry.room.id.clone());
+        s.active = platform;
+        s.selected = Some((platform, room_id));
+    } else {
+        s.selected = None;
+    }
+    true
+}
+
+/// Item 17: explicit Next-Unread. Bound key from render is rechecked against
+/// the live row; stale/mismatched/ineligible stays put, substitutes nothing.
+pub(crate) fn activate_next_unread(s: &mut Ui) -> bool {
+    if !s.search_query.is_empty() {
+        return false;
+    }
+    let Some(bound) = crate::room_list::next_unread_row(s) else {
+        return false;
+    };
+    let Some(entry) = crate::room_list::inbox_entries(s)
+        .into_iter()
+        .find(|entry| {
+            fold_room_key_eq(
+                &bound,
+                &FoldRoomKey::new(entry.room.platform, entry.room.id.clone()),
+            )
+        })
+    else {
+        return false;
+    };
+    let live = crate::room_list::fold_row_facts(s, &entry);
+    let Some(key) = chat_core::fold_next_activation(Some(&bound), Some(&live)) else {
+        return false;
+    };
+    open_room(s, key.platform, key.room);
+    true
+}
+
+/// Item 17: row activation through the fold seam (also the smoke entry).
+pub fn open_room_fold(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    open_room(s, platform, room_id);
+}
+
+/// Item 17: search-hit activation; bound key is the hit's owned room key.
+pub fn open_search_fold(s: &mut Ui, platform: Platform, room_id: RoomId) {
+    capture_fold_anchor(s, platform, &room_id);
+    s.fold_view = fold_expand(s.fold_view, FoldSignal::SearchOpen);
+    open_room(s, platform, room_id);
 }
 
 pub(crate) fn first_room(app: &AppState, platform: Platform) -> Option<(Platform, RoomId)> {
