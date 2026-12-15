@@ -754,11 +754,19 @@ fn accept_attachment(s: &mut Ui, path: PathBuf, size: u64) {
     s.composer_notice = None;
 }
 
-/// T-29: which platforms can receive a document send.
-fn platform_supports_files(platform: Platform) -> bool {
+/// T-29: which platforms can receive a document send. T-51: Instagram and
+/// Messenger join — messagix uploads every media type both platforms accept
+/// (image, video, audio, document) through its Mercury endpoint. The gate
+/// stays the single explicit answer: a platform without upload support says
+/// so here (a composer notice), never as a silent failure.
+pub fn platform_supports_files(platform: Platform) -> bool {
     matches!(
         platform,
-        Platform::Telegram | Platform::WhatsApp | Platform::Slack
+        Platform::Telegram
+            | Platform::WhatsApp
+            | Platform::Instagram
+            | Platform::Messenger
+            | Platform::Slack
     )
 }
 

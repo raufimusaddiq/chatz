@@ -49,7 +49,7 @@ mod settings;
 mod shell;
 mod tray;
 
-pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use composer::{attachment_retry_check, drop_paste_file, platform_supports_files, sweep_pastes};
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
