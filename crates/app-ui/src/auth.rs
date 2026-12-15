@@ -18,7 +18,7 @@ use provider_whatsapp::{
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{radius, space};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
-use rune_kit::Spinner;
+use rune_kit::Loader;
 use rune_kit::shell::Page;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -302,6 +302,7 @@ pub(crate) fn sign_out_platform(s: &mut Ui, platform: Platform) {
 
 /// One press restores a platform whose sync or auth reported an error. Each
 /// provider is restarted through its own path; nothing is faked.
+#[allow(dead_code)]
 fn retry_platform(s: &mut Ui, platform: Platform) {
     s.auth_error = None;
     s.slack_auth_detail = None;
@@ -343,6 +344,7 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn retry_button(platform: Platform, theme: &AppTheme) -> El {
     controls::button(&theme.kit, Kind::Secondary, "Retry", Size::Sm)
         .icon(Icon::Retry.glyph())
@@ -354,6 +356,7 @@ pub(crate) fn retry_button(platform: Platform, theme: &AppTheme) -> El {
 /// T-33: one press logs the WhatsApp device out cleanly, deletes the local
 /// session and shows a fresh QR. WhatsApp only sends history right after
 /// linking, so this is the only way to import it after a missed sync.
+#[allow(dead_code)]
 fn relink_whatsapp(s: &mut Ui) {
     let had_device = s.app.auth_state(Platform::WhatsApp) == AuthState::Connected;
     let had_handle = match s.wa_backend {
@@ -403,6 +406,7 @@ fn relink_whatsapp(s: &mut Ui) {
     });
 }
 
+#[allow(dead_code)]
 pub(crate) fn relink_button(theme: &AppTheme) -> El {
     controls::button(&theme.kit, Kind::Secondary, "Re-link", Size::Sm)
         .icon(Icon::Retry.glyph())
@@ -938,7 +942,7 @@ pub(crate) fn whatsapp_auth_area(s: &Ui, theme: &AppTheme) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(Spinner::new().size(14.0).color(c.icon_muted).build(&theme.kit))
+                .child(Loader::new().size(14.0).color(c.icon_muted).build(&theme.kit))
                 .child(
                     text("Fetching QR code...")
                         .font(theme.kit.ty.small)
@@ -1042,7 +1046,8 @@ fn platform_mark(platform: Platform, theme: &AppTheme) -> El {
 }
 
 fn spinner(theme: &AppTheme) -> El {
-    Spinner::new()
+    // Item 18: busy states use Loader, not the dot-matrix Spinner.
+    Loader::new()
         .size(14.0)
         .color(theme.kit.c.icon_muted)
         .build(&theme.kit)

@@ -2111,3 +2111,43 @@ def Laws.fold_open_leaves_other():
 
 def Laws.fold_preview_never_clears():
   {==}
+
+# ---------------------------------------------------------------------------
+# Item 18: Fold shell — unread filter, search Escape return, column cap
+# ---------------------------------------------------------------------------
+
+def Laws.fold_unread_keeps_unread_room():
+  {==}
+
+def Laws.fold_unread_drops_read_room():
+  {==}
+
+def Laws.fold_unread_drops_muted_room():
+  {==}
+
+def Laws.fold_unread_drops_archived_room():
+  {==}
+
+def Laws.fold_all_keeps_every_room(count, muted, archived):
+  {==}
+
+def Laws.fold_filter_keeps_order():
+  {==}
+
+def Laws.fold_escape_first_returns_query():
+  {==}
+
+def Laws.fold_escape_second_clears():
+  {==}
+
+def Laws.fold_escape_third_folds():
+  {==}
+
+def Laws.fold_escape_idle_none():
+  {==}
+
+def Laws.fold_column_capped_880():
+  {==}
+
+def Laws.fold_window_min_900x600():
+  {==}

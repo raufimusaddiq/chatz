@@ -51,7 +51,34 @@ mod shell;
 mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
-pub use conversation::{open_room_fold, open_search_fold};
+pub use conversation::{fold_back, open_room_fold, open_search_fold};
+pub use room_list::{clear_search, select_unread_filter};
+
+/// Item 18: smoke-only accessors for private Ui fields.
+pub fn fold_search_query(s: &Ui) -> &str {
+    &s.search_query
+}
+
+pub fn fold_unread_only(s: &Ui) -> bool {
+    s.unread_only
+}
+
+pub fn fold_set_search_query(s: &mut Ui, query: &str) {
+    s.search_query = query.to_owned();
+    s.search.text = query.to_owned();
+}
+
+pub fn fold_set_expanded(s: &mut Ui, expanded: bool) {
+    s.fold_view = if expanded {
+        chat_core::FoldView::Expanded
+    } else {
+        chat_core::FoldView::List
+    };
+}
+
+pub fn fold_is_expanded(s: &Ui) -> bool {
+    s.fold_view == chat_core::FoldView::Expanded
+}
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
@@ -328,6 +355,9 @@ pub struct Ui {
     pub(crate) fold_anchor: Option<FoldReturnAnchor>,
     /// Sidebar filter: `None` is the unified "All chats" inbox.
     pub(crate) filter: Option<Platform>,
+    /// Item 18: `All | Unread` segment over the unified list. `None` (All)
+    /// keeps the snapshot order; `Some(true)` narrows to visible-unread rooms.
+    pub(crate) unread_only: bool,
     /// Global search box and the page it last loaded.
     pub(crate) search: TextEdit,
     pub(crate) search_query: String,
@@ -410,8 +440,12 @@ pub struct Ui {
     /// T-29 review round 2: bounded index of otid -> invented ack id, waiting
     /// for the echo that carries the REAL server id.
     pub(crate) otid_index: VecDeque<(MessageId, MessageId)>,
-    /// T-46: collapsible sidebar width/open state for `rune_kit::shell::SplitView`.
+    /// T-46: collapsible sidebar width/open state (retained for compat;
+    /// Item 18's Fold shell drops the SplitView sidebar).
     pub(crate) sidebar_pane: PaneState,
+    /// Item 18: the search query came from the titlebar field; Escape then
+    /// returns to it filled instead of clearing on the first press.
+    pub(crate) search_via_titlebar: bool,
     /// T-46: stacked in-app toast notifications (`T-41`).
     pub(crate) toasts: ToastDeck,
     /// T-46: latest frame timestamp in seconds (passed to `ToastDeck::build`).
@@ -846,6 +880,7 @@ fn headless_init() -> Ui {
         fold_view: FoldView::List,
         fold_anchor: None,
         filter: None,
+        unread_only: false,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
@@ -887,6 +922,7 @@ fn headless_init() -> Ui {
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
         sidebar_pane: default_sidebar_pane(),
+        search_via_titlebar: false,
         toasts: ToastDeck::new(),
         toast_now: 0.0,
         unread_pop: BTreeMap::new(),
@@ -1761,6 +1797,7 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         {
             s.inbox_cache = Some(InboxCache {
                 filter: s.filter,
+                unread_only: s.unread_only,
                 due: Instant::now() + UNREAD_PUBLISH_INTERVAL,
                 entries: inbox_entries(s),
             });
@@ -2208,6 +2245,7 @@ fn init() -> Ui {
         fold_view: FoldView::List,
         fold_anchor: None,
         filter: None,
+        unread_only: false,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
@@ -2249,6 +2287,7 @@ fn init() -> Ui {
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
         sidebar_pane: default_sidebar_pane(),
+        search_via_titlebar: false,
         toasts: ToastDeck::new(),
         toast_now: 0.0,
         unread_pop: BTreeMap::new(),

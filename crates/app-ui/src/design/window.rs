@@ -25,6 +25,16 @@ pub const TITLEBAR_HEIGHT: f32 = 44.0;
 /// The smallest window the user can resize to, in points.
 pub const MIN_SIZE: (f32, f32) = (900.0, 600.0);
 
+/// The Fold single-column cap, in points. The window minimum leaves a
+/// 20 pt margin at 900 wide, so the centred column never touches the edges.
+pub const FOLD_COLUMN_MAX: f32 = 880.0;
+
+/// LAW: fold_window_min_900x600
+/// LAW: fold_column_capped_880
+pub fn fold_geometry_ok() -> bool {
+    MIN_SIZE.0 == 900.0 && MIN_SIZE.1 == 600.0 && FOLD_COLUMN_MAX == 880.0
+}
+
 /// The window size on a first run and after a failed restore.
 pub const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
 

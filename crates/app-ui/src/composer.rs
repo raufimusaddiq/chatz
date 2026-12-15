@@ -88,6 +88,7 @@ pub(crate) struct PendingAttachment {
 pub(crate) struct TypingState {
     pub(crate) platform: Platform,
     pub(crate) room: RoomId,
+    #[allow(dead_code)]
     pub(crate) name: Option<String>,
     pub(crate) until: i64,
 }

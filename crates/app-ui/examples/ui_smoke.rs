@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use app_ui::{
-    Screen, SnapScreen, album_continues, attachment_retry_check, drop_paste_file,
-    headless_spec_for, headless_spec_for_snap, lightbox_step, settle_ready_avatar, sweep_pastes,
+    Screen, SnapScreen, album_continues, attachment_retry_check, clear_search, drop_paste_file,
+    fold_back, headless_spec_for, headless_spec_for_snap, lightbox_step, open_room_fold,
+    open_search_fold, select_unread_filter, settle_ready_avatar, sweep_pastes,
     visible_avatar_owners,
 };
 use chat_core::{
@@ -82,7 +83,7 @@ fn main() -> ExitCode {
         return snap(screen);
     }
     for (screen, key) in [
-        (Screen::Main, "platforms"),
+        (Screen::Main, "fold-shell"),
         (Screen::Welcome, "welcome-screen"),
         (Screen::Settings, "settings-screen"),
     ] {
@@ -104,6 +105,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = media_ui_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = fold_shell_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -297,6 +302,79 @@ fn media_ui_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// Item 18: the All|Unread segment narrows the snapshot by visible unread
+/// (muted excluded), and the search Escape path returns then clears.
+fn fold_shell_checks() -> Result<(), String> {
+    // The proven pure helpers.
+    use chat_core::{fold_escape_step, fold_unread_visible, FoldEscape};
+    if !fold_unread_visible(2, false, false, true) {
+        return Err(String::from("Item18: unread room dropped by Unread filter"));
+    }
+    if fold_unread_visible(0, false, false, true) || fold_unread_visible(2, true, false, true) {
+        return Err(String::from("Item18: read/muted room kept by Unread filter"));
+    }
+    if !fold_unread_visible(0, false, false, false) {
+        return Err(String::from("Item18: All filter dropped a room"));
+    }
+    if fold_escape_step(true, true) != FoldEscape::ReturnQuery
+        || fold_escape_step(false, true) != FoldEscape::ClearQuery
+        || fold_escape_step(true, false) != FoldEscape::Fold
+        || fold_escape_step(false, false) != FoldEscape::None
+    {
+        return Err(String::from("Item18: Escape steps diverged from the law"));
+    }
+
+    // The live two-step path on a real headless Ui: open from search, Escape
+    // returns to the query (still set), Escape again clears it.
+    let mut runtime = App::new(headless_spec_for(Screen::Main))
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|s, _tx| {
+        app_ui::fold_set_search_query(s, "lake");
+        open_search_fold(s, Platform::Telegram, RoomId::new("tg-team"));
+        select_unread_filter(s, true);
+        if !app_ui::fold_unread_only(s) {
+            app_ui::fold_set_search_query(s, "flag-unread");
+        }
+    });
+    runtime.frame(0.0);
+    let mut flag = String::new();
+    runtime.update(|s, _tx| {
+        if app_ui::fold_search_query(s) != "lake" {
+            flag = String::from("query lost on search open");
+            return;
+        }
+        if !app_ui::fold_unread_only(s) {
+            flag = String::from("unread_only not set");
+            return;
+        }
+        if !app_ui::fold_is_expanded(s) {
+            flag = String::from("search open did not expand");
+            return;
+        }
+        // First Escape: fold back, query survives for the second press.
+        if !fold_back(s) {
+            flag = String::from("fold_back refused");
+            return;
+        }
+        if app_ui::fold_search_query(s).is_empty() {
+            flag = String::from("first Escape cleared the query");
+            return;
+        }
+        // Second Escape: clear.
+        if !clear_search(s) || !app_ui::fold_search_query(s).is_empty() {
+            flag = String::from("second Escape did not clear");
+        }
+    });
+    if !flag.is_empty() {
+        return Err(format!("Item18: {flag}"));
+    }
+    runtime.frame(0.0);
+    // The column cap and centring are asserted in layout_check.
+    let _ = open_room_fold;
+    Ok(())
+}
+
 /// Settings must survive an atomic save/load without a config file existing.
 fn settings_roundtrip() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("chatmux-settings-{}", std::process::id()));
@@ -442,18 +520,22 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
         return Err(format!("{key}: screen did not lay out"));
     }
     if screen == Screen::Main {
-        // T-26: one status label per platform, and the demo seed is present so
-        // the screenshot shows a realistic chat list.
-        for platform in ["telegram", "whats_app", "slack", "instagram", "messenger"] {
-            let status = format!("status-{platform}");
-            if runtime.find(&status).is_none() {
-                return Err(format!("{status}: missing platform status"));
+        // Item 18: Fold shell keys must lay out even in List view.
+        for key in ["fold-shell", "fold-column", "fold-titlebar", "fold-search-input", "fold-settings", "inbox-filter", "rooms"] {
+            if runtime.find(key).is_none() {
+                return Err(format!("{key}: missing Fold shell"));
             }
         }
-        // T-29: the composer and its controls must lay out.
-        for key in ["composer", "composer-shell", "send", "attach-button", "emoji-button"] {
-            if runtime.find(key).is_none() {
-                return Err(format!("{key}: missing composer control"));
+        // Item 18: the column caps at 880 and centres in the 1280 frame.
+        // `find` returns the element centre; `presented` the drawn rect.
+        if let Some((rect, _opacity)) = runtime.presented("fold-column") {
+            let w = rect[2];
+            if w <= 0.0 || w > 880.0 {
+                return Err(format!("fold-column: width {w} outside 1..=880"));
+            }
+            let centre = rect[0] + w / 2.0;
+            if (centre - 640.0).abs() > 1.0 {
+                return Err(format!("fold-column: not centred (centre {centre})"));
             }
         }
         if cfg!(debug_assertions) && runtime.find("chat-header").is_none() {

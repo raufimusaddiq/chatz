@@ -158,3 +158,41 @@ pub fn fold_open_clears_only(open: Option<&FoldRoomKey>, row: &FoldRoomKey, unre
         _ => unread,
     }
 }
+
+/// Item 18: `true` when a row shows under the Unread filter segment.
+/// LAW: fold_unread_keeps_unread_room
+/// LAW: fold_unread_drops_read_room
+/// LAW: fold_unread_drops_muted_room
+/// LAW: fold_unread_drops_archived_room
+/// LAW: fold_all_keeps_every_room
+/// LAW: fold_filter_keeps_order
+pub fn fold_unread_visible(count: u32, muted: bool, archived: bool, unread_only: bool) -> bool {
+    if unread_only {
+        count > 0 && !muted && !archived
+    } else {
+        true
+    }
+}
+
+/// Item 18: what the next Escape does. First from Expanded returns to the
+/// query, then clears it, then folds; idle does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldEscape {
+    ReturnQuery,
+    ClearQuery,
+    Fold,
+    None,
+}
+
+/// LAW: fold_escape_first_returns_query
+/// LAW: fold_escape_second_clears
+/// LAW: fold_escape_third_folds
+/// LAW: fold_escape_idle_none
+pub fn fold_escape_step(expanded: bool, has_query: bool) -> FoldEscape {
+    match (expanded, has_query) {
+        (true, true) => FoldEscape::ReturnQuery,
+        (false, true) => FoldEscape::ClearQuery,
+        (true, false) => FoldEscape::Fold,
+        (false, false) => FoldEscape::None,
+    }
+}

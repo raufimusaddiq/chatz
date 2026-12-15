@@ -23,7 +23,7 @@ static PLUS_GLYPH: RuneIcon = RuneIcon {
 use rune_kit::image_zoom::{self, ImageZoom, Preview};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, MenuItem, Progress,
-    ProgressCircle, Spinner, context_menu, file_icon,
+    Loader, ProgressCircle, context_menu, file_icon,
 };
 
 use crate::design::controls::{self, Kind, Size};
@@ -923,7 +923,7 @@ pub(crate) fn render_lightbox(s: &Ui, cx: &Cx<Ui>, theme: &AppTheme) -> Option<E
             .center()
             .fill(theme.kit.c.layer_02)
             .radius(theme.kit.radius.md)
-            .child(Spinner::new().size(28.0).color(Color::WHITE).build(&theme.kit)),
+            .child(Loader::new().size(28.0).color(Color::WHITE).build(&theme.kit)),
     };
 
     let preview = Preview::new(|s: &mut Ui| &mut s.media_ui.lightbox_zoom, natural, picture)
@@ -1335,7 +1335,7 @@ fn render_image_card(
         });
         let badge = match fraction {
             Some(v) => ProgressCircle::new(v).size(24.0).build(&theme.kit),
-            None => Spinner::new().size(20.0).color(Color::WHITE).build(&theme.kit),
+            None => Loader::new().size(20.0).color(Color::WHITE).build(&theme.kit),
         };
         frame = frame.child(
             row()
@@ -1436,7 +1436,7 @@ fn render_sticker(
         .fill(c.layer_02.alpha(0.35))
         .center()
         .child(if state == DownloadState::Downloading {
-            Spinner::new().size(20.0).color(c.text_muted).build(&theme.kit)
+            Loader::new().size(20.0).color(c.text_muted).build(&theme.kit)
         } else {
             Icon::Smiley.element(28.0, c.text_muted).a11y_hidden()
         })
@@ -1568,7 +1568,7 @@ fn render_video_card(
         });
         match fraction {
             Some(v) => ProgressCircle::new(v).size(24.0).build(&theme.kit),
-            None => Spinner::new().size(20.0).color(Color::WHITE).build(&theme.kit),
+            None => Loader::new().size(20.0).color(Color::WHITE).build(&theme.kit),
         }
     } else {
         Icon::Play.element(20.0, Color::WHITE).a11y_hidden()
@@ -1696,7 +1696,7 @@ fn render_voice_card(
             .radius(17.0)
             .center()
             .fill(track_bg)
-            .child(Spinner::new().size(16.0).color(ink).build(&theme.kit))
+            .child(Loader::new().size(16.0).color(ink).build(&theme.kit))
     } else {
         let play_media = media.cloned();
         let fallback_path = path.clone();

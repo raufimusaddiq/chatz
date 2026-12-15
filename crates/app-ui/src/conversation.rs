@@ -1275,7 +1275,7 @@ pub(crate) fn capture_fold_anchor(s: &mut Ui, platform: Platform, room_id: &Room
 
 /// Item 17: Back/Escape fold. Restores filter/query/cursor from the anchor,
 /// focuses the nearest surviving row, never opens a room or clears unread.
-pub(crate) fn fold_back(s: &mut Ui) -> bool {
+pub fn fold_back(s: &mut Ui) -> bool {
     let anchor = match s.fold_anchor.clone() {
         Some(anchor) => anchor,
         None => {

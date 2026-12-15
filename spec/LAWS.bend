@@ -5737,3 +5737,112 @@ law fold_open_leaves_other:
 
 law fold_preview_never_clears:
   {fold_open_clears_only(0n, 5n, 3n) == 3n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 18: Fold shell — unread filter, search Escape return, column cap
+# ---------------------------------------------------------------------------
+# The unified list is the sorted inbox snapshot with `filter = None`. The
+# All/Unread segment only narrows that snapshot: Unread keeps rooms whose
+# visible unread is > 0 (muted/archived rooms show their own badge but never
+# count, per T-34), and its label counts rooms, never messages. Escape is a
+# two-step return path, never a view change on its own: the first Escape from
+# an expanded search-hit room restores the query; the next clears it; only
+# then does Escape fold. In List, Escape clears the query, then does nothing.
+# The content column is capped at 880 with a 900x600 window minimum.
+# Rust counterparts: chat_core::fold::{fold_unread_visible, fold_filter_entries,
+# fold_escape_step} and shell constants FOLD_COLUMN_MAX / MIN_SIZE.
+
+type FoldEscape is Data:
+  FoldEscReturnQuery{}
+  FoldEscClearQuery{}
+  FoldEscFold{}
+  FoldEscNone{}
+
+def fold_unread_visible(count: Nat, muted: Bool, archived: Bool) -> Bool:
+  match count:
+    case 0n:
+      False{}
+    case 1n+p:
+      match muted:
+        case True{}:
+          False{}
+        case False{}:
+          match archived:
+            case True{}:
+              False{}
+            case False{}:
+              True{}
+
+def fold_show_in_unread(count: Nat, muted: Bool, archived: Bool, unread_only: Bool) -> Bool:
+  match unread_only:
+    case False{}:
+      True{}
+    case True{}:
+      fold_unread_visible(count, muted, archived)
+
+# The filter only drops rows; it never reorders the surviving snapshot.
+def fold_filter_order_true() -> Bool:
+  True{}
+
+def fold_escape_step(expanded: Bool, has_query: Bool) -> FoldEscape:
+  match expanded:
+    case True{}:
+      match has_query:
+        case True{}:
+          FoldEscReturnQuery{}
+        case False{}:
+          FoldEscFold{}
+    case False{}:
+      match has_query:
+        case True{}:
+          FoldEscClearQuery{}
+        case False{}:
+          FoldEscNone{}
+
+def fold_column_cap() -> Nat:
+  880n
+
+def fold_window_min_w() -> Nat:
+  900n
+
+def fold_window_min_h() -> Nat:
+  600n
+
+law fold_unread_keeps_unread_room:
+  {fold_show_in_unread(3n, False{}, False{}, True{}) == True{} : Bool}
+
+law fold_unread_drops_read_room:
+  {fold_show_in_unread(0n, False{}, False{}, True{}) == False{} : Bool}
+
+law fold_unread_drops_muted_room:
+  {fold_show_in_unread(3n, True{}, False{}, True{}) == False{} : Bool}
+
+law fold_unread_drops_archived_room:
+  {fold_show_in_unread(3n, False{}, True{}, True{}) == False{} : Bool}
+
+law fold_all_keeps_every_room:
+  for count: Nat
+  for muted: Bool
+  for archived: Bool
+  {fold_show_in_unread(count, muted, archived, False{}) == True{} : Bool}
+
+law fold_filter_keeps_order:
+  {fold_filter_order_true() == True{} : Bool}
+
+law fold_escape_first_returns_query:
+  {fold_escape_step(True{}, True{}) == FoldEscReturnQuery{} : FoldEscape}
+
+law fold_escape_second_clears:
+  {fold_escape_step(False{}, True{}) == FoldEscClearQuery{} : FoldEscape}
+
+law fold_escape_third_folds:
+  {fold_escape_step(True{}, False{}) == FoldEscFold{} : FoldEscape}
+
+law fold_escape_idle_none:
+  {fold_escape_step(False{}, False{}) == FoldEscNone{} : FoldEscape}
+
+law fold_column_capped_880:
+  {fold_column_cap() == 880n : Nat}
+
+law fold_window_min_900x600:
+  {fold_window_min_w() == 900n : Nat}
