@@ -69,9 +69,12 @@ pub enum CoreError {
 pub trait ChatProvider {
     type Platform;
 
-    /// T-29: whether this platform can send files (Telegram, WhatsApp and
-    /// Slack can; Instagram and Messenger cannot). The UI checks this before
-    /// opening the file picker.
+    /// T-29: whether this platform can send files. Telegram, WhatsApp, Slack,
+    /// Instagram and Messenger all can: the Meta platforms upload through
+    /// messagix's Mercury endpoint (every media type the pinned library
+    /// accepts: image, video, audio and document). The UI checks this before
+    /// opening the file picker; `app_ui::platform_supports_files` is the
+    /// per-platform gate that mirrors it.
     const SUPPORTS_FILES: bool = false;
 
     /// Enqueues one text send and returns the provider's request id, which
@@ -102,5 +105,29 @@ pub trait ChatProvider {
         _typing: bool,
     ) -> Result<(), CoreError> {
         Ok(())
+    }
+
+    /// Item 9: whether this platform can send/receive message emoji
+    /// reactions. The UI checks this before dispatching a reaction, so an
+    /// unsupported platform reports instead of silently doing nothing.
+    const SUPPORTS_REACTIONS: bool = false;
+
+    /// Item 9: set or clear one emoji reaction on a message. `present` is
+    /// the target state (true adds, false removes); `sender` is the target
+    /// message's author, which WhatsApp needs to key the reaction. Providers
+    /// without a reaction primitive keep the default error, so the call can
+    /// never be a silent no-op.
+    fn set_reaction(
+        &self,
+        _token: &ConnectedToken<'_, Self::Platform>,
+        _room: &RoomId,
+        _message_id: &MessageId,
+        _sender: Option<&RoomId>,
+        _emoji: &str,
+        _present: bool,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Provider(String::from(
+            "emoji reactions are not supported",
+        )))
     }
 }

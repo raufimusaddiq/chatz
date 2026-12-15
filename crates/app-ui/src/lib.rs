@@ -16,10 +16,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::{
     AVATAR_TICK_BUDGET, AppAction, AppState, AuthState, AvatarOwner, AvatarQueue, AvatarRef,
-    DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome, MediaEvent, MediaFetcher, MediaKey,
+    DiskCache, Drafts, EchoDecision, EchoHolds, FetchOutcome, FoldReturnAnchor, FoldView,
+    welcome_land_view,
+    MediaEvent, MediaFetcher, MediaKey,
     MediaService, MediaSettings, MediaVariant, MessageContent, MessageId, MessageStatus, Platform,
     PlatformStatus, ProviderEvent, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
-    SyncPhase, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
+    SyncPhase, ThemePreference, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
     notify_decision, notify_on_new_row, notifications_allowed, open_writer,
     own_message_while_shifted, room_record, send_timeout_settle, whatsapp_backend_selection,
     whatsapp_history_missing,
@@ -49,7 +51,120 @@ mod settings;
 mod shell;
 mod tray;
 
-pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use composer::{attachment_retry_check, drop_paste_file, platform_supports_files, sweep_pastes};
+pub use conversation::name_color;
+pub use conversation::{fold_back, open_room_fold, open_search_fold};
+pub use shell::on_key as fold_on_key;
+pub use room_list::{clear_search, select_unread_filter};
+
+/// Item 18: smoke-only accessors for private Ui fields.
+pub fn fold_search_query(s: &Ui) -> &str {
+    &s.search_query
+}
+
+pub fn fold_unread_only(s: &Ui) -> bool {
+    s.unread_only
+}
+
+pub fn fold_set_search_query(s: &mut Ui, query: &str) {
+    s.search_query = query.to_owned();
+    s.search.text = query.to_owned();
+}
+
+pub fn fold_set_expanded(s: &mut Ui, expanded: bool) {
+    s.fold_view = if expanded {
+        chat_core::FoldView::Expanded
+    } else {
+        chat_core::FoldView::List
+    };
+}
+
+pub fn fold_is_expanded(s: &Ui) -> bool {
+    s.fold_view == chat_core::FoldView::Expanded
+}
+
+/// Item 19 smoke accessors: composer caret byte offset and draft text.
+pub fn fold_composer_caret(s: &Ui) -> usize {
+    s.composer.range().1
+}
+
+pub fn fold_composer_text(s: &Ui) -> &str {
+    &s.composer.text
+}
+
+pub fn fold_set_composer(s: &mut Ui, text: &str, caret: usize) {
+    s.composer.text = text.to_owned();
+    s.composer.set_caret(caret);
+}
+
+pub fn fold_set_draft(s: &mut Ui, platform: Platform, room: &RoomId, text: &str) {
+    s.drafts.set(platform, room, text);
+}
+
+pub fn fold_set_draft_with_caret(
+    s: &mut Ui,
+    platform: Platform,
+    room: &RoomId,
+    text: &str,
+    caret: usize,
+) {
+    s.drafts.set_with_caret(platform, room, text, caret);
+}
+
+pub fn fold_set_chat_search_open(s: &mut Ui, open: bool) {
+    s.chat_search_open = open;
+}
+
+/// Item 20 smoke accessors: open Settings from Main (capturing the return
+/// context), leave via Back, and inspect the restored context.
+pub fn fold_open_settings(s: &mut Ui) {
+    crate::settings::open_settings(s);
+}
+
+pub fn fold_settings_back(s: &mut Ui) {
+    crate::settings::settings_back(s);
+}
+
+pub fn fold_on_settings(s: &Ui) -> bool {
+    s.screen == Screen::Settings
+}
+
+pub fn fold_screen(s: &Ui) -> Screen {
+    s.screen
+}
+
+/// Item 20 smoke: the username draft the Meta panel shows.
+pub fn fold_auth_username(s: &Ui) -> &str {
+    &s.auth_user.text
+}
+
+/// Item 20 smoke: set the username draft directly.
+pub fn fold_set_auth_username(s: &mut Ui, text: &str) {
+    s.auth_user.text = text.to_owned();
+}
+
+/// Item 20 smoke: tray/notification activation through the explicit route.
+pub fn fold_tray_activate(s: &mut Ui, platform: Platform, room: &RoomId) -> bool {
+    crate::tray::tray_activate(s, platform, room)
+}
+
+pub fn fold_next_unread_key(s: &Ui) -> Option<(Platform, RoomId)> {
+    crate::room_list::next_unread_row(s).map(|key| (key.platform, key.room))
+}
+
+/// Item 21 smoke accessor: the appearance knobs the visual-regression matrix
+/// drives directly (theme, text zoom, reduced motion) instead of clicking
+/// through the Settings surface.
+pub fn fold_set_appearance(
+    s: &mut Ui,
+    theme: ThemePreference,
+    text_zoom: u16,
+    reduce_motion: bool,
+) {
+    s.settings.theme = theme;
+    s.settings.text_zoom = text_zoom;
+    s.settings.reduce_motion = reduce_motion;
+}
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
 
@@ -119,7 +234,7 @@ const PENDING_CAPACITY: usize = 128;
 
 /// T-36 FIX: writer jobs held while the queue is full. Retried in FIFO order
 /// at the top of each frame; the UI never blocks and nothing is dropped.
-enum PendingJob {
+pub(crate) enum PendingJob {
     /// A message not yet queued; reduced once the writer takes it.
     Message(UnifiedMessage),
     /// A room record whose queue push failed; queued on retry.
@@ -139,12 +254,20 @@ enum PendingJob {
     },
     /// A status update whose queue push failed.
     Status(Platform, RoomId, MessageId, MessageStatus),
+    /// Item 9: a reaction change whose queue push failed; queued on retry.
+    Reaction {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
+    },
     /// A platform purge whose queue push failed.
     Purge(Platform),
 }
 
 /// The outcome of handing a writer job to the queue.
-enum JobPlaced {
+pub(crate) enum JobPlaced {
     /// The queue took it.
     Queued,
     /// Queue full, worker alive, overflow buffer has room: held for the next
@@ -187,6 +310,19 @@ impl PendingJob {
                 message_id,
                 status,
             },
+            PendingJob::Reaction {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            } => StoreJob::Reaction {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            },
             PendingJob::Purge(platform) => StoreJob::Purge(platform),
         }
     }
@@ -194,7 +330,7 @@ impl PendingJob {
 
 /// T-36 FIX: queue one writer job with bounded degradation: queued -> held
 /// for the next frame -> settled by the caller. Never blocks.
-fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
+pub(crate) fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
     if s.store_writer.as_ref().is_some_and(|writer| writer.push(build())) {
         return JobPlaced::Queued;
     }
@@ -206,6 +342,45 @@ fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
         return JobPlaced::Held;
     }
     JobPlaced::SyncNow
+}
+
+/// Item 9: persist one reaction change — queued behind the message jobs on
+/// the writer queue; a full queue holds it; a gone worker settles it
+/// synchronously. Same bounded-degradation path as every other job.
+pub(crate) fn queue_reaction(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    message_id: MessageId,
+    emoji: String,
+    present: bool,
+) {
+    match queue_job(s, || StoreJob::Reaction {
+        platform,
+        room_id: room_id.clone(),
+        message_id: message_id.clone(),
+        emoji: emoji.clone(),
+        present,
+    }) {
+        JobPlaced::Queued => {}
+        JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Reaction {
+            platform,
+            room_id,
+            message_id,
+            emoji,
+            present,
+        }),
+        JobPlaced::SyncNow => {
+            if let Some(store) = s.store.as_ref()
+                && let Err(error) =
+                    store.toggle_reaction(platform, &room_id, &message_id, &emoji, present)
+            {
+                let text = format!("store reaction write failed: {error}");
+                eprintln!("chatmux: {text}");
+                s.store_error = Some(text);
+            }
+        }
+    }
 }
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
@@ -249,9 +424,13 @@ pub struct Ui {
     pub(crate) auth_field_error: Option<(AuthField, &'static str)>,
     /// T-34: the (platform, state) whose first field already got focus.
     pub(crate) auth_focus_state: Option<(Platform, AuthState)>,
-    /// T-34: fingerprint of the sign-in surface. Any change zeroizes the
-    /// shared secret fields and re-masks them.
+    /// T-34: fingerprint of the sign-in surface (platform, filter, screen).
+    /// A platform/screen change zeroizes both fields; an auth-state change
+    /// alone keeps the username draft (Item 20, ig-error prefill).
     pub(crate) auth_context: Option<AuthContext>,
+    /// Item 20: the Main context Settings returns to (view + selection).
+    /// Back/Esc restore it verbatim and never call `open_room`.
+    pub(crate) settings_return: Option<(FoldView, Option<(Platform, RoomId)>)>,
     /// Latest Meta challenge/failure detail (`challenge:totp`,
     /// `rate_limited:60`, `unsupported`, ...), shown in the panel.
     pub(crate) auth_detail: Option<String>,
@@ -320,8 +499,15 @@ pub struct Ui {
     pub(crate) slack_auth_detail: Option<String>,
     pub(crate) active: Platform,
     pub(crate) selected: Option<(Platform, RoomId)>,
+    /// Item 17: Fold view (list vs expanded room) and its return anchor.
+    /// Starts at List; explicit activation only expands.
+    pub(crate) fold_view: FoldView,
+    pub(crate) fold_anchor: Option<FoldReturnAnchor>,
     /// Sidebar filter: `None` is the unified "All chats" inbox.
     pub(crate) filter: Option<Platform>,
+    /// Item 18: `All | Unread` segment over the unified list. `None` (All)
+    /// keeps the snapshot order; `Some(true)` narrows to visible-unread rooms.
+    pub(crate) unread_only: bool,
     /// Global search box and the page it last loaded.
     pub(crate) search: TextEdit,
     pub(crate) search_query: String,
@@ -404,8 +590,12 @@ pub struct Ui {
     /// T-29 review round 2: bounded index of otid -> invented ack id, waiting
     /// for the echo that carries the REAL server id.
     pub(crate) otid_index: VecDeque<(MessageId, MessageId)>,
-    /// T-46: collapsible sidebar width/open state for `rune_kit::shell::SplitView`.
+    /// T-46: collapsible sidebar width/open state (retained for compat;
+    /// Item 18's Fold shell drops the SplitView sidebar).
     pub(crate) sidebar_pane: PaneState,
+    /// Item 18: the search query came from the titlebar field; Escape then
+    /// returns to it filled instead of clearing on the first press.
+    pub(crate) search_via_titlebar: bool,
     /// T-46: stacked in-app toast notifications (`T-41`).
     pub(crate) toasts: ToastDeck,
     /// T-46: latest frame timestamp in seconds (passed to `ToastDeck::build`).
@@ -416,8 +606,6 @@ pub struct Ui {
     pub(crate) room_cursor: usize,
     /// T-46: message id whose quick-reaction picker is currently open.
     pub(crate) quick_react_for: Option<MessageId>,
-    /// T-46: local emoji reactions attached to messages in this session.
-    pub(crate) local_reactions: BTreeMap<MessageId, Vec<&'static str>>,
 }
 
 fn default_sidebar_pane() -> PaneState {
@@ -449,8 +637,9 @@ pub fn app_spec() -> AppSpec<Ui> {
 /// the whole book is written atomically to `drafts.json`.
 fn flush_drafts(s: &mut Ui, _tx: &mut Tx) {
     if let Some((platform, room_id)) = s.selected.clone() {
-        s.drafts
-            .set(platform, &room_id, s.composer.text.trim_end());
+        let text = s.composer.text.trim_end().to_owned();
+        let caret = s.composer.range().1.min(text.len());
+        s.drafts.set_with_caret(platform, &room_id, &text, caret);
     }
     let path = s.data_dir.join("drafts.json");
     if let Err(error) = s.drafts.save(&path) {
@@ -521,6 +710,9 @@ pub fn headless_spec_for(screen: Screen) -> AppSpec<Ui> {
 /// T-29 adds the composer states: a multiline draft, the reply-to preview,
 /// the Sending/Failed+Retry send rows, and an attachment chip.
 /// T-31 adds the media lightbox snapshot.
+/// Item 21 adds the Fold surfaces: the unread inbox, the in-place expanded
+/// conversation (whose seed ends on the two unsettled sends), the See-all
+/// state, the active global search, and the four provider sign-in flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapScreen {
     Main,
@@ -536,6 +728,15 @@ pub enum SnapScreen {
     SendStates,
     Attachment,
     Lightbox,
+    InboxUnread,
+    FoldConversation,
+    FoldSeeAll,
+    SearchActive,
+    TgPhone,
+    TgTwoFactor,
+    WaQr,
+    SlackOauth,
+    MetaCookies,
 }
 
 pub fn headless_spec_for_snap(snap: SnapScreen) -> AppSpec<Ui> {
@@ -568,6 +769,18 @@ fn snap_init(snap: SnapScreen) -> fn() -> Ui {
         SnapScreen::ComposerReply => headless_composer_reply_init,
         SnapScreen::Attachment => headless_attachment_init,
         SnapScreen::Lightbox => headless_lightbox_init,
+        // Item 21: the expanded conversation and the send-state snapshot are
+        // the same surface — the demo seed ends the room on its two unsettled
+        // sends, so the stick-bottom history renders them on screen.
+        SnapScreen::FoldConversation | SnapScreen::SendStates => headless_conversation_init,
+        SnapScreen::InboxUnread => headless_inbox_unread_init,
+        SnapScreen::FoldSeeAll => headless_fold_see_all_init,
+        SnapScreen::SearchActive => headless_search_active_init,
+        SnapScreen::TgPhone => headless_tg_phone_init,
+        SnapScreen::TgTwoFactor => headless_tg_2fa_init,
+        SnapScreen::WaQr => headless_wa_qr_init,
+        SnapScreen::SlackOauth => headless_slack_oauth_init,
+        SnapScreen::MetaCookies => headless_meta_cookies_init,
         _ => headless_init,
     }
 }
@@ -586,6 +799,80 @@ fn headless_ig_2fa_init() -> Ui {
 
 fn headless_msg_init() -> Ui {
     headless_snap_init(SnapScreen::MsgSignIn)
+}
+
+fn headless_tg_phone_init() -> Ui {
+    headless_snap_init(SnapScreen::TgPhone)
+}
+
+fn headless_tg_2fa_init() -> Ui {
+    headless_snap_init(SnapScreen::TgTwoFactor)
+}
+
+fn headless_wa_qr_init() -> Ui {
+    headless_snap_init(SnapScreen::WaQr)
+}
+
+fn headless_slack_oauth_init() -> Ui {
+    headless_snap_init(SnapScreen::SlackOauth)
+}
+
+fn headless_meta_cookies_init() -> Ui {
+    headless_snap_init(SnapScreen::MetaCookies)
+}
+
+/// Item 21: the unified inbox narrowed to visible-unread rooms (the Unread
+/// segment). The seeded List view otherwise; the read tg-team drops out.
+fn headless_inbox_unread_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.unread_only = true;
+    ui
+}
+
+/// Item 21: the in-place expanded conversation on the seeded room. The demo
+/// seed ends that room on its two unsettled sends (Sending, Failed+Retry), so
+/// the stick-bottom history renders them on screen at every viewport.
+fn headless_conversation_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.fold_view = FoldView::Expanded;
+    ui
+}
+
+/// Item 21: the See-all-chats state — every other room read, so the named
+/// Next row gives way to "See all chats".
+fn headless_fold_see_all_init() -> Ui {
+    let mut ui = headless_conversation_init();
+    let others: Vec<(Platform, RoomId)> = ui
+        .app
+        .rooms()
+        .map(|room| (room.platform, room.id.clone()))
+        .collect();
+    for (platform, room_id) in others {
+        ui.app.reduce(AppAction::RoomOpened { platform, room_id });
+    }
+    ui
+}
+
+/// Item 21: the active global search — the query, its two seeded result rows
+/// (a message hit and a file hit from the same room) and the list replaced by
+/// the results surface.
+fn headless_search_active_init() -> Ui {
+    let mut ui = headless_init();
+    ui.screen = Screen::Main;
+    ui.fold_view = FoldView::List;
+    ui.search_query = String::from("checklist");
+    ui.search.text = String::from("checklist");
+    ui.search_done = true;
+    if let Some(state) = ui.app.room(Platform::Telegram, &RoomId::new("tg-team")) {
+        for hit_id in ["demo-tg-team-3", "demo-tg-team-4"] {
+            if let Some(hit) = state.messages().find(|msg| msg.id().as_str() == hit_id) {
+                ui.search_hits.push(hit.clone());
+            }
+        }
+    }
+    ui
 }
 
 fn headless_large_unread_init() -> Ui {
@@ -675,33 +962,50 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
     {
         ui.screen = Screen::Main;
         match snap {
-            SnapScreen::IgSignIn => set_meta_snap(
+            SnapScreen::IgSignIn => set_auth_snap(
                 &mut ui,
                 Platform::Instagram,
                 AuthState::WaitingForUsername,
                 None,
             ),
             SnapScreen::IgError => {
-                set_meta_snap(
-                    &mut ui,
-                    Platform::Instagram,
-                    AuthState::Error,
-                    Some("wrong_password"),
-                );
+                set_auth_snap(&mut ui, Platform::Instagram, AuthState::Error, Some("wrong_password"));
                 ui.auth_user.text = String::from("ada@example.com");
             }
-            SnapScreen::IgTwoFactor => set_meta_snap(
+            SnapScreen::IgTwoFactor => set_auth_snap(
                 &mut ui,
                 Platform::Instagram,
                 AuthState::WaitingForCode,
                 Some("challenge:totp"),
             ),
-            SnapScreen::MsgSignIn => set_meta_snap(
+            SnapScreen::MsgSignIn => set_auth_snap(
                 &mut ui,
                 Platform::Messenger,
                 AuthState::WaitingForUsername,
                 None,
             ),
+            // Item 21: the provider sign-in flows, each on its real phase.
+            SnapScreen::TgPhone => {
+                set_auth_snap(&mut ui, Platform::Telegram, AuthState::WaitingForPhone, None);
+            }
+            SnapScreen::TgTwoFactor => {
+                set_auth_snap(&mut ui, Platform::Telegram, AuthState::WaitingForPassword, None);
+            }
+            SnapScreen::WaQr => {
+                set_auth_snap(&mut ui, Platform::WhatsApp, AuthState::WaitingForQr, None);
+                // The QR payload rides AuthChanged.detail through `poll`, which
+                // a snap never runs: seed the on-screen code directly.
+                ui.wa_qr = Some(String::from("8@ChatMux-demo-pairing"));
+            }
+            SnapScreen::SlackOauth => {
+                set_auth_snap(&mut ui, Platform::Slack, AuthState::Disconnected, None);
+            }
+            SnapScreen::MetaCookies => {
+                // The cookie phase is its own auth state: `meta_auth_area`
+                // shows the cookie shell (and the password toggle back) only
+                // under WaitingForCookies, or Error with the mode flipped.
+                set_auth_snap(&mut ui, Platform::Instagram, AuthState::WaitingForCookies, None);
+            }
             SnapScreen::LargeUnread => {
                 let room_id = RoomId::new("tg-news");
                 ui.app.reduce(ProviderEvent::RoomUpserted {
@@ -726,7 +1030,7 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
                 ui.filter = None;
             }
             SnapScreen::Main | SnapScreen::Welcome | SnapScreen::Settings => {}
-            // The composer snaps build their own state above.
+            // The other snaps build their own state above.
             _ => {}
         }
     }
@@ -735,10 +1039,13 @@ fn headless_snap_init(snap: SnapScreen) -> Ui {
 }
 
 #[cfg(debug_assertions)]
-fn set_meta_snap(ui: &mut Ui, platform: Platform, state: AuthState, detail: Option<&str>) {
+fn set_auth_snap(ui: &mut Ui, platform: Platform, state: AuthState, detail: Option<&str>) {
     ui.active = platform;
     ui.selected = None;
     ui.filter = Some(platform);
+    // Item 21: the sign-in panel mounts inside the Expanded conversation (the
+    // Fold `chat_area`); a List snap would show the room list instead.
+    ui.fold_view = FoldView::Expanded;
     ui.auth_detail = detail.map(str::to_owned);
     ui.app.reduce(ProviderEvent::AuthChanged {
         platform,
@@ -800,6 +1107,7 @@ fn headless_init() -> Ui {
         auth_field_error: None,
         auth_focus_state: None,
         auth_context: None,
+        settings_return: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events,
@@ -837,7 +1145,10 @@ fn headless_init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected,
+        fold_view: FoldView::List,
+        fold_anchor: None,
         filter: None,
+        unread_only: false,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
@@ -879,12 +1190,12 @@ fn headless_init() -> Ui {
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
         sidebar_pane: default_sidebar_pane(),
+        search_via_titlebar: false,
         toasts: ToastDeck::new(),
         toast_now: 0.0,
         unread_pop: BTreeMap::new(),
         room_cursor: 0,
         quick_react_for: None,
-        local_reactions: BTreeMap::new(),
     }
 }
 
@@ -1119,6 +1430,43 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                                     .advance_status(platform, &room_id, &message_id, status)
                             {
                                 let text = format!("store status update failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Reaction {
+                    platform,
+                    room_id,
+                    message_id,
+                    emoji,
+                    present,
+                } => {
+                    match queue_job(s, || StoreJob::Reaction {
+                        platform,
+                        room_id: room_id.clone(),
+                        message_id: message_id.clone(),
+                        emoji: emoji.clone(),
+                        present,
+                    }) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Reaction {
+                                platform,
+                                room_id,
+                                message_id,
+                                emoji,
+                                present,
+                            });
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) =
+                                    store.toggle_reaction(platform, &room_id, &message_id, &emoji, present)
+                            {
+                                let text = format!("store reaction write failed: {error}");
                                 eprintln!("chatmux: {text}");
                                 s.store_error = Some(text);
                             }
@@ -1419,6 +1767,26 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                 s.history_wanted = Some(key);
             }
         }
+        // Item 9: a remote reaction change persists to SQLite even when the
+        // row sits outside the RAM window: a writer job, ordered behind the
+        // message jobs on the same queue.
+        if let ProviderEvent::ReactionChanged {
+            platform,
+            room_id,
+            message_id,
+            emoji,
+            present,
+        } = &event
+        {
+            queue_reaction(
+                s,
+                *platform,
+                room_id.clone(),
+                message_id.clone(),
+                emoji.clone(),
+                *present,
+            );
+        }
         // A connect (re)sets the live watermark: pre-connect sync is backfill.
         if let ProviderEvent::AuthChanged {
             platform,
@@ -1455,6 +1823,10 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                     // A saved session may connect right after launch.
                     if s.screen == Screen::Welcome {
                         s.screen = Screen::Main;
+                        // Item 20: straight into Chats, never an expanded room.
+                        if welcome_land_view(s.fold_view == FoldView::Expanded) {
+                            s.fold_view = FoldView::List;
+                        }
                     }
                     if !s.settings.welcome_done {
                         s.settings.welcome_done = true;
@@ -1477,6 +1849,8 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         {
             s.auth_detail = detail.clone();
             // The password, code and cookie text never stay in UI state.
+            // The username draft is kept (Item 20): a failed attempt on the
+            // same platform stays editable instead of zeroizing the prefill.
             clear_auth_secrets(s);
             if *state == AuthState::Connected {
                 s.auth_cookie_mode = false;
@@ -1753,6 +2127,7 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
         {
             s.inbox_cache = Some(InboxCache {
                 filter: s.filter,
+                unread_only: s.unread_only,
                 due: Instant::now() + UNREAD_PUBLISH_INTERVAL,
                 entries: inbox_entries(s),
             });
@@ -2160,6 +2535,7 @@ fn init() -> Ui {
         auth_field_error: None,
         auth_focus_state: None,
         auth_context: None,
+        settings_return: None,
         auth_detail: None,
         meta_cooldown: BTreeMap::new(),
         events: event_rx,
@@ -2197,7 +2573,10 @@ fn init() -> Ui {
         slack_auth_detail: None,
         active: Platform::Telegram,
         selected: None,
+        fold_view: FoldView::List,
+        fold_anchor: None,
         filter: None,
+        unread_only: false,
         search: TextEdit::new(""),
         search_query: String::new(),
         search_hits: Vec::new(),
@@ -2239,12 +2618,12 @@ fn init() -> Ui {
         echo_holds: EchoHolds::default(),
         otid_index: VecDeque::new(),
         sidebar_pane: default_sidebar_pane(),
+        search_via_titlebar: false,
         toasts: ToastDeck::new(),
         toast_now: 0.0,
         unread_pop: BTreeMap::new(),
         room_cursor: 0,
         quick_react_for: None,
-        local_reactions: BTreeMap::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -2291,6 +2670,7 @@ pub(crate) fn held_job_platform(job: &PendingJob) -> Platform {
         PendingJob::Contact { platform, .. } => *platform,
         PendingJob::Avatar { platform, .. } => *platform,
         PendingJob::Status(platform, ..) => *platform,
+        PendingJob::Reaction { platform, .. } => *platform,
         PendingJob::Purge(platform) => *platform,
     }
 }

@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::auth::{can_send, next_auth};
 use crate::avatar::AvatarRef;
 use crate::event::{AppAction, AuthState, HistoryShift, ProviderEvent, SyncPhase};
-use crate::model::{MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage};
+use crate::model::{
+    MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage, apply_reaction,
+};
 use crate::provider::ConnectedToken;
 use crate::store::RoomRecord;
 
@@ -973,6 +975,7 @@ impl RoomState {
                         key.0,
                         message.sender_name().map(str::to_owned),
                         message.sender_id().cloned(),
+                        message.reactions().to_vec(),
                     );
                 }
                 // L1: the incoming status is only offered to the monotonic
@@ -1090,6 +1093,7 @@ impl RoomState {
                     key.0,
                     message.sender_name().map(str::to_owned),
                     message.sender_id().cloned(),
+                    message.reactions().to_vec(),
                 );
                 existing.replace_status(message.status());
             }
@@ -1148,6 +1152,22 @@ impl RoomState {
         if accepts {
             self.snapshot_watermark = Some(snapshot_ts);
         }
+    }
+
+    /// Item 9: one room's reaction mutation. The row's set goes through the
+    /// pure `apply_reaction` rule (the laws' mirror), so add/toggle/remove,
+    /// dedup and remote-sync merge are one rule everywhere. Returns whether a
+    /// row changed; an id outside the RAM window changes nothing here — the
+    /// store job carries it to SQLite.
+    pub(crate) fn apply_reaction(&mut self, id: &MessageId, emoji: &str, present: bool) -> bool {
+        let Some(timestamp) = self.index.get(id).copied() else {
+            return false;
+        };
+        let Some(message) = self.messages.get_mut(&(timestamp, id.clone())) else {
+            return false;
+        };
+        message.set_reactions(apply_reaction(message.reactions(), emoji, present));
+        true
     }
 
     fn is_newer_than_watermark(&self, key: &(i64, MessageId)) -> bool {
@@ -1339,9 +1359,9 @@ impl AppState {
     /// The single mutation entry point. Pure: no I/O, no time reads, no
     /// randomness, so the same input stream always yields the same state.
     ///
-    /// Returns `true` only when a message was a first delivery; a redelivery or
-    /// status/typing/auth action returns `false`. Callers that ignore it are
-    /// unaffected.
+    /// Returns `true` when a message was a first delivery or a reaction event
+    /// changed a row; a redelivery or status/typing/auth action returns
+    /// `false`. Callers that ignore it are unaffected.
     pub fn reduce(&mut self, action: impl Into<AppAction>) -> bool {
         match action.into() {
             // L3/L5: opening a room clears only that platform's unread badge.
@@ -1473,6 +1493,21 @@ impl AppState {
                 }
                 false
             }
+            // Item 9: the user's picker moves one emoji in/out of the row's
+            // set through the same pure rule as a remote sync event.
+            AppAction::ReactionChanged {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.apply_reaction(&message_id, &emoji, present)
+                } else {
+                    false
+                }
+            }
             AppAction::Provider(event) => self.reduce_event(event),
         }
     }
@@ -1550,6 +1585,21 @@ impl AppState {
                 false
             }
             ProviderEvent::Notice { .. } => false,
+            // Item 9: a remote reaction change moves one emoji in/out of the
+            // row's set through the same pure rule as the UI's picker.
+            ProviderEvent::ReactionChanged {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            } => {
+                if let Some(room) = self.room_states.get_mut(&(platform, room_id)) {
+                    room.apply_reaction(&message_id, &emoji, present)
+                } else {
+                    false
+                }
+            }
             // T-25: a dialog snapshot applies its server unread once and records
             // the last-message watermark. A newer snapshot replaces the count;
             // an older one is ignored, so a re-run of paging cannot lower it.

@@ -352,7 +352,7 @@ fn controls(s: &Demo, kit: &Kit, r: &Roles, motion: &Motion) -> El {
                 .center_y()
                 .child(Icon::Copy.element(14.0, r.text_muted))
                 .child(
-                    text("copy — the action bar's fourth glyph")
+                    text("copy — an action bar glyph")
                         .font(kit.ty.text_xsmall)
                         .color(kit.c.text_muted),
                 ),

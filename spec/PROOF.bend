@@ -1940,6 +1940,15 @@ def Laws.whatsapp_backend_stored_sidecar():
 def Laws.whatsapp_backend_default_native(raw):
   {==}
 
+def Laws.settings_backend_switch_writes_stored(env, stored, picked):
+  {==}
+
+def Laws.settings_backend_switch_follows_at_restart(picked):
+  {==}
+
+def Laws.settings_backend_switch_env_beats(picked):
+  {==}
+
 def Laws.wa_native_session_reuses():
   {==}
 
@@ -1984,4 +1993,335 @@ def Laws.lightbox_next_advances():
   {==}
 
 def Laws.lightbox_next_stops_at_end():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Item 9: message emoji reactions
+# ---------------------------------------------------------------------------
+
+def Laws.reaction_add_absent_adds():
+  {==}
+
+def Laws.reaction_add_dedups():
+  {==}
+
+def Laws.reaction_add_idempotent():
+  {==}
+
+def Laws.reaction_remove_removes():
+  {==}
+
+def Laws.reaction_remove_idempotent():
+  {==}
+
+def Laws.reaction_sync_last_write_wins():
+  {==}
+
+def Laws.reaction_toggle_picks_absent():
+  {==}
+
+def Laws.reaction_toggle_clears_present():
+  {==}
+
+def Laws.reaction_failure_rolls_back():
+# Telegram archived chats sync (folder 1)
+# ---------------------------------------------------------------------------
+
+def Laws.archive_pass_always_archives():
+  {==}
+
+def Laws.main_folder_archived_by_folder_id():
+  {==}
+
+def Laws.main_folder_plain_not_archived():
+  {==}
+
+def Laws.archive_pager_short_page_ends():
+  {==}
+
+def Laws.archive_pager_full_page_needs_anchor():
+  {==}
+
+def Laws.archive_pager_full_page_with_anchor_continues():
+# Item 8: Slack external uploads + stale Socket Mode failure signals.
+def Laws.slack_stale_failure_dropped():
+  {==}
+
+def Laws.slack_live_failure_kept():
+  {==}
+
+def Laws.slack_message_always_kept():
+# ---------------------------------------------------------------------------
+# Item 17: Fold navigation, return anchor, and Next-Unread
+# ---------------------------------------------------------------------------
+
+def Laws.fold_open_expands(curr, room):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_search_open_expands(curr, room):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_back_collapses(room):
+  {==}
+
+def Laws.fold_back_in_list_stays():
+  {==}
+
+def Laws.fold_timer_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_receipt_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_incoming_never_advances(curr):
+  match curr:
+    case Laws.FoldList{}:
+      {==}
+    case Laws.FoldExpanded{r}:
+      {==}
+
+def Laws.fold_collapse_keeps_anchor(state):
+  match state:
+    case Laws.MkFoldState{view, anchor}:
+      match view:
+        case Laws.FoldList{}:
+          {==}
+        case Laws.FoldExpanded{r}:
+          {==}
+
+def Laws.fold_anchor_round_trip():
+  {==}
+
+def Laws.fold_collapse_in_list_keeps_anchor(anchor):
+  {==}
+
+def Laws.fold_same_name_distinct_keys():
+  {==}
+
+def Laws.fold_same_key_matches():
+  {==}
+
+def Laws.fold_same_name_same_room_other_platform():
+  {==}
+
+def Laws.fold_muted_never_next():
+  {==}
+
+def Laws.fold_archived_never_next():
+  {==}
+
+def Laws.fold_read_never_next():
+  {==}
+
+def Laws.fold_open_room_skipped():
+  {==}
+
+def Laws.fold_only_unread_is_open_room():
+  {==}
+
+def Laws.fold_last_unread_next():
+  {==}
+
+def Laws.fold_first_eligible_wins():
+  {==}
+
+def Laws.fold_simultaneous_arrivals_ordered():
+  {==}
+
+def Laws.fold_no_next_during_search():
+  {==}
+
+def Laws.fold_next_activation_matches():
+  {==}
+
+def Laws.fold_next_activation_stale():
+  {==}
+
+def Laws.fold_next_activation_vanished():
+  {==}
+
+def Laws.fold_next_activation_ineligible():
+  {==}
+
+def Laws.fold_next_activation_search_bound():
+  {==}
+
+def Laws.fold_restore_empty():
+  {==}
+
+def Laws.fold_restore_keeps_room():
+  {==}
+
+def Laws.fold_open_clears_opened():
+  {==}
+
+def Laws.fold_open_leaves_other():
+  {==}
+
+def Laws.fold_preview_never_clears():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Item 18: Fold shell — unread filter, search Escape return, column cap
+# ---------------------------------------------------------------------------
+
+def Laws.fold_unread_keeps_unread_room():
+  {==}
+
+def Laws.fold_unread_drops_read_room():
+  {==}
+
+def Laws.fold_unread_drops_muted_room():
+  {==}
+
+def Laws.fold_unread_drops_archived_room():
+  {==}
+
+def Laws.fold_all_keeps_every_room(count, muted, archived):
+  {==}
+
+def Laws.fold_filter_keeps_order():
+  {==}
+
+def Laws.fold_escape_first_returns_query():
+  {==}
+
+def Laws.fold_escape_second_clears():
+  {==}
+
+def Laws.fold_escape_third_folds():
+  {==}
+
+def Laws.fold_escape_idle_none():
+  {==}
+
+def Laws.fold_column_capped_880():
+  {==}
+
+def Laws.fold_window_min_900x600():
+  {==}
+
+def Laws.draft_caret_restores_saved():
+  {==}
+
+def Laws.draft_caret_clamps_past_end():
+  {==}
+
+def Laws.draft_caret_none_is_end():
+  {==}
+
+def Laws.draft_caret_none_empty_is_zero():
+  {==}
+
+def Laws.fold_next_row_named_when_next():
+  {==}
+
+def Laws.fold_next_row_see_all_when_empty():
+  {==}
+
+def Laws.fold_next_row_hidden_during_search():
+  {==}
+
+def Laws.fold_next_row_hidden_in_list():
+  {==}
+
+def Laws.fold_escape_zoom_fit_first():
+  {==}
+
+def Laws.fold_escape_lightbox_close():
+  {==}
+
+def Laws.fold_escape_overlay_third():
+  {==}
+
+def Laws.fold_escape_chat_search_fourth():
+  {==}
+
+def Laws.fold_escape_return_query_fifth():
+  {==}
+
+def Laws.fold_escape_fold_sixth():
+  {==}
+
+def Laws.fold_escape_clear_query_seventh():
+  {==}
+
+def Laws.fold_escape_ladder_idle_none():
+  {==}
+
+def Laws.fold_caption_above_zoom_bar():
+  {==}
+
+def Laws.fold_identity_bar_72():
+  {==}
+
+def Laws.fold_composer_74():
+  {==}
+
+def Laws.fold_next_row_68():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Item 20: welcome, Settings return, auth username, slider thumb, tray route
+# ---------------------------------------------------------------------------
+
+def Laws.welcome_card_max_560():
+  {==}
+
+def Laws.welcome_cta_uniform():
+  {==}
+
+def Laws.welcome_lands_in_chats():
+  {==}
+
+def Laws.welcome_never_lands_expanded():
+  {==}
+
+def Laws.settings_back_returns():
+  {==}
+
+def Laws.settings_esc_returns():
+  {==}
+
+def Laws.settings_return_keeps_view(c):
+  {==}
+
+def Laws.settings_return_never_opens(c):
+  {==}
+
+def Laws.account_sign_in_when_disconnected():
+  {==}
+
+def Laws.account_sign_out_when_connected():
+  {==}
+
+def Laws.auth_username_kept():
+  {==}
+
+def Laws.auth_username_cleared():
+  {==}
+
+def Laws.media_slider_thumb_circle():
+  {==}
+
+def Laws.tray_route_opens():
+  {==}
+
+def Laws.tray_route_no_room():
   {==}

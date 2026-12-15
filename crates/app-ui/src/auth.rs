@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use chat_core::{
-    AppAction, AppState, AuthInput, AuthState, Platform, ProviderEvent, WhatsAppBackend,
-    relink_clears_local, relink_next_auth, relink_notifies_removal,
+    AppAction, AppState, AuthInput, AuthState, FoldView, Platform, ProviderEvent,
+    WhatsAppBackend, auth_username_kept, relink_clears_local, relink_next_auth,
+    relink_notifies_removal, welcome_land_view, welcome_panel_widths,
 };
 use provider_sidecar::{
     InstagramProvider, MessengerProvider, SidecarConfig, WhatsAppProvider,
@@ -18,7 +19,7 @@ use provider_whatsapp::{
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::tok::{radius, space};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
-use rune_kit::Spinner;
+use rune_kit::Loader;
 use rune_kit::shell::Page;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -43,8 +44,9 @@ pub(crate) enum AuthField {
     Cookies,
 }
 
-/// T-34: everything that identifies the sign-in surface. A change clears the
-/// shared secret fields and re-masks them.
+/// T-34: everything that identifies the sign-in surface. A platform or
+/// screen change clears the shared fields and re-masks them; an auth-state
+/// change alone keeps the username draft (Item 20).
 pub(crate) type AuthContext = (Platform, Option<Platform>, Screen, AuthState);
 
 /// The Welcome screen starts only on a fresh install with nothing connected.
@@ -59,6 +61,8 @@ pub(crate) fn welcome_start(welcome_done: bool, connected: bool) -> bool {
 
 pub(crate) fn welcome_view(_s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
     let c = &theme.kit.c;
+    // Item 20: 560pt card cap, one uniform CTA width for every sign-in row.
+    let (card_max, cta_width) = welcome_panel_widths();
     let mut list = col().key("welcome-list").w_full().gap(8.0);
     for platform in ALL_PLATFORMS {
         let action = sign_in_action_label(platform);
@@ -105,9 +109,10 @@ pub(crate) fn welcome_view(_s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
                         ),
                 )
                 .child(
-                    controls::button(&theme.kit, Kind::Primary, action, Size::Sm)
+                    controls::button(&theme.kit, Kind::Primary, action, Size::Md)
                         .on_press(move |s: &mut Ui| begin_sign_in(s, platform))
                         .build(&theme.kit)
+                        .w(cta_width)
                         .key(format!("welcome-signin-{}", platform.as_str())),
                 ),
         );
@@ -116,7 +121,7 @@ pub(crate) fn welcome_view(_s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
     let card = col()
         .key("welcome-card")
         .w_full()
-        .max_w(640.0)
+        .max_w(card_max)
         .padding(24.0)
         .gap(16.0)
         .radius(theme.kit.radius.lg)
@@ -147,7 +152,7 @@ pub(crate) fn welcome_view(_s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
                 .child(
                     controls::button(&theme.kit, Kind::Secondary, "Settings", Size::Md)
                         .icon(Icon::Settings.glyph())
-                        .on_press(|s: &mut Ui| s.screen = Screen::Settings)
+                        .on_press(|s: &mut Ui| crate::settings::open_settings(s))
                         .build(&theme.kit)
                         .key("welcome-settings"),
                 )
@@ -226,6 +231,11 @@ pub(crate) fn begin_sign_in(s: &mut Ui, platform: Platform) {
     s.screen = Screen::Main;
     s.active = platform;
     s.selected = None;
+    // Item 20: one sign-in lands directly in Chats (List) — sync progress and
+    // the empty state live there; there is no second onboarding checklist.
+    if welcome_land_view(s.fold_view == FoldView::Expanded) {
+        s.fold_view = FoldView::List;
+    }
     match platform {
         Platform::Telegram => {}
         Platform::WhatsApp => ensure_whatsapp(s),
@@ -302,6 +312,7 @@ pub(crate) fn sign_out_platform(s: &mut Ui, platform: Platform) {
 
 /// One press restores a platform whose sync or auth reported an error. Each
 /// provider is restarted through its own path; nothing is faked.
+#[allow(dead_code)]
 fn retry_platform(s: &mut Ui, platform: Platform) {
     s.auth_error = None;
     s.slack_auth_detail = None;
@@ -343,6 +354,7 @@ fn retry_platform(s: &mut Ui, platform: Platform) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn retry_button(platform: Platform, theme: &AppTheme) -> El {
     controls::button(&theme.kit, Kind::Secondary, "Retry", Size::Sm)
         .icon(Icon::Retry.glyph())
@@ -354,6 +366,7 @@ pub(crate) fn retry_button(platform: Platform, theme: &AppTheme) -> El {
 /// T-33: one press logs the WhatsApp device out cleanly, deletes the local
 /// session and shows a fresh QR. WhatsApp only sends history right after
 /// linking, so this is the only way to import it after a missed sync.
+#[allow(dead_code)]
 fn relink_whatsapp(s: &mut Ui) {
     let had_device = s.app.auth_state(Platform::WhatsApp) == AuthState::Connected;
     let had_handle = match s.wa_backend {
@@ -403,6 +416,7 @@ fn relink_whatsapp(s: &mut Ui) {
     });
 }
 
+#[allow(dead_code)]
 pub(crate) fn relink_button(theme: &AppTheme) -> El {
     controls::button(&theme.kit, Kind::Secondary, "Re-link", Size::Sm)
         .icon(Icon::Retry.glyph())
@@ -428,15 +442,31 @@ fn auth_secret_cleared(old: AuthContext, new: AuthContext) -> bool {
     old != new
 }
 
-/// Zeroize both text models and drop the reveal state. Called on every sign-in
-/// context change and after every submit.
+/// Item 20: the Meta username survives an auth-state change on the same
+/// platform and screen (the ig-error prefill); only a platform or screen
+/// switch clears it. The password/code/cookie drafts always clear. The
+/// `auth_username_*` laws are tagged on the chat-core mirror.
+fn auth_username_cleared(old: AuthContext, new: AuthContext) -> bool {
+    let same_platform = old.0 == new.0 && old.1 == new.1;
+    let same_screen = old.2 == new.2;
+    !auth_username_kept(same_platform, same_screen)
+}
+
+/// Zeroize the password/code/cookie draft and drop the reveal state. Called
+/// on every sign-in context change and after every submit. The username
+/// draft is not a secret (Item 20): it is cleared only by
+/// [`clear_auth_username`] on a platform/screen switch.
 pub(crate) fn clear_auth_secrets(s: &mut Ui) {
     s.auth_input.text.zeroize();
     s.auth_input.set_caret(0);
-    s.auth_user.text.zeroize();
-    s.auth_user.set_caret(0);
     s.auth_reveal_password = false;
     s.auth_field_error = None;
+}
+
+/// Zeroize the username draft too. Only a platform/screen switch does this.
+pub(crate) fn clear_auth_username(s: &mut Ui) {
+    s.auth_user.text.zeroize();
+    s.auth_user.set_caret(0);
 }
 
 pub(crate) fn sync_auth_context(s: &mut Ui) {
@@ -446,11 +476,15 @@ pub(crate) fn sync_auth_context(s: &mut Ui) {
         s.screen,
         s.app.auth_state(s.active),
     );
-    let cleared = s
-        .auth_context
-        .is_none_or(|old| auth_secret_cleared(old, current));
+    let previous = s.auth_context;
+    let cleared = previous.is_none_or(|old| auth_secret_cleared(old, current));
     if cleared {
         clear_auth_secrets(s);
+        // Item 20: the username draft is zeroized only on a platform/screen
+        // switch, never on an auth-state change alone (ig-error prefill).
+        if previous.is_some_and(|old| auth_username_cleared(old, current)) {
+            clear_auth_username(s);
+        }
     }
     s.auth_context = Some(current);
 }
@@ -938,7 +972,7 @@ pub(crate) fn whatsapp_auth_area(s: &Ui, theme: &AppTheme) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(Spinner::new().size(14.0).color(c.icon_muted).build(&theme.kit))
+                .child(Loader::new().size(14.0).color(c.icon_muted).build(&theme.kit))
                 .child(
                     text("Fetching QR code...")
                         .font(theme.kit.ty.small)
@@ -1042,7 +1076,8 @@ fn platform_mark(platform: Platform, theme: &AppTheme) -> El {
 }
 
 fn spinner(theme: &AppTheme) -> El {
-    Spinner::new()
+    // Item 18: busy states use Loader, not the dot-matrix Spinner.
+    Loader::new()
         .size(14.0)
         .color(theme.kit.c.icon_muted)
         .build(&theme.kit)
@@ -1424,6 +1459,7 @@ fn meta_toggle_button(label: &'static str, theme: &AppTheme) -> El {
                 s.auth_cookie_mode = !s.auth_cookie_mode;
                 s.auth_detail = None;
                 clear_auth_secrets(s);
+                clear_auth_username(s);
             })
             .build(&theme.kit)
             .key("meta-auth-toggle"),
@@ -1772,7 +1808,8 @@ fn submit_auth(s: &mut Ui) {
             send_auth_error(s, platform, &error.to_string());
         }
         body.zeroize();
-        // T-34: a submitted secret never stays in UI state.
+        // T-34: a submitted secret never stays in UI state. The username
+        // draft is kept (Item 20) so a failed attempt stays editable.
         clear_auth_secrets(s);
         s.auth_detail = None;
         return;
