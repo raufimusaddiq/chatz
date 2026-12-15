@@ -392,10 +392,31 @@ pub enum SlackCommand {
     MarkRead {
         room: RoomId,
     },
+    /// Item 9: set or clear one emoji reaction on one message.
+    SetReaction {
+        room: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
+    },
     /// Start the one-click OAuth flow (system browser + loopback listener).
     SignIn,
     /// Forget the stored OAuth tokens and disconnect.
     SignOut,
+}
+
+/// Item 9: one inbound signal from the transport — a message, or a remote
+/// reaction change (`reaction_added` / `reaction_removed`). The session loop
+/// turns each into its `ProviderEvent`.
+#[derive(Debug, Clone)]
+pub enum SlackInbound {
+    Message(UnifiedMessage),
+    Reaction {
+        room: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
+    },
 }
 
 /// Late-bound `MediaFetcher` populated once the Slack OAuth/bot token connects.
@@ -555,6 +576,32 @@ impl ChatProvider for SlackProvider {
             .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))?;
         Ok(req_id)
     }
+
+    /// Item 9: Slack reactions are first-class (`reactions.add` /
+    /// `reactions.remove`, `reaction_added` / `reaction_removed` events).
+    const SUPPORTS_REACTIONS: bool = true;
+
+    fn set_reaction(
+        &self,
+        token: &ConnectedToken<'_, Self::Platform>,
+        room: &RoomId,
+        message_id: &MessageId,
+        _sender: Option<&RoomId>,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), CoreError> {
+        if token.platform() != Platform::Slack {
+            return Err(CoreError::NotConnected(token.platform()));
+        }
+        self.commands
+            .try_send(SlackCommand::SetReaction {
+                room: room.clone(),
+                message_id: message_id.clone(),
+                emoji: emoji.to_owned(),
+                present,
+            })
+            .map_err(|_| CoreError::Provider(String::from("slack command queue is full")))
+    }
 }
 
 fn next_req_id() -> MessageId {
@@ -585,7 +632,15 @@ pub trait SlackTransport {
     ) -> Result<UnifiedMessage, SlackError>;
     /// T-29: upload and send one file as a Slack file message.
     async fn send_file(&mut self, room: &RoomId, path: &Path) -> Result<UnifiedMessage, SlackError>;
-    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError>;
+    async fn next_message(&mut self) -> Result<Option<SlackInbound>, SlackError>;
+    /// Item 9: set or clear one emoji reaction (reactions.add / reactions.remove).
+    async fn set_reaction(
+        &mut self,
+        room: &RoomId,
+        message_id: &MessageId,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), SlackError>;
 
     async fn mark_read(&mut self, _room: &RoomId) -> Result<(), SlackError> {
         Ok(())
@@ -909,6 +964,19 @@ pub async fn run_with<T: SlackTransport>(
             Step::Command(Some(SlackCommand::MarkRead { room })) => {
                 let _ = transport.mark_read(&room).await;
             }
+            Step::Command(Some(SlackCommand::SetReaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            })) => {
+                // A failed reaction is invisible: the local set already
+                // converged through the reducer, and the next sync
+                // reconciles (the UI rolls back only on a queue failure).
+                let _ = transport
+                    .set_reaction(&room, &message_id, &emoji, present)
+                    .await;
+            }
             // Already connected: a duplicate sign-in click is a no-op.
             Step::Command(Some(SlackCommand::SignIn)) => {}
             Step::Command(Some(SlackCommand::SignOut)) => {
@@ -922,9 +990,30 @@ pub async fn run_with<T: SlackTransport>(
                 return Ok(SessionEnd::SignedOut);
             }
             Step::Command(None) => return Ok(SessionEnd::Closed),
-            Step::Message(Ok(Some(message))) => {
+            Step::Message(Ok(Some(SlackInbound::Message(message)))) => {
                 let _ = emit(&events, &wake, ProviderEvent::MessageReceived { message }).await;
                 announce_avatars(&mut transport, &events, &wake).await;
+            }
+            // Item 9: a remote reaction change emits the same per-emoji event
+            // every provider produces; the reducer merges it idempotently.
+            Step::Message(Ok(Some(SlackInbound::Reaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            }))) => {
+                let _ = emit(
+                    &events,
+                    &wake,
+                    ProviderEvent::ReactionChanged {
+                        platform: Platform::Slack,
+                        room_id: room,
+                        message_id,
+                        emoji,
+                        present,
+                    },
+                )
+                .await;
             }
             Step::Message(Ok(None)) => return Ok(SessionEnd::Closed),
             // A dropped socket moves the slot to Disconnected, then reconnects
@@ -1036,7 +1125,7 @@ pub async fn run_with<T: SlackTransport>(
 #[allow(clippy::large_enum_variant)]
 enum Step {
     Command(Option<SlackCommand>),
-    Message(Result<Option<UnifiedMessage>, SlackError>),
+    Message(Result<Option<SlackInbound>, SlackError>),
     Timer,
 }
 

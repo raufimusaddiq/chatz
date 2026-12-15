@@ -25,8 +25,8 @@ use chat_core::{
 use provider_slack::{
     LOOPBACK_PORTS, OAuthError, OAuthEvent, OAuthState, RELAY_REDIRECT_URI, RedirectMode,
     SlackAppConfig, SlackAuth, SlackBackoff, SlackCommand, SlackConfig, SlackCredSource,
-    SlackError, SlackErrorClass, SlackErrorKind, SlackMark, SlackProvider, SlackSocketAction,
-    SlackSocketError, SlackTransport, callback_counts, classify_socket_error,
+    SlackError, SlackErrorClass, SlackErrorKind, SlackInbound, SlackMark, SlackProvider,
+    SlackSocketAction, SlackSocketError, SlackTransport, callback_counts, classify_socket_error,
     listener_should_stop, load_tokens, oauth_advance, oauth_state_for, oauth_state_matches,
     oauth_state_port, pick_loopback_port, pkce_challenge, pkce_method, pkce_verifier_len_ok,
     default_redirect_mode, redirect_uri_for, relay_destination, relay_port_allowed, resolve_token,
@@ -52,18 +52,20 @@ fn check(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {
 struct FakeTransport {
     rooms: Vec<Room>,
     history: Vec<UnifiedMessage>,
-    incoming: mpsc::Receiver<UnifiedMessage>,
+    incoming: mpsc::Receiver<SlackInbound>,
     connect_calls: Arc<AtomicUsize>,
     connect_fatal: bool,
     next_errors: VecDeque<SlackError>,
     send_rate_limit_once: bool,
     send_attempts: usize,
     send_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    /// Item 9: the reactions the transport was asked to set, in order.
+    reactions_set: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl FakeTransport {
     fn new(
-        incoming: mpsc::Receiver<UnifiedMessage>,
+        incoming: mpsc::Receiver<SlackInbound>,
         connect_calls: Arc<AtomicUsize>,
     ) -> Self {
         Self {
@@ -80,6 +82,7 @@ impl FakeTransport {
             send_rate_limit_once: false,
             send_attempts: 0,
             send_times: Arc::new(Mutex::new(Vec::new())),
+            reactions_set: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -171,11 +174,25 @@ impl SlackTransport for FakeTransport {
         Ok(message)
     }
 
-    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
+    async fn next_message(&mut self) -> Result<Option<SlackInbound>, SlackError> {
         if let Some(error) = self.next_errors.pop_front() {
             return Err(error);
         }
         Ok(self.incoming.recv().await)
+    }
+
+    /// Item 9: record the reaction request instead of calling Slack.
+    async fn set_reaction(
+        &mut self,
+        _room: &RoomId,
+        _message_id: &MessageId,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), SlackError> {
+        if let Ok(mut reactions) = self.reactions_set.lock() {
+            reactions.push((emoji.to_owned(), present));
+        }
+        Ok(())
     }
 }
 
@@ -427,6 +444,11 @@ fn law_checks() -> Result<(), Box<dyn Error>> {
             && oauth_state_port("53682.").is_none(),
         "the state carries an allow-listed port and strict digits only",
     )?;
+    // Item 9: the capability flag the UI gates on.
+    check(
+        <SlackProvider as ChatProvider>::SUPPORTS_REACTIONS,
+        "Slack carries the reaction capability",
+    )?;
     Ok(())
 }
 
@@ -470,12 +492,29 @@ async fn send_gate_checks() -> Result<(), Box<dyn Error>> {
         }
         other => return Err(format!("expected SendText, got {other:?}").into()),
     }
+    // Item 9: the reaction command enqueues through the same L4 gate.
+    let message = MessageId::new("1700000000.000100");
+    provider.set_reaction(&token, &room, &message, None, "thumbsup", true)?;
+    match command_rx.try_recv() {
+        Ok(SlackCommand::SetReaction {
+            room: sent,
+            message_id,
+            emoji,
+            present,
+        }) => {
+            check(sent == room, "set_reaction keeps the room")?;
+            check(message_id == message, "set_reaction keeps the message id")?;
+            check(emoji == "thumbsup", "set_reaction keeps the emoji")?;
+            check(present, "set_reaction keeps the target state")?;
+        }
+        other => return Err(format!("expected SetReaction, got {other:?}").into()),
+    }
     Ok(())
 }
 
 /// Shared setup for the async scenarios.
 fn fake(
-    incoming: mpsc::Receiver<UnifiedMessage>,
+    incoming: mpsc::Receiver<SlackInbound>,
     connect_calls: Arc<AtomicUsize>,
 ) -> FakeTransport {
     FakeTransport::new(incoming, connect_calls)
@@ -526,7 +565,7 @@ async fn expect_room(events: &mut mpsc::Receiver<ProviderEvent>) -> Result<(), B
 async fn reconnect_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let provider = SlackProvider::new(command_tx);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let mut transport = fake(incoming, connect_calls.clone());
@@ -577,7 +616,7 @@ async fn reconnect_checks() -> Result<(), Box<dyn Error>> {
 async fn ignored_event_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let provider = SlackProvider::new(command_tx);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let transport = fake(incoming, connect_calls.clone());
@@ -589,14 +628,14 @@ async fn ignored_event_checks() -> Result<(), Box<dyn Error>> {
         expect_room(&mut events_rx).await?;
 
         incoming_tx
-            .send(UnifiedMessage::new(
+            .send(SlackInbound::Message(UnifiedMessage::new(
                 Platform::Slack,
                 room,
                 MessageId::new("1700000002.000300"),
                 1_700_000_002_000,
                 false,
                 MessageContent::Text(String::from("after the ignored event")),
-            ))
+            )))
             .await
             .map_err(|_| "incoming channel closed")?;
         let event = events_rx
@@ -631,7 +670,7 @@ async fn ignored_event_checks() -> Result<(), Box<dyn Error>> {
 async fn rate_limit_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let provider = SlackProvider::new(command_tx);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let mut transport = fake(incoming, connect_calls);
@@ -697,7 +736,7 @@ async fn rate_limit_checks() -> Result<(), Box<dyn Error>> {
 async fn fatal_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (_command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (_incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (_incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let mut transport = fake(incoming, connect_calls.clone());
     transport.connect_fatal = true;
@@ -728,7 +767,7 @@ async fn fatal_checks() -> Result<(), Box<dyn Error>> {
 async fn loop_checks() -> Result<(), Box<dyn Error>> {
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let provider = SlackProvider::new(command_tx);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let mut transport = fake(incoming, connect_calls);
@@ -790,14 +829,14 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
         )?;
 
         incoming_tx
-            .send(UnifiedMessage::new(
+            .send(SlackInbound::Message(UnifiedMessage::new(
                 Platform::Slack,
                 room.clone(),
                 MessageId::new("1700000001.000200"),
                 1_700_000_001_000,
                 false,
                 MessageContent::Text(String::from("live socket message")),
-            ))
+            )))
             .await
             .map_err(|_| "incoming channel closed")?;
         let live = events_rx
@@ -809,6 +848,45 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
             "Socket Mode messages become MessageReceived",
         )?;
 
+        // Item 9: a remote reaction event becomes ReactionChanged, and an
+        // outbound reaction reaches the transport through the L4 gate.
+        incoming_tx
+            .send(SlackInbound::Reaction {
+                room: room.clone(),
+                message_id: MessageId::new("1700000001.000200"),
+                emoji: String::from("thumbsup"),
+                present: true,
+            })
+            .await
+            .map_err(|_| "incoming channel closed")?;
+        let reaction = events_rx
+            .recv()
+            .await
+            .ok_or("events channel closed before reaction")?;
+        check(
+            matches!(
+                &reaction,
+                ProviderEvent::ReactionChanged {
+                    platform: Platform::Slack,
+                    emoji,
+                    present: true,
+                    ..
+                } if emoji == "thumbsup"
+            ),
+            "a Socket Mode reaction becomes ReactionChanged",
+        )?;
+        let token = app
+            .connected::<SlackMark>(Platform::Slack)
+            .ok_or("expected a connected token")?;
+        provider.set_reaction(
+            &token,
+            &room,
+            &MessageId::new("1700000001.000200"),
+            None,
+            "tada",
+            false,
+        )?;
+
         drop(provider);
         drop(incoming_tx);
         Ok::<(), Box<dyn Error>>(())
@@ -817,6 +895,32 @@ async fn loop_checks() -> Result<(), Box<dyn Error>> {
     let (run_result, drive_result) = tokio::join!(run, drive);
     drive_result?;
     run_result?;
+    Ok(())
+}
+
+/// Item 9: the transport seam carries one reaction request verbatim.
+async fn reaction_transport_checks() -> Result<(), Box<dyn Error>> {
+    let (_incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
+    let mut transport = fake(incoming, Arc::new(AtomicUsize::new(0)));
+    let room = RoomId::new("C-FAKE");
+    transport
+        .set_reaction(&room, &MessageId::new("1700000000.000100"), "tada", true)
+        .await?;
+    transport
+        .set_reaction(&room, &MessageId::new("1700000000.000100"), "tada", false)
+        .await?;
+    let seen: Vec<(String, bool)> = transport
+        .reactions_set
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    check(
+        seen == vec![
+            (String::from("tada"), true),
+            (String::from("tada"), false),
+        ],
+        "the transport records each reaction request in order",
+    )?;
     Ok(())
 }
 
@@ -1144,7 +1248,7 @@ async fn oauth_checks() -> Result<(), Box<dyn Error>> {
     // The stored token drives a real provider connection (fake transport).
     let (events_tx, mut events_rx) = mpsc::channel::<ProviderEvent>(256);
     let (command_tx, mut command_rx) = mpsc::channel::<SlackCommand>(256);
-    let (incoming_tx, incoming) = mpsc::channel::<UnifiedMessage>(8);
+    let (incoming_tx, incoming) = mpsc::channel::<SlackInbound>(8);
     let connect_calls = Arc::new(AtomicUsize::new(0));
     let run = run_with(
         SlackConfig::new(stored.access_token.clone(), Some(String::from("xapp-fake"))),
@@ -1289,6 +1393,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         tokio::time::timeout(Duration::from_secs(10), async {
             send_gate_checks().await?;
             loop_checks().await?;
+            reaction_transport_checks().await?;
             reconnect_checks().await?;
             ignored_event_checks().await?;
             rate_limit_checks().await?;
@@ -1301,6 +1406,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("slack_smoke: laws OK");
     println!("slack_smoke: OAuth + encrypted token storage OK");
     println!("slack_smoke: offline transport OK");
+    println!("slack_smoke: reactions OK");
     println!("slack_smoke: reconnect/ignore/rate-limit/fatal OK");
     println!("slack_smoke: OK");
     Ok(())

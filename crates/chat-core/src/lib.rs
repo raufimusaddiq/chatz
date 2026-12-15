@@ -29,8 +29,8 @@ pub use event::{
 };
 pub use model::{
     MessageContent, MessageId, MessageStatus, PeerKind, Platform, Room, RoomId, UnifiedMessage,
-    local_id, local_send_message, retry_send, send_row_replace, send_timeout_settle,
-    transition_status,
+    apply_reaction, local_id, local_send_message, reaction_next_present, retry_send,
+    send_row_replace, send_timeout_settle, transition_status,
 };
 pub use media::{
     DiskCache, DownloadEvent, DownloadState, MAX_AUDIO_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES,

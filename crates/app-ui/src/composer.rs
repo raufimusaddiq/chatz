@@ -965,3 +965,131 @@ fn send_typing_to(s: &mut Ui, platform: Platform, room_id: RoomId, typing: bool)
         }
     }
 }
+
+/// Item 9: whether the platform's provider carries the reaction capability.
+/// Compile-time consts per provider, so the gate can never drift from the
+/// implementation; the WhatsApp backend picks between the native worker (no
+/// reaction primitive) and the sidecar (whatsmeow reactions).
+pub(crate) fn reaction_supported(platform: Platform, wa_backend: WhatsAppBackend) -> bool {
+    match (platform, wa_backend) {
+        (Platform::Telegram, _) => {
+            <provider_telegram::TelegramProvider as ChatProvider>::SUPPORTS_REACTIONS
+        }
+        (Platform::Slack, _) => <provider_slack::SlackProvider as ChatProvider>::SUPPORTS_REACTIONS,
+        (Platform::WhatsApp, WhatsAppBackend::Sidecar) => {
+            <provider_sidecar::SidecarProvider<WhatsAppMark> as ChatProvider>::SUPPORTS_REACTIONS
+        }
+        (Platform::WhatsApp, WhatsAppBackend::Native) => {
+            <provider_whatsapp::WhatsAppProvider as ChatProvider>::SUPPORTS_REACTIONS
+        }
+        (Platform::Instagram, _) => {
+            <provider_sidecar::SidecarProvider<InstagramMark> as ChatProvider>::SUPPORTS_REACTIONS
+        }
+        (Platform::Messenger, _) => {
+            <provider_sidecar::SidecarProvider<MessengerMark> as ChatProvider>::SUPPORTS_REACTIONS
+        }
+    }
+}
+
+/// Item 9: one emoji reaction through the same L4 token gate as sends.
+/// `sender` is the target message's author (WhatsApp keys a reaction by it).
+pub(crate) fn set_reaction_to(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    message_id: MessageId,
+    sender: Option<RoomId>,
+    emoji: &str,
+    present: bool,
+) -> Result<(), CoreError> {
+    match platform {
+        Platform::Telegram => match s.telegram.as_ref() {
+            Some(provider) => match s.app.connected::<TelegramMark>(Platform::Telegram) {
+                Some(token) => provider.set_reaction(
+                    &token,
+                    &room_id,
+                    &message_id,
+                    sender.as_ref(),
+                    emoji,
+                    present,
+                ),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::WhatsApp => match s.wa_backend {
+            WhatsAppBackend::Native => match s.wa_native.as_ref() {
+                Some(provider) => match s.app.connected::<provider_whatsapp::WhatsAppMark>(
+                    Platform::WhatsApp,
+                ) {
+                    Some(token) => provider.set_reaction(
+                        &token,
+                        &room_id,
+                        &message_id,
+                        sender.as_ref(),
+                        emoji,
+                        present,
+                    ),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            WhatsAppBackend::Sidecar => match s.whatsapp.as_ref() {
+                Some(provider) => match s.app.connected::<WhatsAppMark>(Platform::WhatsApp) {
+                    Some(token) => provider.set_reaction(
+                        &token,
+                        &room_id,
+                        &message_id,
+                        sender.as_ref(),
+                        emoji,
+                        present,
+                    ),
+                    None => Err(CoreError::NotConnected(platform)),
+                },
+                None => Err(CoreError::NotConnected(platform)),
+            },
+        },
+        Platform::Instagram => match s.instagram.as_ref() {
+            Some(provider) => match s.app.connected::<InstagramMark>(Platform::Instagram) {
+                Some(token) => provider.set_reaction(
+                    &token,
+                    &room_id,
+                    &message_id,
+                    sender.as_ref(),
+                    emoji,
+                    present,
+                ),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Messenger => match s.messenger.as_ref() {
+            Some(provider) => match s.app.connected::<MessengerMark>(Platform::Messenger) {
+                Some(token) => provider.set_reaction(
+                    &token,
+                    &room_id,
+                    &message_id,
+                    sender.as_ref(),
+                    emoji,
+                    present,
+                ),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+        Platform::Slack => match s.slack.as_ref() {
+            Some(provider) => match s.app.connected::<SlackMark>(Platform::Slack) {
+                Some(token) => provider.set_reaction(
+                    &token,
+                    &room_id,
+                    &message_id,
+                    sender.as_ref(),
+                    emoji,
+                    present,
+                ),
+                None => Err(CoreError::NotConnected(platform)),
+            },
+            None => Err(CoreError::NotConnected(platform)),
+        },
+    }
+}

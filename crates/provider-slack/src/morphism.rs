@@ -18,8 +18,9 @@ use slack_morphism::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::{
-    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackSocketAction,
-    SlackSocketError, SlackTransport, media, slack_error_class, slack_socket_error_class,
+    CHANNEL_CAPACITY, SlackConfig, SlackError, SlackErrorClass, SlackErrorKind, SlackInbound,
+    SlackSocketAction, SlackSocketError, SlackTransport, media, slack_error_class,
+    slack_socket_error_class,
 };
 
 /// Socket Mode listener type for the Hyper connector.
@@ -31,6 +32,13 @@ enum TransportSignal {
     Message {
         message: UnifiedMessage,
         avatar: Option<AvatarRef>,
+    },
+    /// Item 9: a remote reaction change (reaction_added / reaction_removed).
+    Reaction {
+        room: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
     },
     Failed(SlackError),
 }
@@ -397,7 +405,7 @@ impl SlackTransport for MorphismTransport {
         Ok(message)
     }
 
-    async fn next_message(&mut self) -> Result<Option<UnifiedMessage>, SlackError> {
+    async fn next_message(&mut self) -> Result<Option<SlackInbound>, SlackError> {
         match self.incoming.recv().await {
             Some(TransportSignal::Message { message, avatar }) => {
                 let room_id = message.room_id().clone();
@@ -407,11 +415,52 @@ impl SlackTransport for MorphismTransport {
                     self.fetch_user_avatar(sender_id.as_str(), Some(&room_id))
                         .await;
                 }
-                Ok(Some(message))
+                Ok(Some(SlackInbound::Message(message)))
             }
+            // Item 9: a remote reaction change passes through untouched.
+            Some(TransportSignal::Reaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            }) => Ok(Some(SlackInbound::Reaction {
+                room,
+                message_id,
+                emoji,
+                present,
+            })),
             Some(TransportSignal::Failed(error)) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// Item 9: reactions.add / reactions.remove against the message's channel
+    /// and ts (Slack keys a reaction by channel + message timestamp).
+    async fn set_reaction(
+        &mut self,
+        room: &RoomId,
+        message_id: &MessageId,
+        emoji: &str,
+        present: bool,
+    ) -> Result<(), SlackError> {
+        let session = self.client.open_session(&self.token);
+        let channel = SlackChannelId(room.as_str().to_owned());
+        let name = SlackReactionName(emoji.to_owned());
+        let timestamp = SlackTs(message_id.as_str().to_owned());
+        if present {
+            session
+                .reactions_add(
+                    &SlackApiReactionsAddRequest::new(channel, name, timestamp),
+                )
+                .await
+                .map_err(map_error)?;
+        } else {
+            session
+                .reactions_remove(&SlackApiReactionsRemoveRequest::new(name).with_channel(channel).with_timestamp(timestamp))
+                .await
+                .map_err(map_error)?;
+        }
+        Ok(())
     }
 
     async fn take_avatars(&mut self) -> Vec<AvatarRef> {
@@ -552,8 +601,36 @@ async fn push_event(
         {
             note_drop(&context.dropped, "event");
         }
+        return Ok(());
+    }
+    // Item 9: reaction_added / reaction_removed carry the target message's
+    // channel + ts; a file reaction carries no message and is skipped.
+    if let Some(signal) = reaction_signal(&event.event)
+        && context.signals.try_send(signal).is_err()
+    {
+        note_drop(&context.dropped, "reaction");
     }
     Ok(())
+}
+
+/// Item 9: one Socket Mode reaction event as a transport signal. `None` when
+/// the event is not a reaction or its item is not a message.
+fn reaction_signal(body: &SlackEventCallbackBody) -> Option<TransportSignal> {
+    let (name, item, present) = match body {
+        SlackEventCallbackBody::ReactionAdded(event) => (&event.reaction, &event.item, true),
+        SlackEventCallbackBody::ReactionRemoved(event) => (&event.reaction, &event.item, false),
+        _ => return None,
+    };
+    let SlackReactionsItem::Message(message) = item else {
+        return None;
+    };
+    let channel = message.origin.channel.as_ref()?;
+    Some(TransportSignal::Reaction {
+        room: RoomId::new(channel.0.clone()),
+        message_id: MessageId::new(message.origin.ts.0.clone()),
+        emoji: name.0.clone(),
+        present,
+    })
 }
 
 fn note_drop(dropped: &AtomicU64, what: &str) {
@@ -589,6 +666,20 @@ fn inline_sender_avatar(
         .user_profile
         .as_ref()
         .and_then(|profile| media::user_profile_avatar(user_id, profile))
+}
+
+/// Item 9: the reaction names a Slack message payload carries (`content.reactions`).
+fn reaction_names(content: &SlackMessageContent) -> Vec<String> {
+    content
+        .reactions
+        .as_ref()
+        .map(|reactions| {
+            reactions
+                .iter()
+                .map(|reaction| reaction.name.0.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn event_message(
@@ -628,6 +719,9 @@ pub fn event_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, &room, &id, files));
+    if let Some(content) = event.content.as_ref() {
+        unified.set_reactions(reaction_names(content));
+    }
     let inline_avatar = inline_sender_avatar(&event.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }
@@ -661,6 +755,7 @@ pub fn history_message(
         unified.set_sender_id(Some(RoomId::new(user_id.to_owned())));
     }
     unified.set_media(media::media_ref(Platform::Slack, room, &id, files));
+    unified.set_reactions(reaction_names(&message.content));
     let inline_avatar = inline_sender_avatar(&message.sender, sender_user, is_from_me);
     Some((unified, inline_avatar))
 }

@@ -119,7 +119,7 @@ const PENDING_CAPACITY: usize = 128;
 
 /// T-36 FIX: writer jobs held while the queue is full. Retried in FIFO order
 /// at the top of each frame; the UI never blocks and nothing is dropped.
-enum PendingJob {
+pub(crate) enum PendingJob {
     /// A message not yet queued; reduced once the writer takes it.
     Message(UnifiedMessage),
     /// A room record whose queue push failed; queued on retry.
@@ -139,12 +139,20 @@ enum PendingJob {
     },
     /// A status update whose queue push failed.
     Status(Platform, RoomId, MessageId, MessageStatus),
+    /// Item 9: a reaction change whose queue push failed; queued on retry.
+    Reaction {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
+    },
     /// A platform purge whose queue push failed.
     Purge(Platform),
 }
 
 /// The outcome of handing a writer job to the queue.
-enum JobPlaced {
+pub(crate) enum JobPlaced {
     /// The queue took it.
     Queued,
     /// Queue full, worker alive, overflow buffer has room: held for the next
@@ -187,6 +195,19 @@ impl PendingJob {
                 message_id,
                 status,
             },
+            PendingJob::Reaction {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            } => StoreJob::Reaction {
+                platform,
+                room_id,
+                message_id,
+                emoji,
+                present,
+            },
             PendingJob::Purge(platform) => StoreJob::Purge(platform),
         }
     }
@@ -194,7 +215,7 @@ impl PendingJob {
 
 /// T-36 FIX: queue one writer job with bounded degradation: queued -> held
 /// for the next frame -> settled by the caller. Never blocks.
-fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
+pub(crate) fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
     if s.store_writer.as_ref().is_some_and(|writer| writer.push(build())) {
         return JobPlaced::Queued;
     }
@@ -206,6 +227,45 @@ fn queue_job(s: &Ui, build: impl FnOnce() -> StoreJob) -> JobPlaced {
         return JobPlaced::Held;
     }
     JobPlaced::SyncNow
+}
+
+/// Item 9: persist one reaction change — queued behind the message jobs on
+/// the writer queue; a full queue holds it; a gone worker settles it
+/// synchronously. Same bounded-degradation path as every other job.
+pub(crate) fn queue_reaction(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: RoomId,
+    message_id: MessageId,
+    emoji: String,
+    present: bool,
+) {
+    match queue_job(s, || StoreJob::Reaction {
+        platform,
+        room_id: room_id.clone(),
+        message_id: message_id.clone(),
+        emoji: emoji.clone(),
+        present,
+    }) {
+        JobPlaced::Queued => {}
+        JobPlaced::Held => s.pending_jobs.push_back(PendingJob::Reaction {
+            platform,
+            room_id,
+            message_id,
+            emoji,
+            present,
+        }),
+        JobPlaced::SyncNow => {
+            if let Some(store) = s.store.as_ref()
+                && let Err(error) =
+                    store.toggle_reaction(platform, &room_id, &message_id, &emoji, present)
+            {
+                let text = format!("store reaction write failed: {error}");
+                eprintln!("chatmux: {text}");
+                s.store_error = Some(text);
+            }
+        }
+    }
 }
 
 /// The per-OS Go sidecar, built by `build.rs` and embedded so end users install
@@ -416,8 +476,6 @@ pub struct Ui {
     pub(crate) room_cursor: usize,
     /// T-46: message id whose quick-reaction picker is currently open.
     pub(crate) quick_react_for: Option<MessageId>,
-    /// T-46: local emoji reactions attached to messages in this session.
-    pub(crate) local_reactions: BTreeMap<MessageId, Vec<&'static str>>,
 }
 
 fn default_sidebar_pane() -> PaneState {
@@ -884,7 +942,6 @@ fn headless_init() -> Ui {
         unread_pop: BTreeMap::new(),
         room_cursor: 0,
         quick_react_for: None,
-        local_reactions: BTreeMap::new(),
     }
 }
 
@@ -1119,6 +1176,43 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                                     .advance_status(platform, &room_id, &message_id, status)
                             {
                                 let text = format!("store status update failed: {error}");
+                                eprintln!("chatmux: {text}");
+                                s.store_error = Some(text);
+                            }
+                        }
+                    }
+                }
+                PendingJob::Reaction {
+                    platform,
+                    room_id,
+                    message_id,
+                    emoji,
+                    present,
+                } => {
+                    match queue_job(s, || StoreJob::Reaction {
+                        platform,
+                        room_id: room_id.clone(),
+                        message_id: message_id.clone(),
+                        emoji: emoji.clone(),
+                        present,
+                    }) {
+                        JobPlaced::Queued => {}
+                        JobPlaced::Held => {
+                            s.pending_jobs.push_front(PendingJob::Reaction {
+                                platform,
+                                room_id,
+                                message_id,
+                                emoji,
+                                present,
+                            });
+                            frame_done = true;
+                        }
+                        JobPlaced::SyncNow => {
+                            if let Some(store) = s.store.as_ref()
+                                && let Err(error) =
+                                    store.toggle_reaction(platform, &room_id, &message_id, &emoji, present)
+                            {
+                                let text = format!("store reaction write failed: {error}");
                                 eprintln!("chatmux: {text}");
                                 s.store_error = Some(text);
                             }
@@ -1418,6 +1512,26 @@ fn poll(s: &mut Ui, now: f64, tx: &mut Tx) -> bool {
                 // The rows are in SQLite now: page them in from there.
                 s.history_wanted = Some(key);
             }
+        }
+        // Item 9: a remote reaction change persists to SQLite even when the
+        // row sits outside the RAM window: a writer job, ordered behind the
+        // message jobs on the same queue.
+        if let ProviderEvent::ReactionChanged {
+            platform,
+            room_id,
+            message_id,
+            emoji,
+            present,
+        } = &event
+        {
+            queue_reaction(
+                s,
+                *platform,
+                room_id.clone(),
+                message_id.clone(),
+                emoji.clone(),
+                *present,
+            );
         }
         // A connect (re)sets the live watermark: pre-connect sync is backfill.
         if let ProviderEvent::AuthChanged {
@@ -2244,7 +2358,6 @@ fn init() -> Ui {
         unread_pop: BTreeMap::new(),
         room_cursor: 0,
         quick_react_for: None,
-        local_reactions: BTreeMap::new(),
     };
     // Everything already on disk or in a provider backlog predates this launch.
     let started = now_ms();
@@ -2291,6 +2404,7 @@ pub(crate) fn held_job_platform(job: &PendingJob) -> Platform {
         PendingJob::Contact { platform, .. } => *platform,
         PendingJob::Avatar { platform, .. } => *platform,
         PendingJob::Status(platform, ..) => *platform,
+        PendingJob::Reaction { platform, .. } => *platform,
         PendingJob::Purge(platform) => *platform,
     }
 }
