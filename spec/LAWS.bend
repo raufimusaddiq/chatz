@@ -5846,3 +5846,172 @@ law fold_column_capped_880:
 
 law fold_window_min_900x600:
   {fold_window_min_w() == 900n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 19: Fold conversation — draft caret, Next row visibility, nested
+# Escape ladder, lightbox caption placement
+# ---------------------------------------------------------------------------
+# Restoring a saved draft puts the caret at its saved byte offset, clamped to
+# the restored text; a draft saved without a caret (legacy file) restores at
+# end-of-draft, never byte 0. The Next-Unread row names its room while one is
+# eligible, switches to See all chats when none remains, and hides during
+# search. Escape walks the layer ladder: lightbox zoom-fit, lightbox close,
+# overlays, composer chrome, expanded conversation, query, clear. The
+# lightbox caption sits above the zoom bar (bar bottom padding 12, bar height
+# 36), never on it.
+# Rust counterparts: chat_core::{draft_restore_caret, fold_next_row_kind,
+# fold_escape_ladder_step, fold_caption_bottom} and shell constants
+# FOLD_IDENTITY_H / FOLD_COMPOSER_H / FOLD_NEXT_H.
+
+def draft_caret_clamp_cmp(r: Cmp, saved_c: Nat, len_c: Nat) -> Nat:
+  match r:
+    case GT{}:
+      len_c
+    case _:
+      saved_c
+
+def draft_caret_restore_cmp(has_caret: Bool, r: Cmp, saved_c: Nat, len: Nat) -> Nat:
+  match has_caret:
+    case True{}:
+      draft_caret_clamp_cmp(r, saved_c, len)
+    case False{}:
+      len
+
+def draft_restore_caret(has_caret: Bool, +saved_c: Nat, +len: Nat) -> Nat:
+  draft_caret_restore_cmp(has_caret, Nat.cmp(saved_c, len), saved_c, len)
+
+law draft_caret_restores_saved:
+  {draft_restore_caret(True{}, 4n, 10n) == 4n : Nat}
+
+law draft_caret_clamps_past_end:
+  {draft_restore_caret(True{}, 99n, 10n) == 10n : Nat}
+
+law draft_caret_none_is_end:
+  {draft_restore_caret(False{}, 0n, 10n) == 10n : Nat}
+
+law draft_caret_none_empty_is_zero:
+  {draft_restore_caret(False{}, 0n, 0n) == 0n : Nat}
+
+type FoldNextRow is Data:
+  FoldNextNamed{}
+  FoldNextSeeAll{}
+  FoldNextHidden{}
+
+def fold_next_row_kind(expanded: Bool, searching: Bool, has_next: Bool) -> FoldNextRow:
+  match expanded:
+    case False{}:
+      FoldNextHidden{}
+    case True{}:
+      match searching:
+        case True{}:
+          FoldNextHidden{}
+        case False{}:
+          match has_next:
+            case True{}:
+              FoldNextNamed{}
+            case False{}:
+              FoldNextSeeAll{}
+
+law fold_next_row_named_when_next:
+  {fold_next_row_kind(True{}, False{}, True{}) == FoldNextNamed{} : FoldNextRow}
+
+law fold_next_row_see_all_when_empty:
+  {fold_next_row_kind(True{}, False{}, False{}) == FoldNextSeeAll{} : FoldNextRow}
+
+law fold_next_row_hidden_during_search:
+  {fold_next_row_kind(True{}, True{}, True{}) == FoldNextHidden{} : FoldNextRow}
+
+law fold_next_row_hidden_in_list:
+  {fold_next_row_kind(False{}, False{}, True{}) == FoldNextHidden{} : FoldNextRow}
+
+type FoldLayer is Data:
+  FoldLayerZoomFit{}
+  FoldLayerLightbox{}
+  FoldLayerOverlay{}
+  FoldLayerChatSearch{}
+  FoldLayerFold{}
+  FoldLayerReturnQuery{}
+  FoldLayerClearQuery{}
+  FoldLayerNone{}
+
+def fold_escape_ladder_step(
+  lightbox_open: Bool, zoomed: Bool, overlay_open: Bool, chat_search_open: Bool,
+  expanded: Bool, has_query: Bool
+) -> FoldLayer:
+  match lightbox_open:
+    case True{}:
+      match zoomed:
+        case True{}:
+          FoldLayerZoomFit{}
+        case False{}:
+          FoldLayerLightbox{}
+    case False{}:
+      match overlay_open:
+        case True{}:
+          FoldLayerOverlay{}
+        case False{}:
+          match chat_search_open:
+            case True{}:
+              FoldLayerChatSearch{}
+            case False{}:
+              match expanded:
+                case True{}:
+                  match has_query:
+                    case True{}:
+                      FoldLayerReturnQuery{}
+                    case False{}:
+                      FoldLayerFold{}
+                case False{}:
+                  match has_query:
+                    case True{}:
+                      FoldLayerClearQuery{}
+                    case False{}:
+                      FoldLayerNone{}
+
+law fold_escape_zoom_fit_first:
+  {fold_escape_ladder_step(True{}, True{}, True{}, True{}, True{}, True{}) == FoldLayerZoomFit{} : FoldLayer}
+
+law fold_escape_lightbox_close:
+  {fold_escape_ladder_step(True{}, False{}, True{}, True{}, True{}, True{}) == FoldLayerLightbox{} : FoldLayer}
+
+law fold_escape_overlay_third:
+  {fold_escape_ladder_step(False{}, False{}, True{}, True{}, True{}, True{}) == FoldLayerOverlay{} : FoldLayer}
+
+law fold_escape_chat_search_fourth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, True{}, True{}, True{}) == FoldLayerChatSearch{} : FoldLayer}
+
+law fold_escape_return_query_fifth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, True{}, True{}) == FoldLayerReturnQuery{} : FoldLayer}
+
+law fold_escape_fold_sixth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, True{}, False{}) == FoldLayerFold{} : FoldLayer}
+
+law fold_escape_clear_query_seventh:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, False{}, True{}) == FoldLayerClearQuery{} : FoldLayer}
+
+law fold_escape_ladder_idle_none:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, False{}, False{}) == FoldLayerNone{} : FoldLayer}
+
+def fold_caption_bottom() -> Nat:
+  52n
+
+def fold_identity_bar_h() -> Nat:
+  72n
+
+def fold_composer_h() -> Nat:
+  74n
+
+def fold_next_row_h() -> Nat:
+  68n
+
+law fold_caption_above_zoom_bar:
+  {fold_caption_bottom() == 52n : Nat}
+
+law fold_identity_bar_72:
+  {fold_identity_bar_h() == 72n : Nat}
+
+law fold_composer_74:
+  {fold_composer_h() == 74n : Nat}
+
+law fold_next_row_68:
+  {fold_next_row_h() == 68n : Nat}

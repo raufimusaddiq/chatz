@@ -25,9 +25,10 @@ pub use avatar::{
 };
 pub use drafts::Drafts;
 pub use fold::{
-    FoldEscape, FoldReturnAnchor, FoldRoomKey, FoldRowFacts, FoldSignal, FoldView, fold_collapse,
-    fold_escape_step, fold_expand, fold_next_activation, fold_next_unread, fold_open_clears_only,
-    fold_restore_target, fold_room_key_eq, fold_unread_visible,
+    FoldEscape, FoldLayer, FoldNextRow, FoldReturnAnchor, FoldRoomKey, FoldRowFacts, FoldSignal,
+    FoldView, draft_restore_caret, fold_collapse, fold_escape_ladder_step, fold_escape_step,
+    fold_expand, fold_geometry_heights, fold_next_activation, fold_next_row_kind, fold_next_unread,
+    fold_open_clears_only, fold_restore_target, fold_room_key_eq, fold_unread_visible,
 };
 pub use event::{
     AppAction, AuthInput, AuthState, CookieJar, HistoryShift, ProviderEvent, Secret,

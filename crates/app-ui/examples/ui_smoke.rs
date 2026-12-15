@@ -112,6 +112,10 @@ fn main() -> ExitCode {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
+    if let Err(reason) = fold_conversation_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
     screenshots();
     println!("ui_smoke: main, welcome and settings OK");
     ExitCode::SUCCESS
@@ -372,6 +376,177 @@ fn fold_shell_checks() -> Result<(), String> {
     runtime.frame(0.0);
     // The column cap and centring are asserted in layout_check.
     let _ = open_room_fold;
+    Ok(())
+}
+
+/// Item 19: in-place expansion, draft caret restore, named Next row /
+/// See-all / search-hidden, nested Escape ladder, caption above zoom bar.
+fn fold_conversation_checks() -> Result<(), String> {
+    use chat_core::{FoldLayer, fold_escape_ladder_step, fold_geometry_heights};
+
+    if fold_geometry_heights() != (72.0, 74.0, 68.0, 52.0) {
+        return Err(String::from("Item19: geometry heights diverged"));
+    }
+    if fold_escape_ladder_step(true, true, true, true, true, true) != FoldLayer::ZoomFit
+        || fold_escape_ladder_step(true, false, true, true, true, true) != FoldLayer::Lightbox
+        || fold_escape_ladder_step(false, false, true, true, true, true) != FoldLayer::Overlay
+        || fold_escape_ladder_step(false, false, false, true, true, true)
+            != FoldLayer::ChatSearch
+        || fold_escape_ladder_step(false, false, false, false, true, true)
+            != FoldLayer::ReturnQuery
+        || fold_escape_ladder_step(false, false, false, false, true, false) != FoldLayer::Fold
+        || fold_escape_ladder_step(false, false, false, false, false, true)
+            != FoldLayer::ClearQuery
+        || fold_escape_ladder_step(false, false, false, false, false, false) != FoldLayer::None
+    {
+        return Err(String::from("Item19: Escape ladder diverged"));
+    }
+
+    let mut runtime = App::new(headless_spec_for(Screen::Main))
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    let mut errs: Vec<String> = Vec::new();
+    // Explicit open expands in place; the draft restores its saved caret.
+    runtime.update(|s, _tx| {
+        app_ui::fold_set_draft_with_caret(
+            s,
+            Platform::Telegram,
+            &RoomId::new("tg-rust"),
+            "resume me here please",
+            9,
+        );
+        open_room_fold(s, Platform::Telegram, RoomId::new("tg-rust"));
+        if !app_ui::fold_is_expanded(s) {
+            errs.push(String::from("open did not expand"));
+        }
+        if app_ui::fold_composer_text(s) != "resume me here please" {
+            errs.push(String::from("draft text not restored"));
+        }
+        if app_ui::fold_composer_caret(s) != 9 {
+            errs.push(format!(
+                "draft caret {} != saved 9",
+                app_ui::fold_composer_caret(s)
+            ));
+        }
+        // Legacy draft (no saved caret): caret lands at end, never 0.
+        let _ = s;
+    });
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    for key in ["fold-expanded", "chat-header", "fold-back", "chat", "composer-stack", "composer"] {
+        if runtime.find(key).is_none() {
+            errs.push(format!("{key}: missing after explicit open"));
+        }
+    }
+    if let Some((rect, _)) = runtime.presented("chat-header")
+        && (rect[3] - 72.0).abs() > 1.0
+    {
+        errs.push(format!("chat-header: height {} != 72", rect[3]));
+    }
+    if let Some((rect, _)) = runtime.presented("composer-stack")
+        && (rect[3] - 74.0).abs() > 1.0
+    {
+        errs.push(format!("composer-stack: height {} != 74", rect[3]));
+    }
+    // Named Next row: some other room still unread in the seed.
+    runtime.update(|s, _tx| {
+        match app_ui::fold_next_unread_key(s) {
+            Some((platform, room)) => {
+                if platform == Platform::Telegram && room.as_str() == "tg-rust" {
+                    errs.push(String::from("Next row names the open room"));
+                }
+            }
+            None => errs.push(String::from("no named Next row while unread rooms remain")),
+        }
+        // Legacy draft: plain set() drops the caret -> end-of-draft.
+        app_ui::fold_set_draft(s, Platform::Telegram, &RoomId::new("tg-mom"), "legacy draft");
+        open_room_fold(s, Platform::Telegram, RoomId::new("tg-mom"));
+        if app_ui::fold_composer_caret(s) != "legacy draft".len() {
+            errs.push(format!(
+                "legacy draft caret {} != end {}",
+                app_ui::fold_composer_caret(s),
+                "legacy draft".len()
+            ));
+        }
+        // While searching, the Next row hides (no bound key).
+        app_ui::fold_set_search_query(s, "lake");
+        if app_ui::fold_next_unread_key(s).is_some() {
+            errs.push(String::from("Next row bound during search"));
+        }
+        app_ui::fold_set_search_query(s, "");
+    });
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    if runtime.find("fold-next").is_none() && runtime.find("fold-next-see-all").is_none() {
+        errs.push(String::from("fold-next: row missing under composer"));
+    }
+    if let Some((rect, _)) = runtime
+        .presented("fold-next")
+        .or_else(|| runtime.presented("fold-next-see-all"))
+        && (rect[3] - 68.0).abs() > 1.0
+    {
+        errs.push(format!("fold-next: height {} != 68", rect[3]));
+    }
+    // Escape ladder on the live Ui: chat-search first, then fold, then clear.
+    runtime.update(|s, tx| {
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        app_ui::fold_set_chat_search_open(s, true);
+        if !app_ui::fold_on_key(s, &esc, tx) {
+            errs.push(String::from("chat-search Escape not consumed"));
+            return;
+        }
+        if !app_ui::fold_is_expanded(s) {
+            errs.push(String::from("chat-search Escape folded the room"));
+        }
+        app_ui::fold_set_search_query(s, "lake");
+        if !app_ui::fold_on_key(s, &esc, tx) {
+            errs.push(String::from("return-query Escape not consumed"));
+            return;
+        }
+        if app_ui::fold_is_expanded(s) {
+            errs.push(String::from("return-query Escape stayed expanded"));
+        }
+        if app_ui::fold_search_query(s).is_empty() {
+            errs.push(String::from("return-query Escape cleared the query"));
+        }
+        if !app_ui::fold_on_key(s, &esc, tx) {
+            errs.push(String::from("clear-query Escape not consumed"));
+            return;
+        }
+        if !app_ui::fold_search_query(s).is_empty() {
+            errs.push(String::from("clear-query Escape kept the query"));
+        }
+    });
+    if !errs.is_empty() {
+        return Err(format!("Item19: {}", errs.join("; ")));
+    }
+    // Lightbox: caption lays out above the zoom bar.
+    let mut lb = App::new(headless_spec_for_snap(SnapScreen::Lightbox))
+        .headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
+    lb.frame(0.0);
+    lb.frame(0.0);
+    if lb.find("lightbox-caption").is_none() {
+        return Err(String::from("Item19: lightbox caption missing"));
+    }
+    if lb.find("image-preview-controls").is_none() {
+        return Err(String::from("Item19: zoom bar missing"));
+    }
+    if let (Some((cap, _)), Some((bar, _))) = (
+        lb.presented("lightbox-caption"),
+        lb.presented("image-preview-controls"),
+    ) {
+        let cap_bottom = cap[1] + cap[3];
+        if cap_bottom > bar[1] + 1.0 {
+            return Err(format!(
+                "Item19: caption bottom {cap_bottom} overlaps zoom bar top {}",
+                bar[1]
+            ));
+        }
+    }
     Ok(())
 }
 

@@ -52,6 +52,7 @@ mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
 pub use conversation::{fold_back, open_room_fold, open_search_fold};
+pub use shell::on_key as fold_on_key;
 pub use room_list::{clear_search, select_unread_filter};
 
 /// Item 18: smoke-only accessors for private Ui fields.
@@ -78,6 +79,42 @@ pub fn fold_set_expanded(s: &mut Ui, expanded: bool) {
 
 pub fn fold_is_expanded(s: &Ui) -> bool {
     s.fold_view == chat_core::FoldView::Expanded
+}
+
+/// Item 19 smoke accessors: composer caret byte offset and draft text.
+pub fn fold_composer_caret(s: &Ui) -> usize {
+    s.composer.range().1
+}
+
+pub fn fold_composer_text(s: &Ui) -> &str {
+    &s.composer.text
+}
+
+pub fn fold_set_composer(s: &mut Ui, text: &str, caret: usize) {
+    s.composer.text = text.to_owned();
+    s.composer.set_caret(caret);
+}
+
+pub fn fold_set_draft(s: &mut Ui, platform: Platform, room: &RoomId, text: &str) {
+    s.drafts.set(platform, room, text);
+}
+
+pub fn fold_set_draft_with_caret(
+    s: &mut Ui,
+    platform: Platform,
+    room: &RoomId,
+    text: &str,
+    caret: usize,
+) {
+    s.drafts.set_with_caret(platform, room, text, caret);
+}
+
+pub fn fold_set_chat_search_open(s: &mut Ui, open: bool) {
+    s.chat_search_open = open;
+}
+
+pub fn fold_next_unread_key(s: &Ui) -> Option<(Platform, RoomId)> {
+    crate::room_list::next_unread_row(s).map(|key| (key.platform, key.room))
 }
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;
@@ -489,8 +526,9 @@ pub fn app_spec() -> AppSpec<Ui> {
 /// the whole book is written atomically to `drafts.json`.
 fn flush_drafts(s: &mut Ui, _tx: &mut Tx) {
     if let Some((platform, room_id)) = s.selected.clone() {
-        s.drafts
-            .set(platform, &room_id, s.composer.text.trim_end());
+        let text = s.composer.text.trim_end().to_owned();
+        let caret = s.composer.range().1.min(text.len());
+        s.drafts.set_with_caret(platform, &room_id, &text, caret);
     }
     let path = s.data_dir.join("drafts.json");
     if let Err(error) = s.drafts.save(&path) {
