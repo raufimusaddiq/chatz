@@ -2211,3 +2211,52 @@ def Laws.fold_composer_74():
 
 def Laws.fold_next_row_68():
   {==}
+
+# ---------------------------------------------------------------------------
+# Item 20: welcome, Settings return, auth username, slider thumb, tray route
+# ---------------------------------------------------------------------------
+
+def Laws.welcome_card_max_560():
+  {==}
+
+def Laws.welcome_cta_uniform():
+  {==}
+
+def Laws.welcome_lands_in_chats():
+  {==}
+
+def Laws.welcome_never_lands_expanded():
+  {==}
+
+def Laws.settings_back_returns():
+  {==}
+
+def Laws.settings_esc_returns():
+  {==}
+
+def Laws.settings_return_keeps_view(c):
+  {==}
+
+def Laws.settings_return_never_opens(c):
+  {==}
+
+def Laws.account_sign_in_when_disconnected():
+  {==}
+
+def Laws.account_sign_out_when_connected():
+  {==}
+
+def Laws.auth_username_kept():
+  {==}
+
+def Laws.auth_username_cleared():
+  {==}
+
+def Laws.media_slider_thumb_circle():
+  {==}
+
+def Laws.tray_route_opens():
+  {==}
+
+def Laws.tray_route_no_room():
+  {==}

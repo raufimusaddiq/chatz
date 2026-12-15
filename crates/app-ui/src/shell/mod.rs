@@ -84,6 +84,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if crate::media::handle_lightbox_key(s, ev) {
         return true;
     }
+    // Item 20: Escape in Settings returns to the previous Main context.
+    if ev.key == Key::Escape && s.screen == Screen::Settings {
+        crate::settings::settings_back(s);
+        return true;
+    }
     if ev.key == Key::Escape && s.screen == Screen::Main {
         // Item 19: the nested ladder. Top layer first: zoom-fit, lightbox
         // close, overlays, chat search, expanded conversation, query, clear.
@@ -143,11 +148,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return crate::conversation::activate_next_unread(s);
     }
     if ev.is_command(',') {
-        s.screen = if s.screen == Screen::Settings {
-            Screen::Main
+        if s.screen == Screen::Settings {
+            crate::settings::settings_back(s);
         } else {
-            Screen::Settings
-        };
+            crate::settings::open_settings(s);
+        }
         return true;
     }
     if s.screen == Screen::Main {
@@ -443,11 +448,11 @@ fn fold_titlebar(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Settings")
                 .on_press(|s: &mut Ui| {
-                    s.screen = if s.screen == Screen::Settings {
-                        Screen::Main
+                    if s.screen == Screen::Settings {
+                        crate::settings::settings_back(s);
                     } else {
-                        Screen::Settings
-                    };
+                        crate::settings::open_settings(s);
+                    }
                 })
                 .build(&theme.kit)
                 .key("fold-settings"),
