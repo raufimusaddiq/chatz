@@ -2,12 +2,20 @@
 
 A **native desktop** all-in-one chat application (Windows first, also Linux and macOS) (**zero WebView/Electron**, **zero VPS/Matrix**) built with a **Rust-first** architecture, **Laws-Driven Development (LDD)** using [Bend 2](https://github.com/bendlang/bend), **strict Memory & Borrow-Checker Safety**, and **zero unit tests**—correctness is guaranteed through formal proofs (`cargo xtask check` runs `bend spec/PROOF.bend`) and compile-time / structural enforcement in Rust's type system.
 
+> **Current state (T-50):** all five platforms are implemented and Phase 4 is
+> done. `spec/LAWS.bend` declares **477 laws**, each with a proof in
+> `spec/PROOF.bend` and a `/// LAW:` mirror in Rust. Workspace crates:
+> `chat-core`, `session-crypto`, `provider-telegram`, `provider-whatsapp`,
+> `provider-sidecar`, `provider-slack`, `app-ui`, and `xtask`; the Go sidecar
+> in `sidecar-go/` serves Instagram/Messenger (and is the WhatsApp fallback)
+> and is embedded in release builds.
+
 ## 1. Core Requirements Checklist
 
 * **Native GPU UI (Windows first, also Linux and macOS):** Powered by `anomalyco/rune` (`wgpu`; D3D12 on Windows, Vulkan/Metal elsewhere), Windows 11 Mica/Acrylic (`El::system_material`, falling back to a plain fill on other OSes), `El::virtual_rows`, native IME `TextEdit`. No WebView or Electron.
 * **100% Local (No Matrix / VPS):** Direct connections from your PC to each chat platform. No intermediary servers required.
-* **Rust-First, Sidecar Only When Needed:** Use native Rust libraries for platforms with mature ecosystems (`grammers` for Telegram, optionally `slack-morphism` for Slack). Use a thin **Go sidecar** *only* for protocols without a mature Rust equivalent (`whatsmeow` for WhatsApp, optionally `messagix` for IG/FB DM).
-* **Single-App Experience:** The Go sidecar is spawned automatically and silently by the Rust binary (no console window on Windows), tied to OS process-lifecycle guarantees per OS (section 8C), and only started when its corresponding account is active (*lazy spawn*).
+* **Rust-First, Sidecar Only When Needed:** Use native Rust libraries for platforms with mature ecosystems (`grammers` for Telegram, `whatsapp-rust` for WhatsApp, `slack-morphism` for Slack). Use a thin **Go sidecar** for protocols without a mature Rust equivalent (`messagix` for Instagram/Messenger), retained as a selectable fallback for WhatsApp (`whatsmeow`).
+* **Single-App Experience:** The Go sidecar is embedded in the app (`include_bytes!`), spawned automatically and silently by the Rust binary (no console window on Windows), tied to OS process-lifecycle guarantees per OS (section 8C), and only started when its corresponding account is active (*lazy spawn*).
 * **Laws-Driven Development (Bend 2):** All core state-machine laws are formally proven in `spec/LAWS.bend`.
 * **Memory & Borrow-Checker Safety:** `#![forbid(unsafe_code)]` across all core & UI crates, strict isolation of Win32 FFI inside an RAII wrapper, single-owner state with zero shared mutable state across threads, bounded memory for IPC/RAM, and zero-panic compiler lints.
 * **Zero Unit Tests:** No `#[test]`, `proptest`, or `cargo test`. Every law in `LAWS.bend` is enforced directly by code (*make illegal states unrepresentable* via typestate, private fields, and deterministic data structures).
@@ -21,11 +29,12 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 | **Native GPU UI Framework** | **`anomalyco/rune`** (pinned `rev`) | Direct GPU rendering via `wgpu` (D3D12/DXBC on Windows, Vulkan/Metal on Linux/macOS), Windows 11 Mica/Acrylic (`El::system_material`, plain-fill fallback elsewhere), virtual scrolling (`El::virtual_rows`), `rune::memo`, `rune-edit` (`TextEdit` + native IME), `rune-kit`, Windfoil text rendering, and headless mode for visual verification. |
 | **Async Runtime & Core Crates** | **`tokio`**, **`serde`**, **`serde_json`**, **`thiserror`**, **`async-trait`** | Non-blocking networking/IPC on background threads separated from the UI via bounded channels, plus JSON serialization for the sidecar contract. |
 | **Local Storage & Search** | **SQLite** (`rusqlite` / `sqlx` + **FTS5**) | Single local source of truth for instant startup, `PRIMARY KEY` constraints (L2), memory paging (anti-OOM), and cross-platform global search. |
-| **Native Rust Provider (MVP)** | **`grammers`** (Pure Rust) | Pure Rust + Tokio MTProto implementation for Telegram without heavy C++ dependencies. |
-| **Native Rust Provider (Expansion)** | **`slack-morphism`** (Pure Rust) | Native Rust Slack client for work/community messaging in Phase 4. |
-| **Sidecar Language** | **Go** (1.26+) | Exclusively wraps chat protocols whose stable libraries only exist in Go, with minimal RAM overhead (~15–25 MB) and full OS address-space isolation from Rust. |
-| **Go Sidecar Provider (MVP)** | **`whatsmeow`** (`go.mau.fi/whatsmeow`) | The most mature and actively maintained WhatsApp multi-device library (QR code login). |
-| **Go Sidecar Provider (Expansion)** | **`messagix`** (`mautrix/meta`) | Go module for Instagram DM & FB Messenger in Phase 4, sharing the same sidecar binary. |
+| **Native Rust Provider (Telegram)** | **`grammers`** (Pure Rust) | Pure Rust + Tokio MTProto implementation for Telegram without heavy C++ dependencies. |
+| **Native Rust Provider (WhatsApp)** | **`whatsapp-rust`** (`=0.8.0`, Pure Rust) | Default WhatsApp backend since T-50; session in `wa-native.sqlite`. |
+| **Native Rust Provider (Slack)** | **`slack-morphism`** (Pure Rust) | Native Rust Slack client with browser OAuth and Socket Mode in Phase 4. |
+| **Shared at-rest encryption** | **`session-crypto`** (workspace crate) | DPAPI on Windows; OS keychain + XChaCha20-Poly1305 elsewhere. Shared by Telegram sessions, Slack tokens, and Instagram/Messenger cookies. |
+| **Sidecar Language** | **Go** (1.26+) | Wraps chat protocols provided best by Go, with minimal RAM overhead (~15–25 MB) and full OS address-space isolation from Rust. |
+| **Go Sidecar Provider** | **`whatsmeow`** (`go.mau.fi/whatsmeow`) + **`messagix`** (`mautrix/meta`) | WhatsApp fallback (QR login) and the Instagram DM / Messenger client in Phase 4, sharing the same embedded sidecar binary. |
 | **Rust ↔ Go IPC** | **NDJSON** over `stdin` / `stdout` | Ultra-thin newline-delimited JSON protocol with strict line-size limits (bounded buffer); avoids CGO/FFI `.dll` memory-corruption risks. |
 | **OS Integration** | **`windows-sys` / `windows`** crate + Win32 API on Windows; native APIs elsewhere | Silent sidecar spawning (`CREATE_NO_WINDOW`), process lifecycle binding via a **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) inside an isolated RAII module, with Linux/macOS equivalents (section 8C); native notifications and system tray. |
 | **Verification & Build Gate** | **`cargo xtask check`** (`bend`, **`cargo clippy`**, **`go vet`**, **MSYS2 MinGW-w64** on Windows) | Replaces unit tests with formal proof checking + strict static analysis (`-D warnings`, `-D clippy::unwrap_used`, `-D clippy::expect_used`, `-D clippy::panic`, `-D clippy::indexing_slicing`). One cross-platform Rust runner; Bend goes through WSL on Windows and runs natively elsewhere. |
@@ -50,11 +59,13 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 ┌───────────┴──────────┐            ┌─────────┴───────────────┐
 │ LAYER 2A: NATIVE     │            │ LAYER 2B: SIDECAR       │
 │ provider-telegram    │            │ provider-sidecar (Rust) │
-│ #![forbid(unsafe)]   │            │ (RAII Win32 JobObject)  │
-│ (grammers / MTProto) │            │  ↕ Bounded NDJSON IPC   │
-└──────────────────────┘            │ wa-sidecar.exe (Go)     │
-                                    │ (OS-isolated process)   │
-                                    └─────────────────────────┘
+│ provider-whatsapp    │            │ (RAII Win32 JobObject)  │
+│ provider-slack       │            │  ↕ Bounded NDJSON IPC   │
+│ (grammers /          │            │ wa-sidecar.exe (Go,     │
+│  whatsapp-rust /     │            │  embedded: Instagram/   │
+│  slack-morphism)     │            │  Messenger + WhatsApp   │
+│ shared: session-crypto            │  fallback)              │
+└──────────────────────┘            └─────────────────────────┘
                            │ Single-owner AppState (UI thread)
 ┌──────────────────────────▼──────────────────────────────────┐
 │  LAYER 3: NATIVE GPU UI (crates/app-ui - anomalyco/rune)    │
@@ -67,10 +78,10 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 
 | Platform | Path | Library | Phase | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Telegram** | Native Rust | `grammers` | MVP (Phase 2) | Pure Rust + Tokio, officially permits third-party clients (MTProto). |
-| **WhatsApp** | Go Sidecar | `whatsmeow` | MVP (Phase 3) | Stable, QR code login, avoids rewriting WhatsApp protocol in Rust. |
-| **Slack** | Native Rust | `slack-morphism` | Expansion (Phase 4) | Pure Rust, ideal for work/community chat. |
-| **Instagram DM / Messenger** | Go Sidecar | `messagix` (`mautrix/meta`) | Expansion (Phase 4) | Piggybacks on the same Go sidecar binary (session cookie login). |
+| **Telegram** | Native Rust | `grammers` | done (Phase 2) | Pure Rust + Tokio, officially permits third-party clients (MTProto). |
+| **WhatsApp** | Native Rust (default) / Go Sidecar (fallback) | `whatsapp-rust` / `whatsmeow` | done (Phase 3, T-49/T-50) | Native provider is default; sidecar remains selectable. QR code login. |
+| **Slack** | Native Rust | `slack-morphism` | done (Phase 4) | Browser OAuth + Socket Mode; pure Rust for work/community chat. |
+| **Instagram DM / Messenger** | Go Sidecar | `messagix` (`mautrix/meta`) | done (Phase 4) | Same embedded Go sidecar binary; password/2FA login with cookie fallback. |
 
 **Explicitly Out of Scope:**
 * **Discord (Personal Account):** Connecting with a user token outside the official client violates Discord's ToS and carries a high risk of account flagging/banning.
@@ -79,51 +90,41 @@ A **native desktop** all-in-one chat application (Windows first, also Linux and 
 ## 5. Workspace Structure
 
 ```text
-unified-chat/
+chatz/
 ├── Cargo.toml                  # Workspace root + strict [workspace.lints]
 ├── .cargo/
 │   └── config.toml             # `cargo xtask check` alias
 ├── BLUEPRINT.md                # This document
 ├── spec/
-│   ├── LAWS.bend               # Types, transition functions, law declarations
-│   └── PROOF.bend              # `def Laws.<law>` proofs (run by `cargo xtask check`)
+│   ├── LAWS.bend               # Types, transition functions, 477 law declarations
+│   └── PROOF.bend              # 477 `def Laws.<law>` proofs (run by `cargo xtask check`)
 ├── crates/
-│   ├── chat-core/              # #![forbid(unsafe_code)]
-│   │   ├── Cargo.toml
-│   │   ├── examples/
-│   │   │   └── store_smoke.rs  # SQLite + RAM reducer runtime check
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── auth.rs         # next_auth: phone -> code -> password
-│   │       ├── model.rs        # Platform, MessageStatus (encapsulated), Owned IDs (Arc<str>)
-│   │       ├── event.rs        # ProviderEvent, SidecarCommand, AuthState, AuthInput
-│   │       ├── provider.rs     # ChatProvider trait, ConnectedToken (typestate), CoreError
-│   │       ├── state.rs        # Single-owner AppState, PlatformSlot, BTreeMap, pure reducer
-│   │       └── store.rs        # SQLite persistence (PRIMARY KEY constraints + FTS5)
-│   ├── provider-telegram/      # #![forbid(unsafe_code)] — Native Rust implementation (grammers)
-│   │   ├── examples/
-│   │   │   ├── auth_flow_smoke.rs
-│   │   │   └── session_encryption_smoke.rs
-│   │   └── src/
-│   │       ├── lib.rs          # Provider loop, credential resolution
-│   │       └── session.rs      # Encrypted at-rest session file
-│   ├── provider-sidecar/       # #![deny(unsafe_code)] — win32_job.rs + linux_job.rs permit unsafe
-│   │   ├── examples/
-│   │   │   └── sidecar_smoke.rs
-│   │   └── src/
-│   │       ├── lib.rs          # Supervisor, restart backoff
-│   │       ├── ipc.rs          # Bounded NDJSON reader/writer (anti-OOM)
-│   │       ├── linux_job.rs    # PR_SET_PDEATHSIG + process group
-│   │       └── win32_job.rs    # RAII JobObject + CREATE_SUSPENDED
-│   ├── app-ui/                 # #![forbid(unsafe_code)] — Main anomalyco/rune binary
-│   │   └── src/
-│   │       └── main.rs
+│   ├── chat-core/              # State, events, reducer, SQLite/FTS5 store, settings, media, notifications
+│   │   ├── examples/           # store_smoke, history_smoke, media_smoke, avatar_smoke, ...
+│   │   └── src/                # auth, avatar, drafts, event, media, model, notify, provider, settings, state, store, writer
+│   ├── session-crypto/         # Shared at-rest encryption (DPAPI / OS keychain + XChaCha20-Poly1305)
+│   ├── provider-telegram/      # Native Telegram provider (grammers): auth, dialog sync, media
+│   │   └── examples/           # auth_flow_smoke, dialog_sync_smoke, session_encryption_smoke
+│   ├── provider-whatsapp/      # Native WhatsApp provider (whatsapp-rust), default backend
+│   │   ├── examples/           # whatsapp_smoke, pairing_qr (manual, network)
+│   │   └── src/                # lib, appstate, history, logs, media
+│   ├── provider-sidecar/       # Go sidecar supervisor, embedded binary, Meta cookies
+│   │   ├── examples/           # sidecar_smoke, instagram_smoke, meta_login_smoke, embed_smoke, ...
+│   │   └── src/                # lib, binary, cookies, ipc, linux_job, win32_job, logs, media
+│   ├── provider-slack/         # Native Slack provider (slack-morphism): OAuth relay, Socket Mode
+│   │   ├── examples/           # slack_smoke, media_smoke
+│   │   └── src/                # lib, app, morphism, oauth, media
+│   ├── app-ui/                 # Native Rune desktop app (UI, Settings, tray, auth, media)
+│   │   ├── build.rs            # Builds/embeds the Go sidecar
+│   │   ├── examples/           # ui_smoke, import_smoke, proto_* design checks
+│   │   └── src/                # lib, main, auth, composer, conversation, settings, tray, media, design/, shell/
 │   └── xtask/                  # Cross-platform `cargo xtask check` gate
 │       └── src/
 │           └── main.rs
-└── sidecar-go/                 # Thin Go binary for whatsmeow (+ messagix later)
+└── sidecar-go/                 # Embedded Go sidecar: whatsmeow (WhatsApp fallback) + messagix (Instagram/Messenger)
     ├── go.mod
-    └── main.go
+    ├── go.sum
+    └── *.go
 ```
 
 ## 6. Laws (`spec/LAWS.bend`) & Enforcement *By Code*
@@ -180,156 +181,30 @@ def Laws.status_read_terminal(next):
 
 ### Law index
 
-Every law is tagged in Rust with `/// LAW: <name>` directly above its mirror function; `cargo xtask check` enforces the tag and the law -> fn -> call-site trace.
+`spec/LAWS.bend` declares **477 laws** and `spec/PROOF.bend` contains **477**
+matching `def Laws.<law>` proofs. Every law is tagged in Rust with
+`/// LAW: <name>` directly above its mirror function; `cargo xtask check`
+enforces the tag and the law -> fn -> call-site trace. The full authoritative
+list is `spec/LAWS.bend`; the gate fails if any law lacks a proof, a tag, or a
+production call site.
 
-Smoke names below resolve to:
+Law groups include status (L1), upsert (L2), unread (L3), open-room (L3/L5),
+ordering (L6), inbox/grouping/date separators, auth flow, auth gate (L4),
+isolation (L5), backoff and sidecar lifecycle, WhatsApp and Instagram auth
+transitions, Meta login/cookie flows, IPC limits, session file and credential
+resolution, release overrides, search, notifications, settings, welcome,
+tray/unread totals, Slack/OAuth, sync progress, history window, seed cleanup,
+media cache/auto-download, relink/history fetch, log redaction, theme/motion/
+window geometry, send/retry/draft/typing, toasts/focus/zoom, store batching,
+WhatsApp backend selection, native WhatsApp session/history, albums, lightbox,
+and UI event budgeting.
 
-- `store_smoke` — `crates/chat-core/examples/store_smoke.rs`
-- `auth_flow_smoke` — `crates/provider-telegram/examples/auth_flow_smoke.rs`
-- `session_encryption_smoke` — `crates/provider-telegram/examples/session_encryption_smoke.rs`
-- `sidecar_smoke` — `crates/provider-sidecar/examples/sidecar_smoke.rs`
-
-#### Status (L1)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `sql_status_guard_matches` | `Store::upsert_message` (`UPSERT_SQL` CASE) | `store_smoke` |
-| `status_read_terminal` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_failed_terminal` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_sending_progresses` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_sent_no_regress` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_delivered_no_regress` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_sent_to_delivered` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-| `status_delivered_to_read` | `transition_status` / `UnifiedMessage::advance_status` | `store_smoke` |
-
-#### Upsert (L2)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `contains_same` | `RoomState::apply_incoming` via `contains_key` | `store_smoke` |
-| `upsert_idempotent_present` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
-| `upsert_idempotent_absent` | `RoomState::apply_incoming` / `Store::upsert_message` | `store_smoke` |
-
-#### Unread (L3)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `unread_self_preserved` | `next_unread` via `RoomState::apply_incoming` | `store_smoke` |
-| `unread_incoming_increments` | `next_unread` via `RoomState::apply_incoming` | `store_smoke` |
-| `unread_reset_is_zero` | `reset_unread` via `RoomState::reset_unread` | `store_smoke` |
-| `unread_reset_from_any` | `reset_unread` via `RoomState::reset_unread` | `store_smoke` |
-
-#### Open-room (L3/L5)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `open_room_clears_unread` | `AppState::mark_read` via `AppState::reduce(AppAction::RoomOpened)` | `store_smoke` |
-| `open_room_other_platform_untouched` | `AppState::mark_read` (platform-keyed `BTreeMap`) | `store_smoke` |
-
-#### Ordering (L6)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `nat_cmp_refl` | `cmp_nat` via `key_cmp` | `store_smoke` |
-| `key_cmp_refl` | `key_cmp` | `store_smoke` |
-| `order_singleton` | `insert_message` via `RoomState::apply_incoming` | `store_smoke` |
-| `order_timestamp_first` | `key_cmp` | `store_smoke` |
-| `order_id_tiebreak` | `key_cmp` | `store_smoke` |
-| `order_arrival_independent` | `insert_message` (`BTreeMap` insert) | `store_smoke` |
-| `order_arrival_tiebreak` | `insert_message` (`BTreeMap` insert) | `store_smoke` |
-
-#### Auth flow
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `auth_phone_requests_code` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_code_requests_password` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_password_waits` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_input_connected_only_if_connected` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_phone_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_code_ignores_phone` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_password_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_error_retries_phone` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_error_ignores_code` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_connected_terminal` | `auth::next_auth` | `auth_flow_smoke` |
-| `auth_disconnected_ignores` | `auth::next_auth` | `auth_flow_smoke` |
-
-#### Auth gate (L4)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `auth_connected_may_send` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
-| `auth_disconnected_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
-| `auth_waiting_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
-| `auth_error_blocks` | `auth::can_send` via `PlatformSlot::is_connected` / `AppState::connected` | `auth_flow_smoke` |
-
-#### Isolation (L5)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `isolation_crashed_disconnects` | `AppState::reduce` (`SidecarCrashed` arm) / `PlatformSlot` | `sidecar_smoke` |
-| `isolation_other_untouched` | `AppState::reduce` (`SidecarCrashed` arm) / `PlatformSlot` | `sidecar_smoke` |
-
-#### Session file (T-8)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `session_load_fails_keeps_file` | `session::next_session_file` / `session::load_session` | `session_encryption_smoke` |
-| `session_plain_migrates` | `session::next_session_file` / `session::load_session` | `session_encryption_smoke` |
-| `session_save_encrypts` | `session::next_session_file` / `session::save_session` / `FileSession::persist` | `session_encryption_smoke` |
-
-#### Credentials (T-9)
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `cred_env_wins` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_file_beats_baked` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_baked_last_resort` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_env_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_file_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_baked_half_is_error` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-| `cred_none_missing` | `resolve_source` via `resolve_credentials` | `auth_flow_smoke` |
-
-#### WhatsApp lifecycle / QR
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `backoff_starts_small` | `Backoff::initial` | `sidecar_smoke` |
-| `backoff_250_grows` | `Backoff::bump` | `sidecar_smoke` |
-| `backoff_500_grows` | `Backoff::bump` | `sidecar_smoke` |
-| `backoff_1000_grows` | `Backoff::bump` | `sidecar_smoke` |
-| `backoff_2000_grows` | `Backoff::bump` | `sidecar_smoke` |
-| `backoff_4000_grows` | `Backoff::bump` | `sidecar_smoke` |
-| `backoff_is_capped` | `Backoff::bump` | `sidecar_smoke` |
-| `healthy_run_resets_backoff` | `backoff_after_run` | `sidecar_smoke` |
-| `short_run_keeps_backoff` | `backoff_after_run` | `sidecar_smoke` |
-| `crash_from_running_enters_backoff` | `phase_transition` | `sidecar_smoke` |
-| `crash_after_stop_stays_stopped` | `phase_transition` | `sidecar_smoke` |
-| `restart_returns_running` | `phase_transition` | `sidecar_smoke` |
-| `stop_from_running_is_terminal` | `phase_transition` | `sidecar_smoke` |
-| `stop_from_backoff_is_terminal` | `phase_transition` | `sidecar_smoke` |
-| `stopped_cannot_spawn` | `phase_allows_spawn` | `sidecar_smoke` |
-| `backoff_may_spawn` | `phase_allows_spawn` | `sidecar_smoke` |
-| `attach_after_stop` | `should_attach` / `WhatsAppProvider::should_reattach` | `sidecar_smoke` |
-| `no_attach_while_running` | `should_attach` | `sidecar_smoke` |
-| `no_attach_while_backoff` | `should_attach` | `sidecar_smoke` |
-| `wa_pair_connects` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_restored_connects_from_disconnected` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_restored_connects_from_waiting` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_qr_waits_after_restart` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_qr_never_connects` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_error_blocks_send` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_crash_disconnects` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_crash_blocks_send` | `whatsapp_auth_transition` | `sidecar_smoke` |
-| `wa_connected_not_from_qr` | `whatsapp_auth_transition` | `sidecar_smoke` |
-
-#### IPC
-
-| Law | Rust mirror | Smoke |
-| :--- | :--- | :--- |
-| `ipc_line_at_limit_fits` | `ipc::line_fits` | `sidecar_smoke` |
-| `ipc_line_under_limit_fits` | `ipc::line_fits` | `sidecar_smoke` |
-| `ipc_line_over_limit_dropped` | `IpcReader::next_event` / `ipc::line_fits` | `sidecar_smoke` |
+Smoke names resolve to the `crates/*/examples/*.rs` files discovered and run by
+`cargo xtask check` (for example `store_smoke`, `auth_flow_smoke`,
+`session_encryption_smoke`, `dialog_sync_smoke`, `sidecar_smoke`,
+`embed_smoke`, `instagram_smoke`, `meta_login_smoke`, `slack_smoke`,
+`whatsapp_smoke`, `history_smoke`, `media_smoke`, `avatar_smoke`,
+`import_smoke`, and `ui_smoke`).
 
 ## 7. Memory Safety & Borrow-Checker Guardrails
 
@@ -379,10 +254,10 @@ By running Go as a **separate sidecar process** (rather than a CGO/FFI `.dll`), 
 
 ### A. Domain Types (`crates/chat-core`)
 * **`RoomId(Arc<str>)` & `MessageId(Arc<str>)`**: Immutable newtype IDs that prevent argument swaps (`room_id` vs `message_id`) at compile time while keeping clones cheap.
-* **`Platform`**: `telegram | whats_app | instagram | slack`
+* **`Platform`**: `telegram | whats_app | instagram | messenger | slack`
 * **`MessageStatus`**: `sending | sent | delivered | read | failed`
-* **`MessageContent`**: `text | image | file | unsupported`
-* **`AuthState`**: `disconnected | waiting_for_qr | waiting_for_phone | waiting_for_code | waiting_for_password | connected | error`
+* **`MessageContent`**: `text | image | file | sticker | voice | unsupported`
+* **`AuthState`**: `disconnected | waiting_for_qr | waiting_for_phone | waiting_for_username | waiting_for_code | waiting_for_password | waiting_for_cookies | submitting | connected | error`
 * **`AuthInput`**: `phone | code | password`
 * **`ProviderEvent`** *(flows upward from all providers to Core)*:
   `auth_changed | room_upserted | message_received | message_status_updated | typing | sidecar_crashed`
@@ -402,7 +277,7 @@ T-4 built this path; the code is `crates/provider-sidecar/src/lib.rs` with `crat
 1. **Silent, suspended spawn:** Windows launches `wa-sidecar.exe` with `CREATE_NO_WINDOW | CREATE_SUSPENDED` so no console flashes and the child cannot run before the Job Object owns it. The child is assigned a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then `ResumeThread` starts it. If job creation or assignment fails, dropping `SuspendedChild` kills and reaps it, so no orphan escapes. Linux sets its own process group and `PR_SET_PDEATHSIG(SIGKILL)`.
 2. **Cross-OS watchdog:** The Go sidecar exits as soon as stdin reaches EOF, so a dead Rust parent cannot leave a live sidecar on any OS. Windows' Job Object and Linux's `PDEATHSIG` are the primary kill paths; stdin-EOF is the safety net.
 3. **Isolated restart with capped backoff:** A crash emits `ProviderEvent::SidecarCrashed` and `AuthChanged { Disconnected }` scoped to WhatsApp only (L5); `AppState::reduce` touches just that slot. The supervisor then waits `Backoff` 250 ms, 500 ms, 1 s, 2 s, 4 s, capped at 8 s. A run of at least `HEALTHY_RUN` (60 s) resets the delay; a shorter run keeps it. A remembered `Start` command is replayed to every respawned child, so it resumes from the stored session instead of sitting idle. `Stop` is terminal and leaves the supervisor `Stopped`; selecting WhatsApp again asks for a fresh supervisor.
-4. **Lazy spawn & location today:** The sidecar starts only when WhatsApp is activated. It is **not** embedded with `include_bytes!`. `find_binary` looks at `CHATMUX_SIDECAR`, next to the running executable, `sidecar-go/wa-sidecar(.exe)` in the working directory, then `target/debug/wa-sidecar(.exe)`. Session data comes from `directories::ProjectDirs` (`data_local_dir()/ChatMux`), falling back to `.chatmux`.
+4. **Lazy spawn & embedded location (T-16, T-50):** The sidecar starts only when a sidecar-backed platform (Instagram/Messenger, or WhatsApp when the sidecar fallback is selected) is activated. The Go binary is embedded in the app (`app-ui/build.rs` runs `go build` or copies `CHATZ_SIDECAR_IMAGE`; `app-ui` uses `include_bytes!`). `SidecarConfig::resolve_embedded` extracts it to `<data_local_dir>/ChatMux/bin` and `binary::ensure_binary` verifies its sha256 before every spawn, re-extracting on mismatch so a tampered binary never runs. Debug builds prefer a developer-built binary via `find_binary` (`CHATMUX_SIDECAR`, next to the executable, `sidecar-go/wa-sidecar(.exe)`, `target/debug/wa-sidecar(.exe)`). Native WhatsApp keeps its session in app data (`wa-native.sqlite`); sidecar session/cookie data lives under `directories::ProjectDirs` (`data_local_dir()/ChatMux`), falling back to `.chatmux`.
 
 ## 9. Laws-Driven Development Workflow (Zero Unit Tests)
 
@@ -436,6 +311,6 @@ Every feature addition or state change must pass these 4 steps:
 
 * **Phase 0 — Foundation, Formal Guardrails & Memory Safety: done.** Cargo workspace with strict `[workspace.lints]` (`unsafe_code = "forbid"`, zero-panic lints), `spec/LAWS.bend` types/functions/laws plus `spec/PROOF.bend`, `crates/chat-core` with typestate and `RoomId`/`MessageId` owned newtypes, and the `crates/xtask` gate (`cargo xtask check`).
 * **Phase 1 — UI Skeleton (`anomalyco/rune`): done.** Windows build (MinGW), 3-column layout (platform sidebar, room list with `El::virtual_rows`, chat area + `TextEdit` + Mica/Acrylic) backed by single-owner `AppState` and a mock provider.
-* **Phase 2 — First Native Provider (Telegram): in progress.** `provider-telegram` (`#![forbid(unsafe_code)]`) over `grammers` with phone/OTP/2FA auth, bounded-channel sync to SQLite, encrypted session files (**T-8**), and baked app credentials (**T-9**).
-* **Phase 3 — First Go Sidecar (WhatsApp): done (T-4).** `sidecar-go` (`whatsmeow` + NDJSON) and `provider-sidecar` (`CREATE_NO_WINDOW`, `CREATE_SUSPENDED` + RAII `win32_job.rs`, Linux `PR_SET_PDEATHSIG`, stdin-EOF watchdog, bounded NDJSON reader, Start replay, capped restart backoff), with QR login rendering in the Rune UI.
-* **Phase 4 — Expansion & Polish: planned.** Add global search (SQLite FTS5), native Windows notifications + system tray, and plug in additional providers (Slack in Rust or Instagram DM in the Go sidecar) without modifying UI code.
+* **Phase 2 — First Native Provider (Telegram): done.** `provider-telegram` (`#![forbid(unsafe_code)]`) over `grammers` with phone/OTP/2FA auth, bounded-channel sync to SQLite, encrypted session files via `session-crypto` (**T-8**), baked app credentials (**T-9**), and dialog sync.
+* **Phase 3 — First Go Sidecar (WhatsApp): done (T-4).** `sidecar-go` (`whatsmeow` + NDJSON) and `provider-sidecar` (`CREATE_NO_WINDOW`, `CREATE_SUSPENDED` + RAII `win32_job.rs`, Linux `PR_SET_PDEATHSIG`, stdin-EOF watchdog, bounded NDJSON reader, Start replay, capped restart backoff), with QR login rendering in the Rune UI. The binary is embedded in release builds (**T-16**).
+* **Phase 4 — Expansion & Polish: done.** Global search (SQLite FTS5), native notifications + system tray, Slack (`provider-slack`, one-click browser OAuth + Socket Mode, T-17), Instagram + Messenger via the same embedded Go sidecar (`messagix`, T-14/T-18), media previews/cache/auto-download (T-31/T-32), design system, settings, avatars, accessibility, and the native `whatsapp-rust` provider (T-49) which became the default WhatsApp backend in T-50. 477 laws are proven by `cargo xtask check`.

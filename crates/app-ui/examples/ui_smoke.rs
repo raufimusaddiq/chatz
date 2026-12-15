@@ -14,9 +14,10 @@ use app_ui::{
     Screen, SnapScreen, album_continues, attachment_retry_check, clear_search, drop_paste_file,
     fold_back, fold_on_settings, fold_open_settings, fold_settings_back, fold_set_appearance,
     fold_set_auth_username, fold_auth_username, fold_tray_activate, headless_spec_for,
-    headless_spec_for_snap, lightbox_step, open_room_fold, open_search_fold,
+    headless_spec_for_snap, lightbox_step, name_color, open_room_fold, open_search_fold,
     select_unread_filter, settle_ready_avatar, sweep_pastes, visible_avatar_owners,
 };
+use app_ui::design::{controls, theme};
 use chat_core::{
     AVATAR_TICK_BUDGET, AppState, AvatarOwner, AvatarQueue, AvatarRef, MessageContent, MessageId,
     Platform, ProviderEvent, Room, RoomId, Settings, ThemePreference, UnifiedMessage,
@@ -130,6 +131,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = fold_search_key_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = name_contrast_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -1095,6 +1100,25 @@ fn fold_search_key_checks() -> Result<(), String> {
     Ok(())
 }
 
+/// Item 16: sender names clear 4.5:1 on their theme's bubble, across the FNV
+/// ramp's hues (60 names exercise all six).
+fn name_contrast_checks() -> Result<(), String> {
+    for dark in [true, false] {
+        let appearance = if dark { "dark" } else { "light" };
+        let bubble = theme::Roles::of(&controls::kit(dark)).bubble_in;
+        for index in 0..60u32 {
+            let name = format!("Sender {index}");
+            let ratio = theme::contrast(name_color(&name, dark, bubble), bubble);
+            if ratio < 4.5 {
+                return Err(format!(
+                    "item 16: {appearance} name {name:?}: {ratio:.2}:1 < 4.5:1 on bubble"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Settings must survive an atomic save/load without a config file existing.
 fn settings_roundtrip() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("chatmux-settings-{}", std::process::id()));
@@ -1287,6 +1311,7 @@ fn layout_check(screen: Screen, key: &str) -> Result<(), String> {
             "settings-toggle-notifications",
             "settings-toggle-previews",
             "settings-toggle-start-minimized",
+            "settings-row-wa-backend",
             "settings-media-cache-slider",
             "settings-clear-media-cache",
             "settings-autodl-images",

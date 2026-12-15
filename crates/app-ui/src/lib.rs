@@ -52,6 +52,7 @@ mod shell;
 mod tray;
 
 pub use composer::{attachment_retry_check, drop_paste_file, sweep_pastes};
+pub use conversation::name_color;
 pub use conversation::{fold_back, open_room_fold, open_search_fold};
 pub use shell::on_key as fold_on_key;
 pub use room_list::{clear_search, select_unread_filter};

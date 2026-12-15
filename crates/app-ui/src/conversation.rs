@@ -27,7 +27,7 @@ use crate::design::avatar::Avatar;
 use crate::design::chat_fx::{self, ActionBarAction};
 use crate::design::feedback::{ToastKind, ToastSpec};
 use crate::design::icons::Icon;
-use crate::design::theme::BUBBLE_RADIUS;
+use crate::design::theme::{BUBBLE_RADIUS, contrast};
 use crate::media::{
     album_continues, is_sticker_message, is_visual_media, message_media_caption,
     render_album_grid, render_message_media,
@@ -76,13 +76,25 @@ fn date_separator_row(label: &str, theme: &AppTheme) -> El {
     chat_fx::date_separator(label, &theme.kit)
 }
 
-fn name_color(name: &str) -> rune::Color {
+/// The sender name's colour: the FNV name ramp the avatars use, with `dark`
+/// picking the palette. The light palette's accents wash out on the
+/// `#e0e2e6` bubble (2.3–3.3:1), so the ink darkens toward black until the
+/// pair clears 4.5:1 — the same pattern as `accent_fill` in `design::theme`.
+/// Dark bubbles already clear the floor, so the loop exits at once there.
+pub fn name_color(name: &str, dark: bool, bubble: rune::Color) -> rune::Color {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    tok::accent((hash % 6) as usize, true)
+    let mut color = tok::accent((hash % 6) as usize, dark);
+    for _ in 0..20 {
+        if contrast(color, bubble) >= 4.55 {
+            return color;
+        }
+        color = color.mix(rune::Color::BLACK, 0.05);
+    }
+    color
 }
 
 fn unread_divider(theme: &AppTheme) -> El {
@@ -565,7 +577,7 @@ fn message_row(
         bubble = bubble.child(
             text(sender.to_owned())
                 .font(theme.kit.ty.text_xsmall_medium)
-                .color(name_color(sender)),
+                .color(name_color(sender, theme.dark, theme.roles.bubble_in)),
         );
     }
     if let Some(media_el) = render_message_media(s, message, theme, max_w, from_me) {
@@ -692,6 +704,9 @@ fn message_row(
                         tx.focus("composer", false);
                     }
                     ActionBarAction::React => {
+                        // ponytail: the bar hides React and More until
+                        // reaction persistence lands (item 16); the arms
+                        // stay wired for that day.
                         if s.quick_react_for.as_ref() == Some(&react_id) {
                             s.quick_react_for = None;
                         } else {
@@ -700,9 +715,11 @@ fn message_row(
                     }
                     ActionBarAction::Copy => {
                         tx.copy(copy_preview.clone());
+                        // Item 16: the toast says only "Copied message" —
+                        // a long or sensitive body must not echo over the
+                        // conversation.
                         s.toasts.show(
-                            ToastSpec::new(ToastKind::Info, "Copied message")
-                                .description(copy_preview.clone()),
+                            ToastSpec::new(ToastKind::Info, "Copied message"),
                             s.toast_now,
                         );
                     }
@@ -770,7 +787,7 @@ fn album_row(s: &Ui, items: &[DisplayMessage], theme: &AppTheme, max_w: f32) -> 
         bubble = bubble.child(
             text(sender.to_owned())
                 .font(theme.kit.ty.text_xsmall_medium)
-                .color(name_color(sender)),
+                .color(name_color(sender, theme.dark, theme.roles.bubble_in)),
         );
     }
     let refs: Vec<&UnifiedMessage> = items.iter().map(|d| &d.message).collect();
