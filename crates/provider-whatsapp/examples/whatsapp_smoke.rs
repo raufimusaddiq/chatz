@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chat_core::{
     AuthState, MediaError, MediaFetcher, MediaKind, MediaRef, MediaSource, MediaVariant,
     MessageContent, MessageId, MessageStatus, Platform, ProviderEvent, RoomId, WhatsAppBackend,
-    backend_from_preference, whatsapp_backend_selection,
+    backend_from_preference, settings_backend_switch, whatsapp_backend_selection,
 };
 use provider_sidecar::logs::redact_log_line;
 use provider_sidecar::{SYNC_HISTORY_WAIT_MS, SYNC_QUIET_MS, sync_history_missing, sync_quiet_completes};
@@ -113,6 +113,30 @@ fn main() {
             && backend_from_preference("native") == WhatsAppBackend::Native
             && backend_from_preference("junk") == WhatsAppBackend::Native,
         "stored names parse leniently with Native fallback",
+    );
+
+    // --- the Settings fallback switch (settings_backend_switch_* laws, T-12) ---
+    let switched =
+        settings_backend_switch(None, WhatsAppBackend::Native, WhatsAppBackend::Sidecar);
+    check(
+        switched == WhatsAppBackend::Sidecar,
+        "the switch persists the picked backend into the stored setting",
+    );
+    check(
+        settings_backend_switch(
+            Some("native"),
+            WhatsAppBackend::Native,
+            WhatsAppBackend::Sidecar,
+        ) == WhatsAppBackend::Sidecar,
+        "the env override never blocks the stored write",
+    );
+    check(
+        whatsapp_backend_selection(None, switched) == WhatsAppBackend::Sidecar,
+        "after a switch the next start follows the stored choice",
+    );
+    check(
+        whatsapp_backend_selection(Some("native"), switched) == WhatsAppBackend::Native,
+        "the env override beats the stored switch at startup",
     );
 
     // --- a recorded HistorySync fixture through the production handler ---

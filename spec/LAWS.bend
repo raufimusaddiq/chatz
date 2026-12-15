@@ -5248,6 +5248,35 @@ law whatsapp_backend_default_native:
   for raw: Nat
   {wa_backend_from_raw(2n+raw) == BackendNative{} : WaBackend}
 
+# ---------------------------------------------------------------------------
+# T-12: WhatsApp backend visibility and the Settings fallback switch
+# ---------------------------------------------------------------------------
+# The Settings switch writes the picked backend into the stored setting even
+# while a CHATMUX_WHATSAPP_BACKEND override is set, so clearing the override
+# restores the user's choice. The switch never resolves the effective backend
+# itself: startup keeps resolving it as wa_backend_selection (env beats
+# stored), so the switch takes effect after a restart, and the Settings
+# diagnostic shows that same resolution. Rust counterparts:
+# chat_core::settings::settings_backend_switch (the write, called from
+# app_ui::settings) and ::whatsapp_backend_selection (the diagnostic).
+
+def settings_backend_switch(env: WaEnv, stored: WaBackend, picked: WaBackend) -> WaBackend:
+  picked
+
+law settings_backend_switch_writes_stored:
+  for env: WaEnv
+  for stored: WaBackend
+  for picked: WaBackend
+  {settings_backend_switch(env, stored, picked) == picked : WaBackend}
+
+law settings_backend_switch_follows_at_restart:
+  for picked: WaBackend
+  {wa_backend_selection(EnvNone{}, settings_backend_switch(EnvNone{}, BackendSidecar{}, picked)) == picked : WaBackend}
+
+law settings_backend_switch_env_beats:
+  for picked: WaBackend
+  {wa_backend_selection(EnvKnown{BackendNative{}}, settings_backend_switch(EnvNone{}, picked, BackendSidecar{})) == BackendNative{} : WaBackend}
+
 # Session reuse vs re-link: a stored session restores Connected without a new
 # pairing; a fresh store -- including one a logout just deleted -- waits for a
 # QR scan. Rust counterpart: provider_whatsapp::wa_native_auth_start, called
