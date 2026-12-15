@@ -90,6 +90,11 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape && s.screen == Screen::Main {
+        // Auth panel is the top layer: Back/Esc folds to Chats, never opens.
+        if crate::conversation::auth_panel_for(s).is_some() {
+            crate::auth::auth_back(s);
+            return true;
+        }
         // Item 19: the nested ladder. Top layer first: zoom-fit, lightbox
         // close, overlays, chat search, expanded conversation, query, clear.
         let lightbox_open = s.media_ui.lightbox.is_some();
@@ -272,13 +277,27 @@ fn fold_body(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
             .min_h(0.0)
             .child(chat_header_strip(s, theme))
             .child(room_list(s, cx, theme)),
-        FoldView::Expanded => col()
-            .key("fold-expanded")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(expanded_identity_bar(s, theme))
-            .child(chat_area(s, cx, theme)),
+        FoldView::Expanded => {
+            // Auth panels carry their own back bar; stacking the room
+            // identity bar above them would double the header.
+            if crate::conversation::auth_panel_for(s).is_some() {
+                // chat_area wraps the panel with its own back bar.
+                col()
+                    .key("fold-expanded")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(chat_area(s, cx, theme))
+            } else {
+                col()
+                    .key("fold-expanded")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(expanded_identity_bar(s, theme))
+                    .child(chat_area(s, cx, theme))
+            }
+        }
     }
 }
 
