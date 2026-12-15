@@ -45,8 +45,8 @@ now encrypted at rest with the OS secret store and written atomically
 (temp + fsync + rename). Delete it to force a fresh login.
 
 - **Windows:** DPAPI user scope (`CryptProtectData`) via the maintained,
-  safe `windows-dpapi` crate. No raw FFI lives in this crate; it is
-  `#![forbid(unsafe_code)]` and the wrapper hides the Win32 unsafe calls.
+  safe `windows-dpapi` crate, wrapped by the shared `session-crypto` crate.
+  No raw FFI lives in provider crates; they are `#![forbid(unsafe_code)]`.
 - **Linux/macOS:** a random 256-bit key is stored in the OS keychain with the
   `keyring` crate (Secret Service on Linux, Keychain on macOS) and the file is
   encrypted with XChaCha20-Poly1305 (`chacha20poly1305`).
@@ -118,14 +118,15 @@ rusqlite; the two define the same C symbols and fail at link time on Windows.
 No unit tests. Run the gate:
 
 ```powershell
-powershell -File spec/check.ps1
+cargo xtask check
 ```
 
-or just the auth/runtime check:
+or just the provider checks:
 
 ```powershell
 cargo run -p provider-telegram --example auth_flow_smoke
 cargo run -p provider-telegram --example session_encryption_smoke
+cargo run -p provider-telegram --example dialog_sync_smoke
 ```
 
 A real phone/OTP login cannot be completed headlessly (it needs a code from

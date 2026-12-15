@@ -59,6 +59,28 @@ pub fn whatsapp_backend_selection(env: Option<&str>, stored: WhatsAppBackend) ->
     }
 }
 
+/// The stored value a Settings backend switch writes: the picked backend,
+/// whether or not a `CHATMUX_WHATSAPP_BACKEND` override is set, so clearing
+/// the override restores the user's choice. The switch never resolves the
+/// effective backend itself: startup keeps resolving it through
+/// [`whatsapp_backend_selection`] (env beats stored), so a switch takes
+/// effect after a restart. Mirrors `settings_backend_switch` in
+/// `spec/LAWS.bend`.
+///
+/// LAW: settings_backend_switch_writes_stored
+/// LAW: settings_backend_switch_follows_at_restart
+/// LAW: settings_backend_switch_env_beats
+pub fn settings_backend_switch(
+    env: Option<&str>,
+    stored: WhatsAppBackend,
+    picked: WhatsAppBackend,
+) -> WhatsAppBackend {
+    // The rule is that the write consults neither: the override only wins at
+    // startup, through whatsapp_backend_selection.
+    let _ = (env, stored);
+    picked
+}
+
 /// A tiny TOML-compatible JSON document written atomically to the app data dir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
