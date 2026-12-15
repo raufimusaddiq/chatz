@@ -333,6 +333,19 @@ pub fn relink_notifies_removal(logout_ok: bool) -> bool {
     !logout_ok
 }
 
+/// The inbox row is a fixed-height rect: the last message renders as one
+/// preview line inside it, so every whitespace run — spaces, tabs, `\r\n`,
+/// `\n`, `\r` — collapses to a single space and both ends are trimmed
+/// before the row draws. Room titles get the same normalisation. Mirrors
+/// `collapse` in `spec/LAWS.bend`.
+///
+/// LAW: preview_collapses_runs
+/// LAW: preview_trims_ends
+/// LAW: preview_collapse_idempotent
+pub fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A room title prefers a contact's full name, then the push name, then a
 /// human JID fallback. Mirrors `app_state_name` in `spec/LAWS.bend`.
 ///
@@ -1689,7 +1702,9 @@ impl AppState {
 
     /// T-33: the title the UI renders. Full app-state name first, then the
     /// push name (or the provider's room name), then the JID fallback. Mirrors
-    /// `app_state_name` via [`preferred_name`].
+    /// `app_state_name` via [`preferred_name`]. The result is normalised to one
+    /// line (see [`collapse_whitespace`]), so a multi-line provider name cannot
+    /// bleed out of the fixed inbox row.
     pub fn room_title(&self, room: &Room) -> String {
         let (full, push) = self
             .contacts
@@ -1701,11 +1716,11 @@ impl AppState {
         } else {
             Some(room.name.as_str())
         };
-        preferred_name(
+        collapse_whitespace(&preferred_name(
             full.as_deref(),
             push.as_deref().or(provider_name),
             room.id.as_str(),
-        )
+        ))
     }
 
     pub fn unread_count(&self, platform: Platform, id: &RoomId) -> u32 {

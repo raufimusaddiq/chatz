@@ -20,7 +20,7 @@ use chat_core::{
     welcome_land_view,
     MediaEvent, MediaFetcher, MediaKey,
     MediaService, MediaSettings, MediaVariant, MessageContent, MessageId, MessageStatus, Platform,
-    PlatformStatus, ProviderEvent, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
+    PlatformStatus, ProviderEvent, Room, RoomId, RoomRecord, Settings, Store, StoreJob, StoreWriter,
     SyncPhase, ThemePreference, UnifiedMessage, WhatsAppBackend, echo_matches_otid, is_live_message,
     notify_decision, notify_on_new_row, notifications_allowed, open_writer,
     own_message_while_shifted, room_record, send_timeout_settle, whatsapp_backend_selection,
@@ -218,6 +218,36 @@ pub fn fold_set_appearance(
     s.settings.theme = theme;
     s.settings.text_zoom = text_zoom;
     s.settings.reduce_motion = reduce_motion;
+}
+
+/// Inbox-preview regression seed: upsert one room, pin it to the top of the
+/// inbox and end it on a single message, so the live list renders `text` as
+/// that row's preview. The demo seed never carries a multi-line last
+/// message; ui_smoke drives the preview law with this.
+pub fn fold_seed_preview_room(
+    s: &mut Ui,
+    platform: Platform,
+    room_id: &RoomId,
+    name: &str,
+    text: &str,
+) {
+    s.app.reduce(ProviderEvent::RoomUpserted {
+        room: Room {
+            id: room_id.clone(),
+            platform,
+            name: name.to_owned(),
+        },
+    });
+    s.pinned_rooms.insert((platform, room_id.clone()));
+    let message = UnifiedMessage::new(
+        platform,
+        room_id.clone(),
+        MessageId::new("seed-preview-1"),
+        now_ms(),
+        false,
+        MessageContent::Text(text.to_owned()),
+    );
+    s.app.reduce(ProviderEvent::MessageReceived { message });
 }
 pub use media::{album_continues, lightbox_step};
 pub use tray::run;

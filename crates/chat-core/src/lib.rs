@@ -64,7 +64,8 @@ pub use settings::{
 pub use state::{
     AppState, BadgeScale, EchoDecision, EchoHolds, ECHO_HOLD_CAP, FetchOutcome, PlatformSlot,
     PlatformStatus, RAM_ROOM_WINDOW, RoomState, RowBadge, SyncState, WindowState,
-    advance_snapshot_watermark, badge_cap, badge_cap_rank, badge_units_scale, compact_badge_label,
+    advance_snapshot_watermark, badge_cap, badge_cap_rank, badge_units_scale, collapse_whitespace,
+    compact_badge_label,
     date_separator, echo_matches_otid, exhausted_after_fetch, fetch_clears_guard,
     fetch_history_settles, fetch_history_throttled, group_continues, history_fetch_allowed,
     inbox_cmp, live_enters_window, merge_restored, next_sync_phase, next_unread_live,

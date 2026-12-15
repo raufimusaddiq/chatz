@@ -2329,6 +2329,35 @@ def Laws.tray_route_opens():
 def Laws.tray_route_no_room():
   {==}
 
+# ---------------------------------------------------------------------------
+# Inbox preview: strictly one line
+# ---------------------------------------------------------------------------
+
+def Laws.preview_collapses_runs():
+  {==}
+
+def Laws.preview_trims_ends():
+  {==}
+
+def Laws.preview_collapse_idempotent():
+  {==}
+
+# ---------------------------------------------------------------------------
+# Search re-run: an identical completed query keeps its hits
+# ---------------------------------------------------------------------------
+
+def Laws.search_rerun_completed_keeps():
+  {==}
+
+def Laws.search_rerun_unfinished_runs():
+  {==}
+
+def Laws.search_rerun_changed_runs():
+  {==}
+
+def Laws.search_rerun_fresh_runs():
+  {==}
+
 def Laws.sign_in_mounts_panel_when_disconnected_expanded():
   {==}
 

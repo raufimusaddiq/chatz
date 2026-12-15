@@ -12,11 +12,11 @@ use std::process::{Command, ExitCode};
 
 use app_ui::{
     Screen, SnapScreen, album_continues, attachment_retry_check, clear_search, drop_paste_file,
-    fold_back, fold_on_settings, fold_open_settings, fold_settings_back, fold_set_appearance,
-    fold_set_auth_username, fold_auth_username, fold_tray_activate, headless_spec_for,
-    headless_spec_for_snap, lightbox_step, name_color, open_room_fold, open_search_fold,
-    platform_supports_files, select_unread_filter, settle_ready_avatar, sweep_pastes,
-    visible_avatar_owners,
+    fold_back, fold_on_settings, fold_open_settings, fold_seed_preview_room, fold_settings_back,
+    fold_set_appearance, fold_set_auth_username, fold_auth_username, fold_tray_activate,
+    headless_spec_for, headless_spec_for_snap, lightbox_step, name_color, open_room_fold,
+    open_search_fold, platform_supports_files, select_unread_filter, settle_ready_avatar,
+    sweep_pastes, visible_avatar_owners,
 };
 use app_ui::design::{controls, theme};
 use chat_core::{
@@ -162,6 +162,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Err(reason) = fold_search_key_checks() {
+        eprintln!("ui_smoke: {reason}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(reason) = fold_preview_checks() {
         eprintln!("ui_smoke: {reason}");
         return ExitCode::FAILURE;
     }
@@ -1239,6 +1243,92 @@ fn fold_search_key_checks() -> Result<(), String> {
     }
     if !errs.is_empty() {
         return Err(format!("Item21: {}", errs.join("; ")));
+    }
+    Ok(())
+}
+
+/// Inbox-preview law, live: a room whose last message is ten newline-separated
+/// lines (mixed `\r\n` and `\n`, emoji, and a long unbroken line) renders its
+/// preview strictly inside the fixed row at every Fold viewport and zoom —
+/// never over the neighbouring rows (the rows are disjoint flex siblings, so
+/// staying inside the row keeps them apart), never over the timestamp or the
+/// unread pill column.
+fn fold_preview_checks() -> Result<(), String> {
+    const REPORT: &str = concat!(
+        "Security report\n",
+        "1. New sign-in from Lagos \u{1f30d} accepted\r\n",
+        "2. Two-factor challenge issued for the admin device\r\n",
+        "3. Recovery codes regenerated (10 codes, old ones expired)\r\n",
+        "4. Suspended session terminated on the Windows workstation\r\n",
+        "5. API token rotated after the leak report \u{1f510}\r\n",
+        "6. Backup pass completed: 41.2 MB uploaded, 0 failures, checksums verified end to end\r\n",
+        "7. Webhook endpoint answered 200 for 128 deliveries\r\n",
+        "8. Rate-limit headroom restored after the burst window closed\r\n",
+        "9. Audit log shipped to the cold store (1,204 events)\r\n",
+        "10. Review complete \u{2014} no action needed, ship it \u{1f680}",
+    );
+    let mut runtime = App::new(headless_spec_for(Screen::Main))
+        .headless_runtime((900.0, 600.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|s, _tx| {
+        fold_seed_preview_room(
+            s,
+            Platform::Telegram,
+            &RoomId::new("tg-report"),
+            "Security report",
+            REPORT,
+        );
+    });
+    for (vw, vh) in FOLD_VIEWPORTS {
+        for zoom in FOLD_ZOOMS {
+            runtime.set_viewport((vw, vh), 1.0);
+            runtime.update(|s, _| {
+                fold_set_appearance(s, ThemePreference::Dark, zoom, false);
+            });
+            runtime.frame(0.0);
+            runtime.settle_all();
+            runtime.frame(0.0);
+            let (Some((row, _)), Some((preview, _)), Some((meta, _))) = (
+                runtime.presented("room-telegram-tg-report"),
+                runtime.presented("room-preview-telegram-tg-report"),
+                runtime.presented("room-meta-telegram-tg-report"),
+            ) else {
+                return Err(format!(
+                    "Inbox-preview: row missing at {}x{} {}%",
+                    vw, vh, zoom
+                ));
+            };
+            let [rx, ry, rw, rh] = row;
+            let [px, py, pw, ph] = preview;
+            let [mx, my, mw, mh] = meta;
+            let mut errs: Vec<String> = Vec::new();
+            if px < rx - 0.5
+                || py < ry - 0.5
+                || px + pw > rx + rw + 0.5
+                || py + ph > ry + rh + 0.5
+            {
+                errs.push(format!(
+                    "preview {px},{py} {pw}x{ph} escapes row {rx},{ry} {rw}x{rh}"
+                ));
+            }
+            if px < mx + mw && mx < px + pw && py < my + mh && my < py + ph {
+                errs.push(format!(
+                    "preview {px},{py} {pw}x{ph} overlaps meta {mx},{my} {mw}x{mh}"
+                ));
+            }
+            if (rh - 60.0).abs() > 1.0 {
+                errs.push(format!("row height {rh} != 60"));
+            }
+            if !errs.is_empty() {
+                return Err(format!(
+                    "Inbox-preview: at {}x{} {}%: {}",
+                    vw,
+                    vh,
+                    zoom,
+                    errs.join("; ")
+                ));
+            }
+        }
     }
     Ok(())
 }

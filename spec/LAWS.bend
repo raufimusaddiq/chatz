@@ -6359,6 +6359,122 @@ law tray_route_opens:
 law tray_route_no_room:
   {tray_route_has_room(False{}) == False{} : Bool}
 
+# ---------------------------------------------------------------------------
+# Inbox preview: strictly one line
+# ---------------------------------------------------------------------------
+# The unified inbox row is a fixed-height rect: the last message renders as
+# one preview line inside it, so a multi-line message (an 8-line security
+# report, a 2-line release note) can never bleed into the rows above or
+# below, the timestamp or the unread pill. Every whitespace run — \r\n, \n,
+# \r, \t and spaces — collapses to one space, and the preview is trimmed at
+# both ends before it renders; room titles get the same normalisation. It
+# is a pure function of the message text and idempotent, so a preview that
+# is already single-line renders unchanged. A character is modelled as its
+# whitespace flag: True{} is any space, tab or break, False{} any other
+# glyph.
+# Rust counterpart: chat_core::state::collapse_whitespace, routed through
+# AppState::room_title and room_list::room_preview.
+
+# One whitespace run contributes at most one space: keep a character only
+# when the previously kept one is not whitespace.
+def dedup_runs(+chars: +List<Bool>, last_ws: Bool) -> +List<Bool>:
+  match chars:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      match h:
+        case True{}:
+          match last_ws:
+            case True{}:
+              dedup_runs(t, True{})
+            case False{}:
+              Con{h, dedup_runs(t, True{})}
+        case False{}:
+          Con{h, dedup_runs(t, False{})}
+
+# The leading run goes whole; the first content character starts the
+# preview.
+def trim_leading(+chars: +List<Bool>) -> +List<Bool>:
+  match chars:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      match h:
+        case True{}:
+          trim_leading(t)
+        case False{}:
+          Con{h, t}
+
+# The final character: content stays, a whitespace run goes whole.
+def trim_last(h: Bool) -> +List<Bool>:
+  match h:
+    case True{}:
+      Nil{}
+    case False{}:
+      Con{h, Nil{}}
+
+# A trailing run with no content after it goes whole.
+def trim_trailing(+chars: +List<Bool>) -> +List<Bool>:
+  match chars:
+    case Nil{}:
+      Nil{}
+    case Con{+h, +t}:
+      match t:
+        case Nil{}:
+          trim_last(h)
+        case Con{+h2, +t2}:
+          Con{h, trim_trailing(t)}
+
+def collapse(+chars: +List<Bool>) -> +List<Bool>:
+  trim_trailing(trim_leading(dedup_runs(chars, False{})))
+
+# The smoke's multi-line report seed as whitespace flags: content broken by
+# \r\n / \n / \t runs, ending on a trailing double space.
+def report_lines() -> +List<Bool>:
+  Con{False{}, Con{True{}, Con{False{}, Con{True{}, Con{False{}, Con{True{}, Con{False{}, Con{True{}, Con{True{}, Nil{}}}}}}}}}}
+
+law preview_collapses_runs:
+  {collapse(report_lines()) == Con{False{}, Con{True{}, Con{False{}, Con{True{}, Con{False{}, Con{True{}, Con{False{}, Nil{}}}}}}}} : +List<Bool>}
+
+law preview_trims_ends:
+  {collapse(Con{True{}, Con{False{}, Con{True{}, Nil{}}}}) == Con{False{}, Nil{}} : +List<Bool>}
+
+law preview_collapse_idempotent:
+  {collapse(collapse(report_lines())) == collapse(report_lines()) : +List<Bool>}
+
+# ---------------------------------------------------------------------------
+# Search re-run: an identical completed query keeps its hits
+# ---------------------------------------------------------------------------
+# The debounced search run re-fires without a typed change (the field's
+# display sync), and the search field's Enter re-submits the same query.
+# An identical query that already completed keeps the loaded hits instead
+# of clearing them; a changed query or an unfinished load always re-runs
+# from the first page. Rust counterpart: app_ui::room_list::search_rerun,
+# the guard inside run_search, called from poll and the search fields.
+
+def search_rerun(same: Bool, done: Bool) -> Bool:
+  match same:
+    case True{}:
+      match done:
+        case True{}:
+          False{}
+        case False{}:
+          True{}
+    case False{}:
+      True{}
+
+law search_rerun_completed_keeps:
+  {search_rerun(True{}, True{}) == False{} : Bool}
+
+law search_rerun_unfinished_runs:
+  {search_rerun(True{}, False{}) == True{} : Bool}
+
+law search_rerun_changed_runs:
+  {search_rerun(False{}, True{}) == True{} : Bool}
+
+law search_rerun_fresh_runs:
+  {search_rerun(False{}, False{}) == True{} : Bool}
+
 # Sign-in mount: a disconnected platform's auth panel is visible exactly in
 # Expanded (chat_area), so starting sign-in for one lands in Expanded and
 # Back/Esc leaves it to List. A connected platform never mounts a panel:

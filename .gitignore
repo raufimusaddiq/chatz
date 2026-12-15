@@ -9,3 +9,4 @@ telegram.json
 slack.json
 *.tokens
 .chatmux/
+.chatmux-sidecar/
