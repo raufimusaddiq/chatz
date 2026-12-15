@@ -1996,6 +1996,35 @@ def Laws.lightbox_next_stops_at_end():
   {==}
 
 # ---------------------------------------------------------------------------
+# Item 9: message emoji reactions
+# ---------------------------------------------------------------------------
+
+def Laws.reaction_add_absent_adds():
+  {==}
+
+def Laws.reaction_add_dedups():
+  {==}
+
+def Laws.reaction_add_idempotent():
+  {==}
+
+def Laws.reaction_remove_removes():
+  {==}
+
+def Laws.reaction_remove_idempotent():
+  {==}
+
+def Laws.reaction_sync_last_write_wins():
+  {==}
+
+def Laws.reaction_toggle_picks_absent():
+  {==}
+
+def Laws.reaction_toggle_clears_present():
+  {==}
+
+def Laws.reaction_failure_rolls_back():
+  {==}
 # Telegram archived chats sync (folder 1)
 # ---------------------------------------------------------------------------
 

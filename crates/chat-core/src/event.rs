@@ -209,6 +209,18 @@ pub enum ProviderEvent {
         platform: Platform,
         text: String,
     },
+    /// Item 9: one emoji reaction changed on a message — a remote sync from
+    /// the provider. `present` is the target state (true adds, false
+    /// removes); the reducer applies the pure `apply_reaction` rule, so a
+    /// duplicated or reordered event converges (law
+    /// `reaction_sync_last_write_wins`).
+    ReactionChanged {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
+    },
 }
 
 impl ProviderEvent {
@@ -228,7 +240,8 @@ impl ProviderEvent {
             | Self::SyncProgress { platform, .. }
             | Self::ContactUpserted { platform, .. }
             | Self::AvatarUpserted { platform, .. }
-            | Self::Notice { platform, .. } => *platform,
+            | Self::Notice { platform, .. }
+            | Self::ReactionChanged { platform, .. } => *platform,
             Self::RoomUpserted { room } => room.platform,
             Self::MessageReceived { message } => message.platform(),
             Self::MediaUpserted { media } => media.platform,
@@ -324,6 +337,17 @@ pub enum AppAction {
     /// restored from the contacts table before providers connect.
     ContactsRestored {
         contacts: Vec<RestoredContact>,
+    },
+    /// Item 9: the user toggled one emoji reaction on a message. The reducer
+    /// applies the pure `apply_reaction` rule to the RAM row (add/toggle/
+    /// remove, deduplicated); the caller persists it through the store. The
+    /// provider echo of the same event converges by the same law.
+    ReactionChanged {
+        platform: Platform,
+        room_id: RoomId,
+        message_id: MessageId,
+        emoji: String,
+        present: bool,
     },
 }
 
@@ -473,5 +497,17 @@ pub enum SidecarCommand {
     /// T-33: log the linked WhatsApp device out cleanly, delete the local
     /// session and return to a fresh QR. No other platform accepts it.
     Relink,
+    /// Item 9: set or clear one emoji reaction on a WhatsApp message.
+    /// `sender` is the target message's author JID (`None` for our own),
+    /// which WhatsApp needs to key the reaction. Meta platforms have no
+    /// reaction primitive; the UI gates on the capability flag.
+    SetReaction {
+        room_id: RoomId,
+        message_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<RoomId>,
+        emoji: String,
+        present: bool,
+    },
     Stop,
 }
