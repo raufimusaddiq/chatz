@@ -388,6 +388,23 @@ fn main() {
         "Unchanged emits no event",
     );
 
+    // --- Item 19: explicit room open enqueues a whole-chat MarkRead ---
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<provider_whatsapp::WhatsAppCommand>(4);
+        let provider = provider_whatsapp::WhatsAppProvider::new(tx);
+        let open_room = chat_core::RoomId::new("5511@s.whatsapp.net");
+        check(
+            provider.mark_read(open_room.clone()).is_ok(),
+            "native mark_read enqueues without a worker",
+        );
+        match rx.try_recv() {
+            Ok(provider_whatsapp::WhatsAppCommand::MarkRead { room }) => {
+                check(room == open_room, "native mark_read carries the opened room");
+            }
+            _ => check(false, "native mark_read enqueues MarkRead"),
+        }
+    }
+
     // --- T-50 feature parity fixtures ---
     check_app_state_parity();
     check_on_demand_history_parity();

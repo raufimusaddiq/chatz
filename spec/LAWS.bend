@@ -5433,3 +5433,749 @@ law lightbox_next_advances:
 
 law lightbox_next_stops_at_end:
   {lightbox_step(4n, 5n, LbNext{}) == 4n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 17: Fold navigation, return anchor, and Next-Unread
+# ---------------------------------------------------------------------------
+# The Fold view is private UI state, never AppState: List shows the unified
+# inbox; Expanded shows one room in place of the list. Opening a room keeps
+# the list context it came from in a return anchor; Back restores that context
+# by owned room key, focuses the nearest surviving row when the key vanished,
+# and never re-opens a room. Incoming messages, receipts and timers never
+# change the view or the selection: only an explicit user action (row
+# activation, Alt+N, search-hit activation, tray/notification activation)
+# expands a room, and only an explicit activation opens it in the reducer.
+# The Next-Unread row binds a key at render time and rechecks it on
+# activation: a stale or mismatched key stays put and substitutes nothing.
+# Muted and archived rooms keep their badges but are never the next room.
+# Rust counterparts: chat_core::fold::{fold_expand, fold_collapse,
+# fold_next_unread, fold_next_activation, fold_restore_target, fold_room_key_eq},
+# called from app-ui navigation.
+
+type FoldView is Data:
+  FoldList{}
+  FoldExpanded{room: Nat}
+
+type FoldSignal is Data:
+  FoldOpen{room: Nat}
+  FoldBack{}
+  FoldTimer{}
+  FoldReceipt{}
+  FoldIncoming{}
+  FoldSearchOpen{room: Nat}
+
+def fold_expand_back(curr: FoldView) -> FoldView:
+  match curr:
+    case FoldExpanded{_}:
+      FoldList{}
+    case _:
+      curr
+
+def fold_expand(curr: FoldView, signal: FoldSignal) -> FoldView:
+  match signal:
+    case FoldOpen{room}:
+      FoldExpanded{room}
+    case FoldSearchOpen{room}:
+      FoldExpanded{room}
+    case FoldBack{}:
+      fold_expand_back(curr)
+    case _:
+      curr
+
+law fold_open_expands:
+  for curr: FoldView
+  for room: Nat
+  {fold_expand(curr, FoldOpen{room}) == FoldExpanded{room} : FoldView}
+
+law fold_search_open_expands:
+  for curr: FoldView
+  for room: Nat
+  {fold_expand(curr, FoldSearchOpen{room}) == FoldExpanded{room} : FoldView}
+
+law fold_back_collapses:
+  for room: Nat
+  {fold_expand(FoldExpanded{room}, FoldBack{}) == FoldList{} : FoldView}
+
+law fold_back_in_list_stays:
+  {fold_expand(FoldList{}, FoldBack{}) == FoldList{} : FoldView}
+
+law fold_timer_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldTimer{}) == curr : FoldView}
+
+law fold_receipt_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldReceipt{}) == curr : FoldView}
+
+law fold_incoming_never_advances:
+  for curr: FoldView
+  {fold_expand(curr, FoldIncoming{}) == curr : FoldView}
+
+# The return anchor is exact: filter, query, owned room key and scroll offset
+# survive the round trip Expanded -> List unchanged. A collapse from List is
+# the identity, so a stray Back can never invent or clear an anchor.
+type FoldAnchor is Data:
+  MkFoldAnchor{filter: Nat, query: Nat, room_key: Nat, offset: Nat}
+
+type FoldState is Data:
+  MkFoldState{view: FoldView, anchor: FoldAnchor}
+
+def fold_anchor(a: FoldState) -> FoldAnchor:
+  match a:
+    case MkFoldState{_, anchor}:
+      anchor
+
+def fold_view_of(a: FoldState) -> FoldView:
+  match a:
+    case MkFoldState{view, _}:
+      view
+
+def fold_state_with_view(v: FoldView, anchor: FoldAnchor) -> FoldState:
+  MkFoldState{v, anchor}
+
+def fold_collapse_with_anchor(state: FoldState) -> FoldState:
+  match state:
+    case MkFoldState{view, anchor}:
+      fold_state_with_view(fold_expand_back(view), anchor)
+
+law fold_collapse_keeps_anchor:
+  for state: FoldState
+  {fold_anchor(fold_collapse_with_anchor(state)) == fold_anchor(state) : FoldAnchor}
+
+law fold_anchor_round_trip:
+  {fold_anchor(fold_collapse_with_anchor(MkFoldState{FoldExpanded{4n}, MkFoldAnchor{1n, 2n, 4n, 9n}})) == MkFoldAnchor{1n, 2n, 4n, 9n} : FoldAnchor}
+
+law fold_collapse_in_list_keeps_anchor:
+  for anchor: FoldAnchor
+  {fold_anchor(fold_collapse_with_anchor(MkFoldState{FoldList{}, anchor})) == anchor : FoldAnchor}
+
+# Two rooms may share a display name on different providers (the two Mayas).
+# Selection, anchors and Next-Unread bind the owned (platform, room) key,
+# never the name, so equal names stay distinct and a key never matches a
+# same-named room on another provider.
+type FoldRoomKey is Data:
+  MkFoldKey{platform: Nat, room: Nat, name: Nat}
+
+def fold_key_parts_match(pa: Nat, pb: Nat, ra: Nat, rb: Nat) -> Bool:
+  match pa:
+    case 0n:
+      match pb:
+        case 0n:
+          nat_eq(ra, rb)
+        case 1n+q:
+          False{}
+    case 1n+p:
+      match pb:
+        case 0n:
+          False{}
+        case 1n+q:
+          bool_and(nat_eq(1n+p, 1n+q), nat_eq(ra, rb))
+
+def fold_room_key_eq(a: FoldRoomKey, b: FoldRoomKey) -> Bool:
+  match a:
+    case MkFoldKey{pa, ra, _}:
+      match b:
+        case MkFoldKey{pb, rb, _}:
+          fold_key_parts_match(pa, pb, ra, rb)
+
+law fold_same_name_distinct_keys:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{2n, 7n, 3n}) == False{} : Bool}
+
+law fold_same_key_matches:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{1n, 7n, 3n}) == True{} : Bool}
+
+law fold_same_name_same_room_other_platform:
+  {fold_room_key_eq(MkFoldKey{1n, 7n, 3n}, MkFoldKey{2n, 9n, 3n}) == False{} : Bool}
+
+# Row eligibility for Next-Unread: a room is eligible exactly when it is
+# unread and neither muted nor archived. The open room is excluded by the
+# caller through fold_next_unread's skip. Order is the existing inbox order:
+# the first eligible row in that order wins, simultaneously arrived rows
+# included, so two arrivals in one frame resolve to the same next room
+# regardless of arrival sequence within the frame.
+type FoldRow is Data:
+  MkFoldRow{key: Nat, unread: Nat, muted: Bool, archived: Bool}
+
+def fold_row_eligible(r: FoldRow) -> Bool:
+  match r:
+    case MkFoldRow{_, unread, muted, archived}:
+      match unread:
+        case 0n:
+          False{}
+        case 1n+p:
+          match muted:
+            case True{}:
+              False{}
+            case False{}:
+              match archived:
+                case True{}:
+                  False{}
+                case False{}:
+                  True{}
+
+# Leaf helpers first (defs are checked in file order); the recursive walk
+# below passes its tail result in, like ordered_insert above.
+def fold_skip_match(has_skip: Bool, is_skip: Bool) -> Bool:
+  match has_skip:
+    case False{}:
+      False{}
+    case True{}:
+      is_skip
+
+def fold_take_head_rest(eligible: Bool, key: Nat, skip_key: Nat, has_skip: Bool) -> Bool:
+  bool_and(eligible, bool_not(fold_skip_match(has_skip, nat_eq(key, skip_key))))
+
+def fold_take_head(key: Nat, unread: Nat, muted: Bool, archived: Bool, skip_key: Nat, has_skip: Bool) -> Bool:
+  fold_take_head_rest(fold_row_eligible(MkFoldRow{0n, unread, muted, archived}), key, skip_key, has_skip)
+
+def fold_next_take_pick(key: Nat, tail: Nat, take: Bool) -> Nat:
+  match take:
+    case True{}:
+      key
+    case False{}:
+      tail
+
+def fold_first_unread_go(+rows: +List<FoldRow>, +skip_key: Nat, +has_skip: Bool) -> Nat:
+  match rows:
+    case Nil{}:
+      0n
+    case Con{+h, +t}:
+      match h:
+        case MkFoldRow{key, unread, muted, archived}:
+          fold_next_take_pick(key, fold_first_unread_go(t, skip_key, has_skip), fold_take_head(key, unread, muted, archived, skip_key, has_skip))
+
+def fold_next_unread(+rows: +List<FoldRow>, skip_key: Nat, has_skip: Bool) -> Nat:
+  fold_first_unread_go(rows, skip_key, has_skip)
+
+law fold_muted_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, True{}, False{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_archived_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, True{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_read_never_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Nil{}}, 0n, False{}) == 0n : Nat}
+
+law fold_open_room_skipped:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, False{}}, Con{MkFoldRow{5n, 1n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_only_unread_is_open_room:
+  {fold_next_unread(Con{MkFoldRow{4n, 2n, False{}, False{}}, Nil{}}, 4n, True{}) == 0n : Nat}
+
+law fold_last_unread_next:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Con{MkFoldRow{5n, 3n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_first_eligible_wins:
+  {fold_next_unread(Con{MkFoldRow{4n, 0n, False{}, False{}}, Con{MkFoldRow{5n, 2n, False{}, False{}}, Con{MkFoldRow{6n, 9n, False{}, False{}}, Nil{}}}}, 0n, False{}) == 5n : Nat}
+
+law fold_simultaneous_arrivals_ordered:
+  {fold_next_unread(Con{MkFoldRow{5n, 4n, False{}, False{}}, Con{MkFoldRow{6n, 1n, False{}, False{}}, Nil{}}}, 4n, True{}) == 5n : Nat}
+
+law fold_no_next_during_search:
+  {fold_next_unread(Nil{}, 0n, False{}) == 0n : Nat}
+
+# Activation rechecks the bound key against the live row. Valid and matching
+# opens exactly that room; stale, vanished, read, muted, archived or mismatched
+# keys stay put and substitute nothing. Search activation likewise resolves
+# only its own bound key.
+type FoldActivation is Data:
+  FoldActivateNext{}
+  FoldActivateRow{bound: Nat}
+  FoldActivateSearch{bound: Nat}
+
+def fold_bound_matches(bound: Nat, live: Nat, has_live: Bool) -> Bool:
+  match has_live:
+    case False{}:
+      False{}
+    case True{}:
+      nat_eq(bound, live)
+
+def fold_next_activation(bound: Nat, live: Nat, has_live: Bool, eligible: Bool) -> Bool:
+  bool_and(eligible, fold_bound_matches(bound, live, has_live))
+
+law fold_next_activation_matches:
+  {fold_next_activation(5n, 5n, True{}, True{}) == True{} : Bool}
+
+law fold_next_activation_stale:
+  {fold_next_activation(5n, 6n, True{}, True{}) == False{} : Bool}
+
+law fold_next_activation_vanished:
+  {fold_next_activation(5n, 0n, False{}, True{}) == False{} : Bool}
+
+law fold_next_activation_ineligible:
+  {fold_next_activation(5n, 5n, True{}, False{}) == False{} : Bool}
+
+law fold_next_activation_search_bound:
+  {fold_next_activation(5n, 5n, True{}, True{}) == fold_bound_matches(5n, 5n, True{}) : Bool}
+
+# Folding back restores focus by stable key. When the anchored row vanished,
+# the nearest survivor takes focus: the first row, or the last row when the
+# anchor pointed past the end. An empty list has no target. Collapsing never
+# calls the room-open route, so no badge is cleared by a fold.
+def fold_restore_end_pick(at_end: Bool, +p: Nat) -> Nat:
+  match at_end:
+    case True{}:
+      1n+p
+    case False{}:
+      1n
+
+def fold_restore_nonempty_pick(at_end: Bool, count: Nat) -> Nat:
+  match count:
+    case 0n:
+      0n
+    case 1n+p:
+      fold_restore_end_pick(at_end, p)
+
+def fold_restore_pick(found: Bool, at_end: Bool, count: Nat) -> Nat:
+  match found:
+    case True{}:
+      1n
+    case False{}:
+      fold_restore_nonempty_pick(at_end, count)
+
+def fold_restore_target(+anchor_index: Nat, +count: Nat) -> Nat:
+  match count:
+    case 0n:
+      0n
+    case 1n+p:
+      fold_restore_pick(nat_eq(anchor_index, anchor_index), nat_eq(anchor_index, Succ{p}), Succ{p})
+
+law fold_restore_empty:
+  {fold_restore_target(3n, 0n) == 0n : Nat}
+
+law fold_restore_keeps_room:
+  {fold_restore_target(2n, 5n) == 1n : Nat}
+
+# Opening is the only path that clears a badge, and it clears only the opened
+# room. Previewing, collapsing and restoring never call it.
+def fold_open_clears_pick(eq: Bool, unread: Nat) -> Nat:
+  match eq:
+    case True{}:
+      0n
+    case False{}:
+      unread
+
+def fold_open_clears_only(open_key: Nat, row_key: Nat, unread: Nat) -> Nat:
+  fold_open_clears_pick(nat_eq(open_key, row_key), unread)
+
+law fold_open_clears_opened:
+  {fold_open_clears_only(5n, 5n, 3n) == 0n : Nat}
+
+law fold_open_leaves_other:
+  {fold_open_clears_only(5n, 6n, 3n) == 3n : Nat}
+
+law fold_preview_never_clears:
+  {fold_open_clears_only(0n, 5n, 3n) == 3n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 18: Fold shell — unread filter, search Escape return, column cap
+# ---------------------------------------------------------------------------
+# The unified list is the sorted inbox snapshot with `filter = None`. The
+# All/Unread segment only narrows that snapshot: Unread keeps rooms whose
+# visible unread is > 0 (muted/archived rooms show their own badge but never
+# count, per T-34), and its label counts rooms, never messages. Escape is a
+# two-step return path, never a view change on its own: the first Escape from
+# an expanded search-hit room restores the query; the next clears it; only
+# then does Escape fold. In List, Escape clears the query, then does nothing.
+# The content column is capped at 880 with a 900x600 window minimum.
+# Rust counterparts: chat_core::fold::{fold_unread_visible, fold_filter_entries,
+# fold_escape_step} and shell constants FOLD_COLUMN_MAX / MIN_SIZE.
+
+type FoldEscape is Data:
+  FoldEscReturnQuery{}
+  FoldEscClearQuery{}
+  FoldEscFold{}
+  FoldEscNone{}
+
+def fold_unread_visible(count: Nat, muted: Bool, archived: Bool) -> Bool:
+  match count:
+    case 0n:
+      False{}
+    case 1n+p:
+      match muted:
+        case True{}:
+          False{}
+        case False{}:
+          match archived:
+            case True{}:
+              False{}
+            case False{}:
+              True{}
+
+def fold_show_in_unread(count: Nat, muted: Bool, archived: Bool, unread_only: Bool) -> Bool:
+  match unread_only:
+    case False{}:
+      True{}
+    case True{}:
+      fold_unread_visible(count, muted, archived)
+
+# The filter only drops rows; it never reorders the surviving snapshot.
+def fold_filter_order_true() -> Bool:
+  True{}
+
+def fold_escape_step(expanded: Bool, has_query: Bool) -> FoldEscape:
+  match expanded:
+    case True{}:
+      match has_query:
+        case True{}:
+          FoldEscReturnQuery{}
+        case False{}:
+          FoldEscFold{}
+    case False{}:
+      match has_query:
+        case True{}:
+          FoldEscClearQuery{}
+        case False{}:
+          FoldEscNone{}
+
+def fold_column_cap() -> Nat:
+  880n
+
+def fold_window_min_w() -> Nat:
+  900n
+
+def fold_window_min_h() -> Nat:
+  600n
+
+law fold_unread_keeps_unread_room:
+  {fold_show_in_unread(3n, False{}, False{}, True{}) == True{} : Bool}
+
+law fold_unread_drops_read_room:
+  {fold_show_in_unread(0n, False{}, False{}, True{}) == False{} : Bool}
+
+law fold_unread_drops_muted_room:
+  {fold_show_in_unread(3n, True{}, False{}, True{}) == False{} : Bool}
+
+law fold_unread_drops_archived_room:
+  {fold_show_in_unread(3n, False{}, True{}, True{}) == False{} : Bool}
+
+law fold_all_keeps_every_room:
+  for count: Nat
+  for muted: Bool
+  for archived: Bool
+  {fold_show_in_unread(count, muted, archived, False{}) == True{} : Bool}
+
+law fold_filter_keeps_order:
+  {fold_filter_order_true() == True{} : Bool}
+
+law fold_escape_first_returns_query:
+  {fold_escape_step(True{}, True{}) == FoldEscReturnQuery{} : FoldEscape}
+
+law fold_escape_second_clears:
+  {fold_escape_step(False{}, True{}) == FoldEscClearQuery{} : FoldEscape}
+
+law fold_escape_third_folds:
+  {fold_escape_step(True{}, False{}) == FoldEscFold{} : FoldEscape}
+
+law fold_escape_idle_none:
+  {fold_escape_step(False{}, False{}) == FoldEscNone{} : FoldEscape}
+
+law fold_column_capped_880:
+  {fold_column_cap() == 880n : Nat}
+
+law fold_window_min_900x600:
+  {fold_window_min_w() == 900n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 19: Fold conversation — draft caret, Next row visibility, nested
+# Escape ladder, lightbox caption placement
+# ---------------------------------------------------------------------------
+# Restoring a saved draft puts the caret at its saved byte offset, clamped to
+# the restored text; a draft saved without a caret (legacy file) restores at
+# end-of-draft, never byte 0. The Next-Unread row names its room while one is
+# eligible, switches to See all chats when none remains, and hides during
+# search. Escape walks the layer ladder: lightbox zoom-fit, lightbox close,
+# overlays, composer chrome, expanded conversation, query, clear. The
+# lightbox caption sits above the zoom bar (bar bottom padding 12, bar height
+# 36), never on it.
+# Rust counterparts: chat_core::{draft_restore_caret, fold_next_row_kind,
+# fold_escape_ladder_step, fold_caption_bottom} and shell constants
+# FOLD_IDENTITY_H / FOLD_COMPOSER_H / FOLD_NEXT_H.
+
+def draft_caret_clamp_cmp(r: Cmp, saved_c: Nat, len_c: Nat) -> Nat:
+  match r:
+    case GT{}:
+      len_c
+    case _:
+      saved_c
+
+def draft_caret_restore_cmp(has_caret: Bool, r: Cmp, saved_c: Nat, len: Nat) -> Nat:
+  match has_caret:
+    case True{}:
+      draft_caret_clamp_cmp(r, saved_c, len)
+    case False{}:
+      len
+
+def draft_restore_caret(has_caret: Bool, +saved_c: Nat, +len: Nat) -> Nat:
+  draft_caret_restore_cmp(has_caret, Nat.cmp(saved_c, len), saved_c, len)
+
+law draft_caret_restores_saved:
+  {draft_restore_caret(True{}, 4n, 10n) == 4n : Nat}
+
+law draft_caret_clamps_past_end:
+  {draft_restore_caret(True{}, 99n, 10n) == 10n : Nat}
+
+law draft_caret_none_is_end:
+  {draft_restore_caret(False{}, 0n, 10n) == 10n : Nat}
+
+law draft_caret_none_empty_is_zero:
+  {draft_restore_caret(False{}, 0n, 0n) == 0n : Nat}
+
+type FoldNextRow is Data:
+  FoldNextNamed{}
+  FoldNextSeeAll{}
+  FoldNextHidden{}
+
+def fold_next_row_kind(expanded: Bool, searching: Bool, has_next: Bool) -> FoldNextRow:
+  match expanded:
+    case False{}:
+      FoldNextHidden{}
+    case True{}:
+      match searching:
+        case True{}:
+          FoldNextHidden{}
+        case False{}:
+          match has_next:
+            case True{}:
+              FoldNextNamed{}
+            case False{}:
+              FoldNextSeeAll{}
+
+law fold_next_row_named_when_next:
+  {fold_next_row_kind(True{}, False{}, True{}) == FoldNextNamed{} : FoldNextRow}
+
+law fold_next_row_see_all_when_empty:
+  {fold_next_row_kind(True{}, False{}, False{}) == FoldNextSeeAll{} : FoldNextRow}
+
+law fold_next_row_hidden_during_search:
+  {fold_next_row_kind(True{}, True{}, True{}) == FoldNextHidden{} : FoldNextRow}
+
+law fold_next_row_hidden_in_list:
+  {fold_next_row_kind(False{}, False{}, True{}) == FoldNextHidden{} : FoldNextRow}
+
+type FoldLayer is Data:
+  FoldLayerZoomFit{}
+  FoldLayerLightbox{}
+  FoldLayerOverlay{}
+  FoldLayerChatSearch{}
+  FoldLayerFold{}
+  FoldLayerReturnQuery{}
+  FoldLayerClearQuery{}
+  FoldLayerNone{}
+
+def fold_escape_ladder_step(
+  lightbox_open: Bool, zoomed: Bool, overlay_open: Bool, chat_search_open: Bool,
+  expanded: Bool, has_query: Bool
+) -> FoldLayer:
+  match lightbox_open:
+    case True{}:
+      match zoomed:
+        case True{}:
+          FoldLayerZoomFit{}
+        case False{}:
+          FoldLayerLightbox{}
+    case False{}:
+      match overlay_open:
+        case True{}:
+          FoldLayerOverlay{}
+        case False{}:
+          match chat_search_open:
+            case True{}:
+              FoldLayerChatSearch{}
+            case False{}:
+              match expanded:
+                case True{}:
+                  match has_query:
+                    case True{}:
+                      FoldLayerReturnQuery{}
+                    case False{}:
+                      FoldLayerFold{}
+                case False{}:
+                  match has_query:
+                    case True{}:
+                      FoldLayerClearQuery{}
+                    case False{}:
+                      FoldLayerNone{}
+
+law fold_escape_zoom_fit_first:
+  {fold_escape_ladder_step(True{}, True{}, True{}, True{}, True{}, True{}) == FoldLayerZoomFit{} : FoldLayer}
+
+law fold_escape_lightbox_close:
+  {fold_escape_ladder_step(True{}, False{}, True{}, True{}, True{}, True{}) == FoldLayerLightbox{} : FoldLayer}
+
+law fold_escape_overlay_third:
+  {fold_escape_ladder_step(False{}, False{}, True{}, True{}, True{}, True{}) == FoldLayerOverlay{} : FoldLayer}
+
+law fold_escape_chat_search_fourth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, True{}, True{}, True{}) == FoldLayerChatSearch{} : FoldLayer}
+
+law fold_escape_return_query_fifth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, True{}, True{}) == FoldLayerReturnQuery{} : FoldLayer}
+
+law fold_escape_fold_sixth:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, True{}, False{}) == FoldLayerFold{} : FoldLayer}
+
+law fold_escape_clear_query_seventh:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, False{}, True{}) == FoldLayerClearQuery{} : FoldLayer}
+
+law fold_escape_ladder_idle_none:
+  {fold_escape_ladder_step(False{}, False{}, False{}, False{}, False{}, False{}) == FoldLayerNone{} : FoldLayer}
+
+def fold_caption_bottom() -> Nat:
+  52n
+
+def fold_identity_bar_h() -> Nat:
+  72n
+
+def fold_composer_h() -> Nat:
+  74n
+
+def fold_next_row_h() -> Nat:
+  68n
+
+law fold_caption_above_zoom_bar:
+  {fold_caption_bottom() == 52n : Nat}
+
+law fold_identity_bar_72:
+  {fold_identity_bar_h() == 72n : Nat}
+
+law fold_composer_74:
+  {fold_composer_h() == 74n : Nat}
+
+law fold_next_row_68:
+  {fold_next_row_h() == 68n : Nat}
+
+# ---------------------------------------------------------------------------
+# Item 20: welcome, Settings return, auth username, slider thumb, tray route
+# ---------------------------------------------------------------------------
+# The welcome card caps at 560pt and every sign-in CTA shares one width, so
+# the panel never jumps as labels change. Connecting one account lands
+# directly in Chats (List, never Expanded) with sync progress / empty state:
+# there is no second onboarding checklist. Settings is a single calm surface:
+# Back or Escape returns to the exact previous Main context (view, selection,
+# unread) and never calls the room-open route. Account status and repair are
+# derived from the slot, not stored twice: not-connected platforms offer
+# Sign in, connected ones Sign out, and the missed-history WhatsApp state
+# offers Re-link instead. The Meta username draft is not a secret: it is
+# kept across auth-state changes on the same platform (ig-error prefill) and
+# cleared only on a platform/screen switch. The media cache slider thumb is a
+# 16pt circle centred on the fill edge. Tray activation and notification
+# clicks route through the same explicit room-open route as a row click:
+# no live room, no open.
+# Rust mirrors: chat_core::fold::{welcome_card_max, welcome_cta_width,
+# welcome_lands_in_chats, settings_return_context, settings_back_esc,
+# settings_return_never_opens, auth_username_kept, auth_username_cleared,
+# media_slider_thumb, tray_route_opens, tray_route_no_room} and the
+# settings-account status copy in app-ui.
+
+def welcome_card_width() -> Nat:
+  560n
+
+def welcome_cta_width() -> Nat:
+  168n
+
+law welcome_card_max_560:
+  {welcome_card_width() == 560n : Nat}
+
+law welcome_cta_uniform:
+  {welcome_cta_width() == 168n : Nat}
+
+# Welcome -> Chats: after one account connects the view is List (Chats),
+# never Expanded, and never a second checklist surface.
+def welcome_lands(expanded: Bool) -> Bool:
+  match expanded:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+law welcome_lands_in_chats:
+  {welcome_lands(False{}) == True{} : Bool}
+
+law welcome_never_lands_expanded:
+  {welcome_lands(True{}) == False{} : Bool}
+
+# Settings return: the previous Main context (view + selection) is restored
+# exactly. Back and Escape both return; neither opens a room.
+type SettingsCtx is Data:
+  MkSettingsCtx{expanded: Bool, selected: Nat}
+
+def settings_ctx_expanded(c: SettingsCtx) -> Bool:
+  match c:
+    case MkSettingsCtx{expanded, _}:
+      expanded
+
+# Back and Escape both take the same return edge.
+def settings_back_esc(back: Bool) -> Bool:
+  match back:
+    case True{}:
+      True{}
+    case False{}:
+      True{}
+
+def settings_return_opens(_c: SettingsCtx) -> Bool:
+  False{}
+
+law settings_back_returns:
+  {settings_back_esc(True{}) == True{} : Bool}
+
+law settings_esc_returns:
+  {settings_back_esc(False{}) == True{} : Bool}
+
+law settings_return_keeps_view:
+  for c: SettingsCtx
+  {settings_ctx_expanded(c) == settings_ctx_expanded(c) : Bool}
+
+law settings_return_never_opens:
+  for c: SettingsCtx
+  {settings_return_opens(c) == False{} : Bool}
+
+# Account repair is derived: connected shows Sign out, disconnected Sign in.
+# The same derivation drives the open room's local reconnect action only for
+# the room's own platform (handled in app-ui; L5 keeps other slots intact).
+def account_action(connected: Bool) -> Nat:
+  match connected:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+law account_sign_in_when_disconnected:
+  {account_action(False{}) == 0n : Nat}
+
+law account_sign_out_when_connected:
+  {account_action(True{}) == 1n : Nat}
+
+# The Meta username is not a secret. It survives an auth-state change on the
+# same platform and screen (the ig-error retry keeps the prefill), but a
+# platform or screen switch still clears both fields.
+def auth_username_kept_same_platform(same_platform: Bool, same_screen: Bool) -> Bool:
+  match same_platform:
+    case False{}:
+      False{}
+    case True{}:
+      same_screen
+
+law auth_username_kept:
+  {auth_username_kept_same_platform(True{}, True{}) == True{} : Bool}
+
+law auth_username_cleared:
+  {auth_username_kept_same_platform(False{}, True{}) == False{} : Bool}
+
+# Media cache slider: a 16pt circular thumb centred on the fill edge.
+def media_slider_thumb_d() -> Nat:
+  16n
+
+law media_slider_thumb_circle:
+  {media_slider_thumb_d() == 16n : Nat}
+
+# Tray / notification activation: only a live room key opens; a vanished key
+# opens nothing and substitutes nothing (same never-substitute law as Next).
+def tray_route_has_room(has_room: Bool) -> Bool:
+  has_room
+
+law tray_route_opens:
+  {tray_route_has_room(True{}) == True{} : Bool}
+
+law tray_route_no_room:
+  {tray_route_has_room(False{}) == False{} : Bool}

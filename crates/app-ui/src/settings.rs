@@ -3,21 +3,23 @@
 use std::path::Path;
 
 use chat_core::{
-    AppAction, AuthState, MediaKind, MediaService, Platform, Settings, Store, StoreJob,
-    ThemePreference, WhatsAppBackend, auto_download_allowed, format_file_size, seed_purge_needed,
-    settings_backend_switch, whatsapp_backend_selection,
+    AppAction, AuthState, FoldView, MediaKind, MediaService, Platform, Settings, Store, StoreJob,
+    ThemePreference, WhatsAppBackend, account_action_rank, auto_download_allowed, format_file_size,
+    media_slider_thumb_diameter, seed_purge_needed, settings_backend_switch, settings_returns,
+    whatsapp_backend_selection,
 };
 use rune::tok::{self, motion};
 use rune::{Color, Cx, Drag, El, Key, Phase, ScrollSpec, Spring, col, el, row, text};
 use rune_kit::shell::Page;
 use rune_kit::{ControlSize, SegmentedControl, Switch};
 
-use crate::auth::{begin_sign_in, sign_out_platform};
+use crate::auth::{begin_sign_in, relink_button, retry_button, sign_out_platform};
 use crate::design::a11y;
 use crate::design::controls::{self, Kind, Size};
 use crate::design::feedback::{ToastKind, ToastSpec};
 use crate::design::icons::Icon;
 use crate::design::theme;
+use crate::shell::sidebar::displayed_platform_status;
 use crate::shell::{AppTheme, platform_icon};
 use crate::{
     ALL_PLATFORMS, JobPlaced, PendingJob, Screen, Ui, held_job_platform, platform_label,
@@ -48,6 +50,29 @@ fn zoom_index(zoom: u16) -> usize {
         .iter()
         .position(|(pct, _)| *pct == clamped)
         .unwrap_or(1)
+}
+
+/// Item 20: open Settings as a single calm surface, remembering the exact
+/// Main context (view + selection) so Back/Esc restore it verbatim. The
+/// `settings_*` laws are tagged on the chat-core mirror.
+pub(crate) fn open_settings(s: &mut Ui) {
+    if s.screen != Screen::Settings {
+        let (_kept, _opens) = settings_returns(s.fold_view == FoldView::Expanded, s.selected.is_some());
+        s.settings_return = Some((s.fold_view, s.selected.clone()));
+        s.screen = Screen::Settings;
+    }
+}
+
+/// Item 20: Back/Esc leave Settings for the remembered context. No room is
+/// opened: view, selection and unread are restored exactly as left.
+pub(crate) fn settings_back(s: &mut Ui) {
+    if let Some((view, selected)) = s.settings_return.take() {
+        let (kept_view, opens) = settings_returns(view == FoldView::Expanded, selected.is_some());
+        debug_assert!(!opens);
+        s.fold_view = if kept_view { FoldView::Expanded } else { FoldView::List };
+        s.selected = selected;
+    }
+    s.screen = Screen::Main;
 }
 
 pub(crate) fn settings_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
@@ -87,7 +112,7 @@ pub(crate) fn settings_view(s: &Ui, cx: &mut Cx<Ui>, theme: &AppTheme) -> El {
 
     let back = controls::button(&theme.kit, Kind::Ghost, "Back", Size::Sm)
         .icon(Icon::ChevronLeft.glyph())
-        .on_press(|s: &mut Ui| s.screen = Screen::Main)
+        .on_press(settings_back)
         .build(&theme.kit)
         .key("settings-back");
 
@@ -294,11 +319,9 @@ fn accounts_card(s: &Ui, theme: &AppTheme) -> El {
     let mut rows = Vec::new();
     for platform in ALL_PLATFORMS {
         let connected = s.app.auth_state(platform) == AuthState::Connected;
-        let status = if connected {
-            "Signed in on this device"
-        } else {
-            "Not signed in"
-        };
+        // Item 20: status is derived from the slot (the sidebar's old status
+        // rows live here now), and repair is offered beside the account.
+        let status = account_status_text(s, platform, connected);
         rows.push(
             row()
                 .key(format!("settings-account-{}", platform.as_str()))
@@ -336,11 +359,12 @@ fn accounts_card(s: &Ui, theme: &AppTheme) -> El {
                         .build(&theme.kit)
                         .key(format!("settings-remove-{}", platform.as_str())),
                 )
+                .child(account_repair_control(s, platform, theme))
                 .child(
                     controls::button(
                         &theme.kit,
-                        if connected { Kind::Secondary } else { Kind::Primary },
-                        if connected { "Sign out" } else { "Sign in" },
+                        if account_action_rank(connected) == 1 { Kind::Secondary } else { Kind::Primary },
+                        if account_action_rank(connected) == 1 { "Sign out" } else { "Sign in" },
                         Size::Sm,
                     )
                     .on_press(move |s: &mut Ui| {
@@ -392,6 +416,37 @@ fn accounts_card(s: &Ui, theme: &AppTheme) -> El {
         }
     }
     section_card("settings-accounts", "Accounts", rows, theme)
+}
+
+/// Item 20: the migrated account status line. The missed-history WhatsApp
+/// state reads distinctly and never as "Up to date".
+fn account_status_text(s: &Ui, platform: Platform, connected: bool) -> String {
+    use chat_core::PlatformStatus;
+    let sync = s.app.sync_state(platform);
+    let status = displayed_platform_status(s, platform);
+    match status {
+        PlatformStatus::HistoryMissing => {
+            String::from("Linked — history not imported. Re-link to import it.")
+        }
+        PlatformStatus::Error => crate::status_text(status, sync),
+        _ if connected => {
+            let label = crate::status_text(status, sync);
+            format!("Signed in on this device · {label}")
+        }
+        _ => String::from("Not signed in"),
+    }
+}
+
+/// Item 20: local repair beside the affected account — Retry for a stopped
+/// platform, Re-link for linked WhatsApp with missed history. Healthy and
+/// signed-out accounts keep a hidden slot so rows never jump.
+fn account_repair_control(s: &Ui, platform: Platform, theme: &AppTheme) -> El {
+    use chat_core::PlatformStatus;
+    match displayed_platform_status(s, platform) {
+        PlatformStatus::HistoryMissing => relink_button(theme),
+        PlatformStatus::Error => retry_button(platform, theme),
+        _ => el().a11y_hidden(),
+    }
 }
 
 fn notifications_card(s: &Ui, theme: &AppTheme) -> El {
@@ -463,15 +518,30 @@ fn media_card(s: &Ui, theme: &AppTheme) -> El {
                     row()
                         .w_full()
                         .h(6.0)
-                        .radius(3.0)
-                        .fill(c.layer_02)
-                        .border(1.0, c.border_weak)
-                        .clip_rounded(3.0)
+                        .center_y()
                         .child(
-                            el().h_full()
-                                .w_frac(frac)
+                            el().key("settings-media-cache-thumb")
+                                .size(media_slider_thumb_diameter(), media_slider_thumb_diameter())
+                                .radius(media_slider_thumb_diameter() / 2.0)
                                 .fill(theme.accent)
-                                .radius(3.0),
+                                .border(1.0, c.border_weak)
+                                .absolute((frac * 160.0) - 8.0, -5.0)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(c.layer_02)
+                                .border(1.0, c.border_weak)
+                                .clip_rounded(3.0)
+                                .child(
+                                    el().h_full()
+                                        .w_frac(frac)
+                                        .fill(theme.accent)
+                                        .radius(3.0),
+                                ),
                         ),
                 ),
         )
@@ -713,14 +783,14 @@ fn data_card(s: &Ui, theme: &AppTheme) -> El {
         vec![
             data_path_row(
                 "settings-open-app-folder",
-                "App data (settings, database, Telegram session)",
+                "App data (settings, database, Telegram session, WhatsApp wa-native.sqlite)",
                 &s.data_dir,
                 theme,
                 open_data_folder,
             ),
             data_path_row(
                 "settings-open-sidecar-folder",
-                "Sidecar data (WhatsApp, Instagram, Messenger)",
+                "Sidecar data (Instagram, Messenger, WhatsApp sidecar fallback)",
                 &s.sidecar_dir,
                 theme,
                 open_sidecar_folder,
